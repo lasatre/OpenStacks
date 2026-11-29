@@ -54,6 +54,28 @@ brackets). Move an item to NOTES when it lands.
 - **Slow instance shutdown** - "Shut down" waits for QEMU's graceful stop (around 10 s)
   before it falls back to killing the process.
 
+## Rendering
+- **Build our own libshadertranslator** - gfxstream translates guest GLSL ES to desktop GLSL
+  with ANGLE's shader translator, loaded at run time from `libshadertranslator.dll`. We only
+  have Google's prebuilt copy, pulled from a ~400 MB emulator zip by
+  `renderer/fetch_shadertranslator.py`. ANGLE is open source (BSD-3, renderer/ANGLE-LICENSE.txt),
+  and the translator is its most self-contained target (no GPU backends). The only extra
+  piece is Google's thin C wrapper, whose API is `renderer/third_party/shadertranslator/
+  ShaderTranslator.h` (source probably in the AOSP emulator tree; small enough to rewrite
+  from the header if not). The point is to relax ANGLE's strict typing where phone drivers
+  (Adreno/Mali) are lenient: Roblox's SPIRV-Cross shaders mix `uint` with int literals
+  (`(i & 63u) * 1 + 0`), which ANGLE rejects, so those draws render wrong (#22; the scene's
+  missing lighting there was a separate bug, BlueStacks' opcode 2477 copy, patch 0010).
+  The current workaround (patch 0010, `gles_v2/shader_parser.cpp`, PR #23) makes the
+  offending literal unsigned and retranslates after that error; it works, but it is
+  text-level, costs extra compiles and only covers the uint/int-literal errors seen so far.
+  Plan: (1) build an unmodified translator (GN/depot_tools, or a hand-written CMake file for
+  just the translator sources), check it against `st_probe` and against the prebuilt's output;
+  (2) patch ANGLE's type checker to allow the implicit conversions phone drivers accept, keeping
+  the patches small and next to the gfxstream ones (`renderer/angle-patches/`); (3) drop the
+  retry and the 400 MB download. The exports and struct layout must stay ABI-compatible with
+  the header. Low priority while the workaround holds.
+
 ## Performance
 - **Full host CPU model** - SSE4, AVX/AVX2, FMA, BMI, F16C and MOVBE are exposed on a qemu64
   base. `-cpu host` (AVX-512 etc.) is untested since the CPUID 0xD fix [10p].

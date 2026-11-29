@@ -821,6 +821,37 @@ User-reported problem games (2026-11-25):
   re-signed APK has no `kotlin/*.kotlin_builtins` resources (the mod tooling dropped them).
   An APK problem, not ours; BlueStacks probably never reached that InMobi path.
 
+## 10x. Phase 84: HPP app patching - Brawl Stars etc. run (the "app hotfix" system)
+
+- Some games (com.supercell.brawlstars, com.axlebolt.standoff2, ...) self-kill at startup
+  with a deliberate SIGILL / fault addr 0xdead0000 (the game's own integrity check) unless
+  BlueStacks hooks them. Full RE in docs/re/hotfix_hpp_spec.md (2026-11-28; note the GL
+  "HPP transport", docs/re/hpp_spec.md, is an unrelated feature that shares the name).
+- The mechanism: BlueStacks patches the ART apex in every image (libnativebridge.so /
+  libnativeloader.so): at app-process init they call libbinder's `bstIsHotFixApp(pkg)` /
+  `bstIsHotFixAppByUid(uid)` (binder txn 84 to the `bstfilterapps` service, rules from
+  /data/downloads/.config.db + .config_user.db, key `"hotfix": "true"`, 225 packages) and
+  dlopen `/data/downloads/.hpp/libhpp64.so` into the app. That lib hooks libart/libhoudini/
+  dlopen, spoofs /proc files, and drops a per-app AArch64 `code_cache/libarmhk.so` plus
+  `.hptc_kache_cell.<pkg>` before the game's protected lib loads - the integrity check
+  passes. No wrap.* property, no LD_PRELOAD, not a zygote preload (verified live).
+- The download (which we previously lacked) is `com.bluestacks.home`'s AppHotFix:
+  `GET cloud.bluestacks.com/app_player/get_patch_so_file?oem=nxt&player_version=...&android_image=...`
+  -> `{"so_version","so_file_cdn_url"}` -> plain zip (77 KB) -> /data/downloads/.hpp/ with
+  chown system:system + chmod 755; hourly + on boot/package install; no auth needed
+  (verified; Rvc64@5.21.550 -> v2.0.185, byte-identical to what real BlueStacks runs).
+- Implementation: `patches/all/30_hpp_hotfix.py` (+ patches/assets/hpp_hotfix_rules.json,
+  the 225 hotfix rules from BlueStacks' own .config.db) - fetches the per-image lib at
+  patch time (deps/hpp/<Image>/<version>.zip, env OST_HPP_PIN / OST_HPP_OFFLINE /
+  OST_HPP_PLAYER_VERSION), ships it in the boot ramdisk, installs it every boot to
+  /data/downloads/.hpp/ (stage2 hook, like 25), merges the hotfix rules into
+  /data/downloads/.config_user.db (same file 25 writes, `*` wildcard kept last).
+  No new guest services: the loader/rule service are stock image components.
+- Verified live on the front-end Android11 instance (Rvc64 image, user's game data):
+  lib installed exactly like BlueStacks' own, hook loaded into the game, libarmhk.so +
+  kache written at launch, Brawl Stars runs and plays (user-confirmed), no 0xdead0000.
+  The instance's own Data.vhdx is persistent, so progress carried over.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

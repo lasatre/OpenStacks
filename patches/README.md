@@ -29,6 +29,12 @@ Current patches:
 - `all/25_gl_map_host.py` - per-app GL rule GLMBRH for every app (`*` rule in
   /data/downloads/.config_user.db): mapped GL buffers are read back from the host, so
   compute-shader output reaches the app (BlueStacks only does this for ~40 listed games).
+- `all/30_hpp_hotfix.py` - BlueStacks' "app hotfix" hook library for anti-tamper games
+  (Brawl Stars, Standoff 2, ...): downloads the per-image libhpp64.so from
+  cloud.bluestacks.com/app_player/get_patch_so_file at patch time, ships it in the boot
+  ramdisk into /data/downloads/.hpp/, and adds the 225 hotfix package rules to
+  .config_user.db. The guest's own patched ART-apex loader does the rest
+  (docs/re/hotfix_hpp_spec.md).
 
 Installed images are re-patched automatically when an instance starts and the patch files
 changed since the image was patched (`images.ensure_patched`, fingerprint in the manifest).

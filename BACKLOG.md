@@ -89,17 +89,16 @@ brackets). Move an item to NOTES when it lands.
   and we report 5.21.550 [10i].
 - **Magisk extras** - Zygisk is off and modules are untested. Magisk's db read fails early in
   boot, which the per-boot adb-shell grant works around [10t].
-- **HPP app patching (Brawl Stars and ~a handful of others)** - some games self-kill at
-  startup with a deliberate SIGILL / fault addr 0xdead0000 unless BlueStacks patches them.
-  BlueStacks loads `/data/downloads/.hpp/libhpp64.so` and writes a per-app patched library
-  into the game's own `code_cache/libarmhk.so` before the game runs (syscall trace of
-  com.supercell.brawlstars on BS vs OpenStacks; the whole `.hpp` path is absent on ours).
-  Driven by the server grm_config rules (requirements.json) and the `.bst*Apps` lists under
-  `/data/downloads/.tmp/`. HD-Player side: `HppHost.cpp`, "Enable HPP for %s", hppFlush.
-  Large standalone RE task; most games don't need it, so it's low priority. Until then,
-  affected games are unsupported on OpenStacks (they also need this shim, i.e. don't run
-  "clean"). Smart-controls detection testing uses Standoff 2 / Fall Buddies instead, which
-  run unpatched.
+- **Hotfix rule-db / lib upkeep** - the HPP app patching itself is done (NOTES 10x,
+  spec docs/re/hotfix_hpp_spec.md): `patches/all/30_hpp_hotfix.py` fetches the per-image
+  libhpp64.so and ships the 225 `hotfix` rules extracted from BlueStacks' .config.db.
+  Left open: the stock rule DB's own refresh source - com.bluestacks.home's
+  `ConfigDbManagerService` (`configDbUrl`, `subscribeConfigDb`, base path
+  `/public/appsettings/profiles/`) re-downloads /data/downloads/.config.db with fresh
+  per-package rules (the image's factory config.db is older: 59 hotfix packages, missing
+  e.g. Standoff 2). Our copy is a static snapshot committed as data, so newly listed
+  games need a re-extraction (or pinning that URL). Same for the lib: a newer served
+  so_version is only picked up on `--repatch` (BlueStacks checks hourly).
 
 ## Images
 - **Android 7, 11 and 13 beyond boot** - all five images boot to Lawnchair with touch, adb

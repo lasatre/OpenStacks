@@ -101,8 +101,7 @@ brackets). Move an item to NOTES when it lands.
   so_version is only picked up on `--repatch` (BlueStacks checks hourly).
 
 ## Images
-- **Android 7, 11 and 13 beyond boot** - all five images boot to Lawnchair with touch, adb
-  and Magisk. Games, HPP throughput and audio have only been tested on Pie64 [10q, 10r].
+- **Android 7 beyond boot** - has not been tested much
 - **Newer BlueStacks builds** - each client build has its own download key (the only 32-hex
   string in its HD-MultiInstanceManager.exe), so add the version and key to
   `images.CLIENT_BUILDS`. Known builds: 5.21.550, and 5.22.290 (adds Tiramisu64). Their
@@ -111,25 +110,3 @@ brackets). Move an item to NOTES when it lands.
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one
   installed. Lawnchair 15 on Pie64 needs a build that fixes Android 9. System apps (e.g.
   com.bluestacks.settings) would need a Root.vhd-level patch path [10r].
-
-## Linux host
-Ported (docs/linux_port_plan.md: QEMU on KVM, libost_renderer.so, the X11 display window, the
-front-end, the AppImage, CI). Left:
-1. Native Wayland: a foreign window can't be embedded there, so share frames (dmabuf / shared
-   Vulkan image) or render in the front-end process; until then the player runs on XWayland.
-2. File drops onto the native screen: XDND targets the player's top-level window, so Qt
-   should route them to the screen's parent widgets (Windows needs QEMU's OLE forwarding);
-   check on a real desktop.
-3. The pop-out window's aspect-locked resizing (Windows: WM_SIZING; X11: size hints).
-4. Guest clock on KVM: the VMware TSC leaf works; kvm-clock in the guest kernel not checked.
-5. Video playback (patch 0004's DMA path) not checked on Linux yet.
-
-## Open renderer (gfxstream), both hosts
-1. Vulkan guests: the Vulkan encoder is not mapped or tested yet (GL only so far).
-2. Compatibility gaps not hit yet: BlueStacks' rcGLShaderWorkaround / rcGLHostInfo, the
-   texture-cache GLES opcodes (2478-2480), GLES 3.2 extras (2496+).
-3. The guest's HPP transport gives up on replies slower than ~1 s (seen with llvmpipe): software
-   GL hosts can't run 3D games.
-
-Rejected alternatives: BlueStacks' DLL under Wine (cross-process window and GPU plumbing,
-fragile), and writing our own renderer (far too large).

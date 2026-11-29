@@ -157,6 +157,58 @@ def main() -> int:
             print("whpx-all.c already patched" if "bst-patch" in src
                   else "WARNING: whpx-all.c CPUID 0xD hunk not found")
 
+    # Windows main loop: slirp's sockets are polled with one select() whose fd_set
+    # holds FD_SETSIZE (64 with MinGW) sockets, and FD_SET silently skips the rest.
+    # With many guest TCP connections open (a game downloading assets), the later
+    # sockets - typically a game's UDP socket - are never read while the host
+    # drops their datagrams (Roblox error 277, issue #22). Use a larger set.
+    mainloop = os.path.join(tree, "util", "main-loop.c")
+    if os.path.exists(mainloop):
+        with open(mainloop, "r", encoding="utf-8", newline="") as f:
+            src = f.read()
+        start = src.find("static int pollfds_fill(GArray *pollfds, fd_set *rfds")
+        end = src.find("static NotifierList main_loop_poll_notifiers", start)
+        if "bst-patch: big fd_set" in src:
+            print("util/main-loop.c already patched")
+        elif start < 0 or end < 0:
+            print("WARNING: util/main-loop.c select() block not found")
+        else:
+            block = src[start:end]
+            reps = [
+                ("fd_set *", "BstFdSet *"),
+                ("FD_SET(fd, ", "BST_FD_SET(fd, "),
+                ("FD_ISSET(fd, ", "BST_FD_ISSET(fd, "),
+                ("    fd_set rfds, wfds, xfds;", "    static BstFdSet rfds, wfds, xfds; /* 96 KiB: keep off the stack */"),
+                ("    FD_ZERO(&rfds);\n    FD_ZERO(&wfds);\n    FD_ZERO(&xfds);",
+                 "    rfds.fd_count = wfds.fd_count = xfds.fd_count = 0;"),
+                ("select(nfds + 1, &rfds, &wfds, &xfds, &tv0)",
+                 "select(nfds + 1, (fd_set *)&rfds, (fd_set *)&wfds, (fd_set *)&xfds, &tv0)"),
+            ]
+            missing = [a for a, _ in reps if a not in block]
+            if missing:
+                print(f"WARNING: util/main-loop.c hunks not found: {missing}")
+            else:
+                for a, b in reps:
+                    block = block.replace(a, b)
+                header = (
+                    "/* bst-patch: big fd_set. Winsock's fd_set holds FD_SETSIZE (64) sockets\n"
+                    " * and FD_SET ignores the rest, so with many slirp sockets some were never\n"
+                    " * polled. Winsock's select() takes any fd_count. */\n"
+                    "typedef struct BstFdSet {\n"
+                    "    u_int fd_count;\n"
+                    "    SOCKET fd_array[4096];\n"
+                    "} BstFdSet;\n"
+                    "#define BST_FD_SET(fd, s) do { \\\n"
+                    "        if ((s)->fd_count < G_N_ELEMENTS((s)->fd_array)) { \\\n"
+                    "            (s)->fd_array[(s)->fd_count++] = (SOCKET)(fd); \\\n"
+                    "        } \\\n"
+                    "    } while (0)\n"
+                    "#define BST_FD_ISSET(fd, s) __WSAFDIsSet((SOCKET)(fd), (fd_set *)(s))\n\n")
+                src = src[:start] + header + block + src[end:]
+                with open(mainloop, "w", encoding="utf-8", newline="") as f:
+                    f.write(src)
+                print("patched util/main-loop.c (fd_set larger than FD_SETSIZE)")
+
     print("done - now run configure and ninja")
     return 0
 

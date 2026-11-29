@@ -31,7 +31,11 @@ static void gx_repaint(void);
     f(XInitThreads) f(XOpenDisplay) f(XCreateWindow) f(XSelectInput) f(XStoreName) \
     f(XSetClassHint) f(XChangeProperty) f(XInternAtom) f(XMapWindow) f(XPending) \
     f(XNextEvent) f(XFlush) f(XSetErrorHandler) f(XSetInputFocus) f(XResizeWindow) \
-    f(XGetErrorText) f(XSetWMProtocols) f(XUnmapWindow) f(XQueryTree) f(XFree)     f(XGrabPointer) f(XUngrabPointer) f(XWarpPointer) f(XCreateBitmapFromData)     f(XCreatePixmapCursor) f(XFreePixmap)
+    f(XGetErrorText) f(XSetWMProtocols) f(XUnmapWindow) f(XQueryTree) f(XFree)     f(XGrabPointer) f(XUngrabPointer) f(XWarpPointer) f(XCreateBitmapFromData)     f(XCreatePixmapCursor) f(XFreePixmap) f(XEventsQueued) f(XPeekEvent)
+
+/* optional: held keys repeat as presses only (no synthetic KeyRelease); see KeyRelease */
+typedef Bool (*grx_XkbSetDetectableAutoRepeat_t)(Display *, Bool, Bool *);
+static grx_XkbSetDetectableAutoRepeat_t grx_XkbSetDetectableAutoRepeat;
 
 static struct {
 #define GRX_PTR(n) __typeof__(n) *n;
@@ -77,6 +81,7 @@ static bool grx_load(void)
     }
     GRX_FUNCS(GRX_SYM)
 #undef GRX_SYM
+    *(void **)&grx_XkbSetDetectableAutoRepeat = gr_dlsym(lib, "XkbSetDetectableAutoRepeat");
     return true;
 }
 
@@ -274,6 +279,18 @@ static void grx_event(XEvent *e)
         break;
     case KeyPress:
     case KeyRelease: {
+        if (e->type == KeyRelease && x11.XEventsQueued(g_xdpy, QueuedAfterReading)) {
+            /* auto-repeat without detectable auto-repeat: the release is followed at
+             * once by a press of the same key with the same timestamp. Drop both (the
+             * key stays down; the engine ignores repeated presses anyway). */
+            XEvent nx;
+            x11.XPeekEvent(g_xdpy, &nx);
+            if (nx.type == KeyPress && nx.xkey.window == e->xkey.window &&
+                nx.xkey.keycode == e->xkey.keycode && nx.xkey.time == e->xkey.time) {
+                x11.XNextEvent(g_xdpy, &nx);
+                break;
+            }
+        }
         if (e->xkey.keycode >= 8) {          /* evdev-based servers: keycode = evdev + 8 */
             gr_input_post((GrInputEv){ .kind = 2, .qnum = (int)e->xkey.keycode - 8,
                                        .down = e->type == KeyPress });
@@ -369,6 +386,17 @@ static bool grd_start(void)
         return true;
     }
     x11.XSetErrorHandler(grx_error);
+    {
+        /* X auto-repeat sends KeyRelease+KeyPress pairs while a key is held: a game
+         * control (a movement pad) would let go and re-press 30 times a second and
+         * never get its finger off the centre (issue #20). Ask for repeats as
+         * presses only; KeyRelease below also drops a pair if the server ignores this. */
+        Bool ok = False;
+        if (grx_XkbSetDetectableAutoRepeat) {
+            grx_XkbSetDetectableAutoRepeat(g_xdpy, True, &ok);
+        }
+        gr_log("display: detectable key auto-repeat %s", ok ? "on" : "unavailable (filtered)");
+    }
     g_xWmDelete = x11.XInternAtom(g_xdpy, "WM_DELETE_WINDOW", False);
     if (!grx_make_window()) {
         gr_log("display: XCreateWindow failed");

@@ -492,14 +492,16 @@ Re-centre ("reset") test, evaluated on each move (Tweaks bits of `control+8`):
 * `0x4` / `0x400`: allowed box x in [55,100] / y in [50,100].
 * `0x2000`: additionally reset when the touch moved more than `Left`/`Right` px (x) or
   `Top`/`Bottom` px (y) from the start point (guest-fb px; defaults 250/250/1000/1000).
-* `0x1`: reset at least every 200 ms; `0x80`: every 200 ms reset if the touch moved >10% while the
-  raw mouse moved <50 px (anti-stuck).
+* `0x1`: reset at least every 200 ms; `0x80`: every 200 ms reset if the touch is >10% (x or y)
+  from its start point while the mouse moved <50 px (|dx|+|dy|, guest px) since the last check
+  (anti-stuck).
 * `0x8`: moves rate-limited to one per 8 ms.
 * `0x40`: snap touch coordinates to guest pixels.
 
-On reset: lift touch, fold the travelled distance into the accumulators, then (Tweaks 0x800 =>
+On reset: lift touch **and flush the frame** (`FUN_1402e6f10` + `FUN_1402ec550`, so the guest
+sees a real touch-up), fold the travelled distance into the accumulators, then (Tweaks 0x800 =>
 state 10, re-press after >=20 ms) / (0x10000 => start(0xc)) / else press again at the start point
-immediately and continue with the remaining motion. With `Tweaks&0x1000` the first move after a
+immediately (its own flushed frame) and continue with the remaining motion (a third frame). `start`/`stop` (0x1403117a0 / 0x140311dc0) also end with a flush, so every press and lift is a separate frame. With `Tweaks&0x1000` the first move after a
 re-press is offset by `DeadzoneRadius` px (default 14) in the motion direction (beats in-game touch
 slop).
 

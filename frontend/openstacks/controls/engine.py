@@ -267,6 +267,7 @@ class Engine(QObject):
             return 0
         cid = self._free.pop()
         self.touch_move(cid, x, y)
+        self.ch.send("s")       # the press is its own frame, like HD-Player's flush (0x1402ec550)
         return cid
 
     def touch_move(self, cid: int, x: float, y: float) -> None:
@@ -283,6 +284,11 @@ class Engine(QObject):
         if not cid:
             return
         self.ch.send(f"u {cid}")
+        # The lift is its own frame too. QEMU keeps one down flag per slot and emits at "s",
+        # so an up and a re-press of the same slot in one batch (Pan's re-centre) would reach
+        # the guest as a jump of a finger that never lifted - games that steer the camera
+        # from the touch position read that as a reverse swipe and spin.
+        self.ch.send("s")
         self._pos.pop(cid, None)
         if cid not in self._free:
             self._free.append(cid)

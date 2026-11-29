@@ -1,0 +1,219 @@
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_functions.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_functions.h
+index 076bcd2..5ca3ecd 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_functions.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_functions.h
+@@ -76,6 +76,7 @@
+   X(void, glBindImageTexture, (GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format), (unit, texture, level, layered, layer, access, format)) \
+   X(void, glDispatchCompute, (GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z), (num_groups_x, num_groups_y, num_groups_z)) \
+   X(void, glDispatchComputeIndirect, (GLintptr indirect), (indirect)) \
++  X(void, glCopyImageSubData, (GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth), (srcName, srcTarget, srcLevel, srcX, srcY, srcZ, dstName, dstTarget, dstLevel, dstX, dstY, dstZ, srcWidth, srcHeight, srcDepth)) \
+   X(void, glBindVertexBuffer, (GLuint bindingindex, GLuint buffer, GLintptr offset, GLintptr stride), (bindingindex, buffer, offset, stride)) \
+   X(void, glVertexAttribBinding, (GLuint attribindex, GLuint bindingindex), (attribindex, bindingindex)) \
+   X(void, glVertexAttribFormat, (GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset), (attribindex, size, type, normalized, relativeoffset)) \
+diff --git a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_static_translator_namespaced_header.h b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_static_translator_namespaced_header.h
+index 7068d12..2802ca7 100644
+--- a/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_static_translator_namespaced_header.h
++++ b/host/gl/OpenGLESDispatch/include/OpenGLESDispatch/gles31_only_static_translator_namespaced_header.h
+@@ -24,6 +24,7 @@ namespace translator {
+ namespace gles2 {
+ GL_APICALL void GL_APIENTRY glGetBooleani_v(GLenum target, GLuint index, GLboolean * data);
+ GL_APICALL void GL_APIENTRY glMemoryBarrier(GLbitfield barriers);
++GL_APICALL void GL_APIENTRY glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth);
+ GL_APICALL void GL_APIENTRY glMemoryBarrierByRegion(GLbitfield barriers);
+ GL_APICALL void GL_APIENTRY glGenProgramPipelines(GLsizei n, GLuint * pipelines);
+ GL_APICALL void GL_APIENTRY glDeleteProgramPipelines(GLsizei n, const GLuint * pipelines);
+diff --git a/host/gl/gles2_dec/gles2_dec.cpp b/host/gl/gles2_dec/gles2_dec.cpp
+index 479a044..f798c7a 100644
+--- a/host/gl/gles2_dec/gles2_dec.cpp
++++ b/host/gl/gles2_dec/gles2_dec.cpp
+@@ -26,6 +26,7 @@
+ #include "gfxstream/host/ChecksumCalculatorThreadInfo.h"
+ #include "gfxstream/host/ProtocolUtils.h"
+ 
++#include "OpenGLESDispatch/gles31_only_static_translator_namespaced_header.h"
+ namespace gfxstream {
+ 
+ typedef unsigned int tsize_t; // Target "size_t", which is 32-bit for now. It may or may not be the same as host's size_t when emugen is compiled.
+@@ -106,6 +107,30 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 		std::memcpy(&packetLen, ptr + 4, sizeof(uint32_t));
+ 
+ 		if (end - ptr < packetLen) return ptr - (unsigned char*)buf;
++		// OpenStacks: BlueStacks' guest GLES protocol numbers its newest opcodes differently from
++		// ours from 2477 on. Its glCopyImageSubDataEXT is 2477 with 15 arguments (here 2477 is
++		// glTexBufferEXT with 3): decode it as the copy (gles_v31_imp.cpp).
++		if (opcode == 2477 && packetLen == 8 + 15 * 4 + (useChecksum ? checksumSize : 0)) {
++			uint32_t a[15];
++			std::memcpy(a, ptr + 8, sizeof(a));
++			if (useChecksum) {
++				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 60, ptr + 8 + 60, checksumSize,
++					"gles2_decoder_context_t::decode, BlueStacks glCopyImageSubDataEXT: GL checksumCalculator failure\n");
++			}
++			translator::gles2::glCopyImageSubData(a[0], a[1], (GLint)a[2], (GLint)a[3], (GLint)a[4], (GLint)a[5],
++				a[6], a[7], (GLint)a[8], (GLint)a[9], (GLint)a[10], (GLint)a[11], (GLsizei)a[12],
++				(GLsizei)a[13], (GLsizei)a[14]);
++			ptr += packetLen;
++			continue;
++		}
++		if (opcode >= 2475 && opcode <= 2523) {
++			static bool s_seen[64];
++			if (!s_seen[opcode - 2475]) {
++				s_seen[opcode - 2475] = true;
++				fprintf(stderr, "gles2: guest opcode %u (packet %u bytes) - BlueStacks-numbered range\n",
++				        opcode, packetLen);
++			}
++		}
+ 		switch(opcode) {
+ 		case OP_glActiveTexture: {
+ 			gfxstream::base::beginTrace("glActiveTexture decode");
+diff --git a/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp b/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
+index b8a2c25..b1a9a41 100644
+--- a/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
++++ b/host/gl/glestranslator/gles_v2/gles_v31_imp.cpp
+@@ -599,6 +599,33 @@ GL_APICALL void GL_APIENTRY glDispatchComputeIndirect(GLintptr indirect) {
+     ctx->dispatcher().glDispatchComputeIndirect(indirect);
+ }
+ 
++// OpenStacks: glCopyImageSubData (GLES 3.2 / EXT_copy_image). BlueStacks' guest GLES library
++// advertises GL_EXT_copy_image itself and sends the copy as its opcode 2477 (gles2_dec.cpp);
++// e.g. Roblox fills its lighting grid by copying uploaded 32x32x16 blocks into a 3D texture.
++GL_APICALL void GL_APIENTRY glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ, GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth) {
++    GET_CTX_V2();
++    static bool s_logged = false;
++    if (!s_logged) {
++        s_logged = true;
++        fprintf(stderr, "glCopyImageSubData: first copy (%ux%ux%u, target 0x%x -> 0x%x), host %s\n",
++                (unsigned)srcWidth, (unsigned)srcHeight, (unsigned)srcDepth, srcTarget, dstTarget,
++                ctx->dispatcher().glCopyImageSubData ? "ok" : "MISSING");
++    }
++    SET_ERROR_IF_DISPATCHER_NOT_SUPPORT(glCopyImageSubData);
++    if (!ctx->shareGroup().get()) return;
++    auto global = [&](GLuint name, GLenum target) -> GLuint {
++        return ctx->shareGroup()->getGlobalName(
++            target == GL_RENDERBUFFER ? NamedObjectType::RENDERBUFFER : NamedObjectType::TEXTURE, name);
++    };
++    ctx->dispatcher().glCopyImageSubData(global(srcName, srcTarget), srcTarget, srcLevel, srcX, srcY,
++                                         srcZ, global(dstName, dstTarget), dstTarget, dstLevel, dstX,
++                                         dstY, dstZ, srcWidth, srcHeight, srcDepth);
++    if (dstTarget != GL_RENDERBUFFER) {
++        auto objData = ctx->shareGroup()->getObjectData(NamedObjectType::TEXTURE, dstName);
++        if (objData) static_cast<TextureData*>(objData)->makeDirty();
++    }
++}
++
+ EXTERN_PART GL_APICALL void GL_APIENTRY glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLintptr stride) {
+     GET_CTX_V2();
+     SET_ERROR_IF_DISPATCHER_NOT_SUPPORT(glBindVertexBuffer);
+diff --git a/host/gl/glestranslator/gles_v2/shader_parser.cpp b/host/gl/glestranslator/gles_v2/shader_parser.cpp
+index 732f567..b43845b 100644
+--- a/host/gl/glestranslator/gles_v2/shader_parser.cpp
++++ b/host/gl/glestranslator/gles_v2/shader_parser.cpp
+@@ -19,6 +19,7 @@
+ #include "common/gl_utils.h"
+ 
+ #include <memory>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <string>
+@@ -104,6 +105,66 @@ static const char kAlwaysInvalidShader[] =
+     "This shader is meant to make the underlying GL agree that the shader is"
+     "indeed invalid when translation fails.";
+ 
++// OpenStacks: mobile GLSL ES compilers (and desktop GLSL) accept an int literal next to a
++// uint operand, e.g. SPIRV-Cross output like `CB3[(i & 63u) * 1 + 0]` (Roblox), but GLSL ES
++// 3.00 has no implicit int->uint conversion and ANGLE's translator rejects the whole shader:
++// "wrong operand types ... 'highp uint' and a right operand of type 'const int'". The draw
++// then uses no program and the scene renders unlit. For each such error, make the literal
++// on the reported line unsigned (1 -> 1u) and translate again. Only runs after a failure.
++static bool isOpChar(char c) { return c && strchr("=<>!&|^+-*/%", c) != nullptr; }
++static bool isIdentChar(char c) {
++    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
++}
++
++// Fixes one int literal named by an ANGLE error in |log|. Returns false when nothing applies.
++static bool fixUintIntLiteral(std::string& src, const std::string& log) {
++    size_t pos = 0;
++    while ((pos = log.find("ERROR: ", pos)) != std::string::npos) {
++        size_t eol = log.find('\n', pos);
++        std::string e = log.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
++        pos = eol == std::string::npos ? log.size() : eol;
++        int strNo = 0, line = 0;
++        char op[8] = {0};
++        if (sscanf(e.c_str(), "ERROR: %d:%d: '%7[^']'", &strNo, &line, op) != 3 || line < 1) continue;
++        const bool uintSide = e.find("uint'") != std::string::npos;
++        const bool rightLit = uintSide && e.find("and a right operand of type 'const int'") != std::string::npos;
++        const bool leftLit = uintSide && e.find("left-hand operand of type 'const int'") != std::string::npos;
++        const bool convLit = uintSide && e.find("cannot convert from 'const int'") != std::string::npos;
++        if (!rightLit && !leftLit && !convLit) continue;
++        size_t ls = 0;
++        for (int i = 1; i < line && ls != std::string::npos; i++) {
++            ls = src.find('\n', ls);
++            if (ls != std::string::npos) ls++;
++        }
++        if (ls == std::string::npos) continue;
++        size_t le = src.find('\n', ls);
++        if (le == std::string::npos) le = src.size();
++        const std::string opS(op);
++        for (size_t k = src.find(opS, ls); k != std::string::npos && k < le; k = src.find(opS, k + 1)) {
++            const char before = k > 0 ? src[k - 1] : 0, after = src[k + opS.size()];
++            if (isOpChar(before) || isOpChar(after)) continue;          // part of another operator
++            if (rightLit || convLit) {
++                size_t j = k + opS.size();
++                while (j < le && (src[j] == ' ' || src[j] == '\t')) j++;
++                size_t d = j;
++                while (d < le && src[d] >= '0' && src[d] <= '9') d++;
++                if (d == j || (d < le && (isIdentChar(src[d]) || src[d] == '.'))) continue;
++                if (src[j] == '0' && d - j > 1) continue;                // octal-looking: leave it
++                src.insert(d, "u");
++                return true;
++            }
++            size_t j = k;                                                 // leftLit: literal before op
++            while (j > ls && (src[j - 1] == ' ' || src[j - 1] == '\t')) j--;
++            size_t d = j;
++            while (d > ls && src[d - 1] >= '0' && src[d - 1] <= '9') d--;
++            if (d == j || (d > ls && (isIdentChar(src[d - 1]) || src[d - 1] == '.'))) continue;
++            src.insert(j, "u");
++            return true;
++        }
++    }
++    return false;
++}
++
+ void ShaderParser::convertESSLToGLSL() {
+     if (isGles2Gles()) {
+         m_parsedSrc = m_originalSrc;
+@@ -114,14 +175,26 @@ void ShaderParser::convertESSLToGLSL() {
+     std::string parsedSource;
+ 
+ #if USE_ANGLE_SHADER_PARSER
+-    m_valid =
+-        ANGLEShaderParser::translate(
+-            m_coreProfile,
+-            m_originalSrc.c_str(),
+-            m_type,
+-            &translationLog,
+-            &parsedSource,
+-            &m_shaderLinkInfo);
++    std::string src = m_originalSrc;
++    int fixes = 0;
++    for (;;) {
++        translationLog.clear();
++        parsedSource.clear();
++        m_valid =
++            ANGLEShaderParser::translate(
++                m_coreProfile,
++                src.c_str(),
++                m_type,
++                &translationLog,
++                &parsedSource,
++                &m_shaderLinkInfo);
++        if (m_valid || fixes >= 64 || !fixUintIntLiteral(src, translationLog)) break;
++        fixes++;
++    }
++    if (fixes) {
++        fprintf(stderr, "shader: made %d int literal(s) unsigned for GLSL ES 3.00 (%s)\n", fixes,
++                m_valid ? "translated" : "still invalid");
++    }
+ #else
+     m_valid = false;
+ #endif

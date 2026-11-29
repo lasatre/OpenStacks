@@ -119,6 +119,22 @@ Pie64 boot plus Chrome, Settings, Play Store, Lawnchair, SystemUI and SurfaceFli
     3.20): texture-upload CRCs and per-draw tests in the GLES translator, a report per frame
     flush (rcFlushWindowColorBuffer); `ost_imgd_*` in ost_renderer. Off (one atomic load per
     call) until the controls engine sends a scheme with images.
+  - Patch 0010 (issue #22, Roblox lit only by ambient light, black or dark scenes):
+    - BlueStacks' guest GLES library advertises `GL_EXT_copy_image` itself and numbers its
+      newest opcodes differently from ours from 2477 on (2477 = its glCopyImageSubDataEXT, 15
+      arguments; ours = glTexBufferEXT, 3). Its 2478 glGetUCTList and 2479/2480
+      glCompressedTex(Sub)Image2DCache also collide with ours (glTexBufferRangeEXT,
+      glEnableiEXT, glDisableiEXT); 2490+ are its base-vertex draws and GLES 3.2 calls.
+      The decoder takes 2477 with a 15-argument packet as the copy, and the translator gains
+      glCopyImageSubData (guest names -> host names, then the host driver's). Roblox fills
+      its 128x128x64 light grid by copying uploaded 32x32x16 blocks; lost copies left it
+      empty. The decoder logs the first sighting of each opcode 2475..2523.
+    - ANGLE's translator rejects SPIRV-Cross output such as `(i & 63u) * 1 + 0` (no implicit
+      int->uint conversion in GLSL ES 3.00) that phone drivers and BlueStacks accept. After
+      such an error, the int literal on the reported line is made unsigned and the shader
+      translated again.
+    - Found with a RenderDoc capture of the guest app's own frame (the light grid sampled by
+      the floor draw was empty while 438 block uploads went to the staging textures).
   - Patch 0008: the Android 9 guest presents frames with rcFlushWindowColorBufferAsync
     (no reply) and has no native fences. So SurfaceFlinger's rcBindTexture or rcFBPost
     can reach the host before the app's flush. The host keeps the order: a buffer set as

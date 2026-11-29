@@ -690,6 +690,7 @@ class Pan(Control):
         self._stop(0)
         self.pauses = 0
         self.stick_xy = (0.0, 0.0)
+        self.start_ok = False        # the next StartCondition evaluation is a rising edge
         self.excl_cancel()
 
 

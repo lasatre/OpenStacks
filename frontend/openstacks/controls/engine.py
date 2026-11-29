@@ -416,6 +416,11 @@ class Engine(QObject):
                 if not self._focused:
                     self.release_all()
                 self._caps = None
+                if self._focused:
+                    # release_all() stopped image-started controls (aim): restart the
+                    # ones whose StartCondition still holds, or alt-tab back leaves the
+                    # cursor unlocked until the image goes away and comes back
+                    self._apply_tags()
                 self.update_capture()
             elif kind == "O":
                 self.orient = int(p[1]) & 3

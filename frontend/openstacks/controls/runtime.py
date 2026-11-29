@@ -450,6 +450,8 @@ class Pan(Control):
         self.pauses = 0
         self.stick_xy = (0.0, 0.0)
         self.last_reset = 0.0
+        self.mouse = (0.0, 0.0)      # mouse motion, guest px (Tweaks 0x80 anti-stuck)
+        self.stuck_t, self.stuck_mouse = 0.0, (0.0, 0.0)
         self.first_move = False
         self.start_ok = False        # last StartCondition value (rt+0x239)
 
@@ -578,9 +580,10 @@ class Pan(Control):
             dyp += dyp / m * self.dead_px
             self.first_move = False
         self.vcur = (self.vcur[0] + dxp, self.vcur[1] + dyp)
+        self.mouse = (self.mouse[0] + dxp, self.mouse[1] + dyp)
         x = self.start[0] + self.acc[0] + self.vcur[0] * sens / fw * 100
         y = self.start[1] + self.acc[1] + self.vcur[1] / fh * sens * self.ratio_y * 100
-        if self._out(x, y):
+        if self._out(x, y) or self._stuck(x, y):
             # re-centre: lift, re-press at the start point, keep this event's motion
             self.e.touch_up(self.cid)
             self.acc, self.vcur = (0.0, 0.0), (0.0, 0.0)
@@ -597,6 +600,18 @@ class Pan(Control):
                 x, y = self.start
                 self.vcur = (0.0, 0.0)
         self.e.touch_move(self.cid, x, y)
+
+    def _stuck(self, x: float, y: float) -> bool:
+        """Tweaks 0x80 (HD-Player 0x140310450): every 200 ms while panning, re-centre when
+        the finger is more than 10 % from its start but the mouse moved under 50 px since
+        the last check - the finger has drifted to where the game no longer reads it."""
+        if not self.tweaks & 0x80 or self.state != 1 or now() - self.stuck_t < 0.2:
+            return False
+        self.stuck_t = now()
+        moved = abs(self.mouse[0] - self.stuck_mouse[0]) + abs(self.mouse[1] - self.stuck_mouse[1])
+        self.stuck_mouse = self.mouse
+        sx, sy = self.start
+        return (abs(x - sx) > 10 or abs(y - sy) > 10) and moved < 50
 
     def _out(self, x: float, y: float) -> bool:
         tw = self.tweaks

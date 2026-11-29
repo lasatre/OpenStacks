@@ -852,6 +852,20 @@ User-reported problem games (2026-11-25):
   kache written at launch, Brawl Stars runs and plays (user-confirmed), no 0xdead0000.
   The instance's own Data.vhdx is persistent, so progress carried over.
 
+## 10y. Aim-mode camera spin (Pan re-centre) and raw mouse input
+
+- Symptom: in aim mode, big mouse moves (mostly vertical) spun the camera in games that steer
+  it from the touch position (Fall Buddies).
+- Host side (fixed earlier): while the pointer is locked, gr_render.c takes relative deltas
+  from RAWINPUT (WM_INPUT) instead of `GetCursorPos - centre`, which clamped at the window edge.
+- Cause of the spin: when Pan's finger leaves the view it re-centres (lift, re-press at the
+  start point). The engine sent `u <id>` and `t <id>` before one `s`, and QEMU keeps one down
+  flag per slot, so the guest saw the finger jump back without lifting: a fast reverse swipe.
+- HD-Player flushes the touch frame after every lift and press (Pan move 0x140310450, start
+  0x1403117a0, stop 0x140311dc0 -> flush 0x1402ec550; docs/re/kmm_controls.md 3.2). The
+  engine now ends a frame after each `touch_down` / `touch_up` too. Pan Tweaks 0x80
+  (anti-stuck, in Fall Buddies' keymap) is implemented as well. Confirmed in Fall Buddies.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

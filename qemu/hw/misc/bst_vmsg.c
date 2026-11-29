@@ -688,6 +688,17 @@ static void ost_input_line(BstVmsgState *s, char *l)
     case 'I':                                    /* I ...: image detection (gr_render) */
         gr_imgd_line(l + 1);
         return;
+    case 'o':                                    /* o <0..3>: the guest's display rotation */
+        /* as hcal 7 (OnOrientationChanged). The front-end sends it when the
+         * guest's rotation (dumpsys display) differs from ours: Android 7 only
+         * reports a rotation after its rotation animation, and one made while
+         * the display isn't ready (Lawnchair going portrait at boot) has none,
+         * which left the window landscape with the guest drawing portrait */
+        if (sscanf(l + 1, "%d", &v) == 1 && v >= 0 && v <= 3) {
+            fprintf(stderr, "[bstvmsg] front-end orientation %d\n", v);
+            gr_render_set_orientation(v);
+        }
+        return;
     case 'k':                                    /* k <evdev> <0/1>: key into the guest */
         if (sscanf(l + 1, "%d %d", &x, &v) == 2 && x > 0 && x < 768) {
             qemu_input_event_send_key_linux(NULL, (unsigned)x, v != 0);

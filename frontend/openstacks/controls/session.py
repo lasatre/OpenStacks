@@ -25,11 +25,14 @@ from .runtime import Pan
 from .overlay import Overlay
 
 _RESUMED = re.compile(r"(?:mResumedActivity|topResumedActivity)[:=].*? u\d+ ([\w.]+)/")
+_ROTATION = re.compile(r"^rotation ([0-3])\s*$", re.M)
 
 
 class PackageWatch(QThread):
-    """Polls the guest's foreground package (adb dumpsys) every 1.5 s."""
+    """Polls the guest's foreground package and display rotation (adb dumpsys) every
+    1.5 s."""
     package = Signal(str)
+    rotation = Signal(int)           # the guest's display rotation, every poll
 
     def __init__(self, adb, is_running, parent=None):
         super().__init__(parent)
@@ -44,10 +47,15 @@ class PackageWatch(QThread):
             if self.is_running():
                 try:
                     out = self.adb.shell("sh", "-c", "dumpsys activity activities | grep -E "
-                                         "'mResumedActivity|topResumedActivity'",
+                                         "'mResumedActivity|topResumedActivity'; "
+                                         "dumpsys display | grep -m1 mOverrideDisplayInfo | "
+                                         "grep -o -E 'rotation [0-3]'",
                                          timeout=5)
                     m = _RESUMED.search(out or "")
                     pkg = m.group(1) if m else None
+                    r = _ROTATION.search(out or "")
+                    if r:
+                        self.rotation.emit(int(r.group(1)))
                 except Exception:
                     pkg = None
             if pkg and pkg != self._last:
@@ -83,6 +91,8 @@ class ControlsSession(QObject):
         self.engine.changed.connect(lambda: self.overlay.update())
         self.watch = PackageWatch(adb, lambda: ENGINE.is_running(inst), self)
         self.watch.package.connect(self._on_package)
+        self.watch.rotation.connect(self._on_guest_rotation)
+        self._rot_mismatch = 0
         self._fetch_done.connect(self._fetched)
         self.overlay = Overlay(self._screen_rect, self._overlay_controls, self._aiming,
                                lambda: self.display.window())
@@ -137,6 +147,21 @@ class ControlsSession(QObject):
         return any(isinstance(c, Pan) and c.captures_mouse() for c in self.engine.controls)
 
     # -- the game in front
+    def _on_guest_rotation(self, rot: int) -> None:
+        """Repair a rotation the guest never reported (hcal 7). Android 7 reports only
+        after its rotation animation, and a rotation made before the display is ready
+        (Lawnchair going portrait at boot) has none: the window stayed landscape while
+        the guest drew portrait, sideways. Two polls in a row (~3 s) leave a normal
+        report time to arrive first."""
+        if rot == self.engine.orient or not self.engine.ch.is_open:
+            self._rot_mismatch = 0
+            return
+        self._rot_mismatch += 1
+        if self._rot_mismatch >= 2:
+            self._rot_mismatch = 0
+            self.engine.ch.send(f"o {rot}")
+            self.engine.ch.flush()
+
     def _on_package(self, pkg: str) -> None:
         self.package = pkg
         self.engine.package = pkg

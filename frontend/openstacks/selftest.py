@@ -220,6 +220,31 @@ def check_microphone_none_backend(store: Store | None = None) -> None:
         qe.probe_audio_driver = orig
 
 
+def check_adopted_audio_driver() -> None:
+    """An instance this process did not launch: the driver comes from the record written next
+    to the pidfile at launch, not from probing now (a `none` instance must stay off)."""
+    import tempfile
+    from . import qemu_engine as qe
+    with tempfile.TemporaryDirectory() as d:
+        eng = QemuEngine(logs_dir=d)
+        inst = Instance(name="selftest_adopted", microphone=True)
+        orig = qe.probe_audio_driver
+        try:
+            qe.probe_audio_driver = lambda: "dsound"      # what a probe now would say
+            eng.audio_path(inst.name).write_text("none", encoding="ascii")
+            none_ok = eng.audio_driver_for(inst) == "none" and not eng.mic_effective(inst)
+            eng.audio_path(inst.name).write_text("pa", encoding="ascii")
+            pa_ok = eng.audio_driver_for(inst) == "pa" and eng.mic_effective(inst)
+            eng.audio_path(inst.name).unlink()
+            qe.probe_audio_driver = lambda: "none"
+            fallback = eng.audio_driver_for(inst) == "none"     # no record: probe
+        finally:
+            qe.probe_audio_driver = orig
+    ok = none_ok and pa_ok and fallback
+    _record(PASS if ok else FAIL, "adopted instance reads its audiodev record",
+            f"none={none_ok} pa={pa_ok} fallback={fallback}")
+
+
 def check_microphone_worker() -> None:
     """set_microphone worker: a poll is refused while a set is queued, a crashing monitor does
     not lose the request, and the worker unregisters itself when done."""
@@ -384,6 +409,7 @@ def main() -> int:
     check_argv_shape()
     check_microphone_argv()
     check_microphone_none_backend()
+    check_adopted_audio_driver()
     check_microphone_worker()
     check_hmp_parse()
     check_serial_path_alignment()

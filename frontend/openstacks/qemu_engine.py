@@ -423,6 +423,10 @@ class QemuEngine:
     def pid_path(self, name: str) -> Path:
         return self.logs_dir / f"{name}.pid"
 
+    def audio_path(self, name: str) -> Path:
+        """Next to the pidfile: the -audiodev driver the running QEMU was launched with."""
+        return self.logs_dir / f"{name}.audiodrv"
+
     # -- lifecycle -----------------------------------------------------------
     def start(self, inst: Instance, g: GlobalSettings) -> LaunchResult:
         notes = self._refresh_patches(inst, g)
@@ -512,6 +516,9 @@ class QemuEngine:
         self.instances[inst.name] = inst_obj
         try:
             self.pid_path(inst.name).write_text(str(proc.pid), encoding="ascii")
+            # how this QEMU was started, for a front-end that adopts it later (NOTES 10aa)
+            self.audio_path(inst.name).write_text(
+                self._audio_drv.get(inst.name, ""), encoding="ascii")
         except OSError:
             pass
         return LaunchResult(True, argv, warnings)
@@ -621,9 +628,14 @@ class QemuEngine:
                                                "thread": None, "inst": None, "done": None})
 
     def audio_driver_for(self, inst: Instance) -> str:
-        """The backend this instance was launched with (by this process); an instance started
-        elsewhere is judged by probing now."""
-        return self._audio_drv.get(inst.name) or probe_audio_driver()
+        """The -audiodev driver this instance was launched with: the record written at launch
+        (also by another front-end process that started it), else this process's own launch,
+        else (an instance from before that record existed) a probe now."""
+        try:
+            v = self.audio_path(inst.name).read_text(encoding="ascii").strip()
+        except OSError:
+            v = ""
+        return v or self._audio_drv.get(inst.name) or probe_audio_driver()
 
     def mic_effective(self, inst: Instance) -> bool:
         """What the device's `mic` should be: the setting, unless there is no sound backend
@@ -639,8 +651,13 @@ class QemuEngine:
             st["want"], st["inst"], st["done"] = on, inst, done
             if st["thread"] is not None:
                 return                               # the worker picks the new request up
-            st["thread"] = threading.Thread(target=self._mic_worker, args=(st,), daemon=True)
-            st["thread"].start()
+            t = threading.Thread(target=self._mic_worker, args=(st,), daemon=True)
+            st["thread"] = t                         # registered first: the worker checks it
+            try:
+                t.start()
+            except Exception:
+                st["thread"] = None                  # a failed start must not wedge the mic
+                raise
 
     def _mic_worker(self, st: dict) -> None:
         try:
@@ -650,9 +667,13 @@ class QemuEngine:
                 if st["thread"] is threading.current_thread():
                     st["thread"] = None
                     if st["want"] is not None:       # died (unexpected exception) with a request
-                        st["thread"] = threading.Thread(    # still queued: hand it on
-                            target=self._mic_worker, args=(st,), daemon=True)
-                        st["thread"].start()
+                        t = threading.Thread(target=self._mic_worker, args=(st,),
+                                             daemon=True)      # still queued: hand it on
+                        st["thread"] = t
+                        try:
+                            t.start()
+                        except Exception:
+                            st["thread"] = None
 
     def _mic_loop(self, st: dict) -> None:
         err = ""

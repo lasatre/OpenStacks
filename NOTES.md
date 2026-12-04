@@ -918,7 +918,9 @@ PA_STREAM_START_CORKED) inside `audio_be_open_in`, which bstaudio only calls at 
 so the host's "recording" indicator follows the guest's recording. The Linux path is built
 (argv differs only by `mic=`) but **not live-tested**. The backend is probed at every launch
 (`probe_audio_driver`, a PulseAudio server can come and go) and remembered per instance
-(`audio_driver_for`; an instance started by another process is judged by probing now). With no
+(`audio_driver_for`). `start()` also writes the driver to `<name>.audiodrv` next to the pidfile, so
+a front-end that adopts a running instance (or another process) reads how it was really started
+instead of probing now; an instance from before that record existed falls back to a probe. With no
 server the audiodev is `none`: the front-end then treats the setting as off for that instance
 (`mic_effective`: argv `mic=off`, no qom-set to on, no mismatch re-send, no red dot, the rail
 button shows the off icon and a click only says there is no sound server); selftest checks it,
@@ -941,11 +943,18 @@ counts as idle; after 5 idle ticks (25 before the first data after an open, dsou
 slowly) the input is STALLED: every tick completes the current period with zeros, paced from
 an epoch at the period rate (the first fill is on the stall tick, no gap), so the guest's
 recording keeps moving in real time instead of blocking in ALSA. The stall ends (`delivering
-again`) only once a whole period's worth of bytes has come from the callback, so a trickle is
-not recovery; real data and zeros are not interleaved after that. While stalled the input is
-reopened every 5 s without ending the stall; if the reopen (or the very first open) fails, the
-silence path keeps trying every 5 s while the mic is on and the capture runs (a replugged USB
-mic comes back mid-recording), logging only the first failure. A capture bumps
+again`) only once a whole period's worth of bytes has come from the callback within two ticks, and
+a tick with less than a quarter period counts as idle for stall entry, so a trickle is neither
+data nor recovery; real data and zeros are not interleaved after that. While stalled the input
+is reopened every 5 s without ending the stall; if the reopen (or the very first open) fails, the
+silence path keeps trying while the mic is on and the capture runs, 5 s, 10 s ... backing off to
+60 s apart. Each attempt makes QEMU's audio core log a "Could not create a backend for voice
+'bstaudio-cap'" line (the qemu log is never rotated, hence the backoff); bstaudio itself logs the
+failure once per episode. Whether a retry can succeed depends on the backend: PulseAudio opens a
+new stream each time, so a replugged source can come back mid-recording (not verified here); on
+dsound, if QEMU started with no recording device or microphone access denied, the capture object
+(created once at backend start) does not exist, so retries cannot succeed until QEMU is
+restarted (not verified either; reasoned from `dsoundaudio.c`). A capture bumps
 `capture-sessions` once however many reopens it needs; STALLED is logged once per episode. The
 read callback stops pulling when `buffer/period - 1` periods are waiting for the guest (the
 rest stays in QEMU's buffer, no wrap-around over unread periods). Test hook: `qom-set
@@ -958,7 +967,7 @@ once, one retry (REOPENED), then `delivering again`.
 **Reset.** A device reset stops both streams, closes the input and clears the counters
 (`capture-active` false).
 
-**Short captures.** `capture-sessions` (read-only uint32) counts input opens; the player shows
+**Short captures.** `capture-sessions` (read-only uint32) counts captures that opened the host input (retries within a capture are not counted); the player shows
 the red dot for at least 2 s after the counter moves, so a capture shorter than the 1.5 s poll
 is still visible (a 1 s `AudioRecord` shows ~3 s of dot; Android opens the input twice).
 

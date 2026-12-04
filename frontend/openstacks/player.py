@@ -1086,7 +1086,7 @@ class PlayerWindow(QMainWindow):
         if pane is None:
             self.statusBar().showMessage("No instance tab focused.", 3000)
             return
-        if qemu_engine.audio_driver_for(pane.inst) == "none":
+        if qemu_engine.is_running(pane.inst) and qemu_engine.audio_driver_for(pane.inst) == "none":
             pane.flash("microphone unavailable: no sound server was found when this instance started")
             return
         pane.inst.microphone = not pane.inst.microphone
@@ -1100,7 +1100,8 @@ class PlayerWindow(QMainWindow):
         pane = self.current_pane()
         if pane is None:
             return
-        no_sound = qemu_engine.audio_driver_for(pane.inst) == "none"
+        no_sound = (qemu_engine.is_running(pane.inst)
+                    and qemu_engine.audio_driver_for(pane.inst) == "none")
         on, live = bool(pane.inst.microphone) and not no_sound, pane._mic_shown() and not no_sound
         name = "mic_live" if live else "mic" if on else "mic_off"
         act = self._mic_btn.defaultAction()

@@ -100,10 +100,11 @@ struct BstAudioState {
     bool x_mic_drop;           /* test only: in_cb drops everything (a dead input) */
     /* capture watchdog (input open): keeps periods flowing when the backend stalls */
     uint64_t wd_rx;            /* bytes the read callback delivered since the last tick */
-    uint64_t wd_stall_rx;      /* bytes delivered since the stall began (recovery needs a period) */
+    uint64_t wd_rx_prev;       /* bytes delivered in the tick before (recovery: a period in 2 ticks) */
     bool cap_counted;          /* this capture already bumped capture-sessions */
     bool cap_retry;            /* silence because the input failed: keep retrying it */
     int64_t cap_retry_ns;
+    int64_t cap_retry_delay_ns;    /* backoff: 5 s, doubling to 60 s while the input keeps failing */
     int64_t wd_t0_ns;          /* silence pacing epoch while stalled */
     uint64_t wd_tn;
     unsigned wd_idle;
@@ -330,6 +331,18 @@ static bool bst_audio_open_cap_voice(BstAudioState *s)
     return true;
 }
 
+/* the input failed: keep trying from the silence path, 5 s, 10 s ... up to 60 s apart (each
+ * attempt makes QEMU's audio core log "Could not create a backend", and on dsound with no
+ * recording device at start-up the capture object does not exist, so it cannot succeed) */
+static void bst_audio_retry_arm(BstAudioState *s, int64_t now)
+{
+    if (!s->cap_retry) {
+        s->cap_retry_delay_ns = 5 * NANOSECONDS_PER_SECOND;
+    }
+    s->cap_retry = true;
+    s->cap_retry_ns = now + s->cap_retry_delay_ns;
+}
+
 /* make the capture source match (guest capturing) x (mic allowed): host input
  * voice, or the silence timer */
 static void bst_audio_capture_update(BstAudioState *s)
@@ -355,9 +368,8 @@ static void bst_audio_capture_update(BstAudioState *s)
     if (bst_audio_open_cap_voice(s)) {
         bst_audio_wd_arm(s);
     } else {
-        fprintf(stderr, "[bstaudio] capture: host input open FAILED, silence (retrying every 5 s)\n");
-        s->cap_retry = true;
-        s->cap_retry_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 5 * NANOSECONDS_PER_SECOND;
+        fprintf(stderr, "[bstaudio] capture: host input open FAILED, silence (retrying, backing off to 60 s)\n");
+        bst_audio_retry_arm(s, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
         bst_audio_silence_start(st);
     }
 }
@@ -488,8 +500,9 @@ static void bst_audio_cap_zero_rest(BstAudioState *s)
 /* The host input is open: the backend's read callback paces the periods. If it stops
  * delivering (device unplugged, backend failure) the guest's recording would block, so
  * after 5 idle ticks (one per period; 25 before the first data, dsound starts slowly) this
- * fills silence at the period rate. The stall ends once a whole period's worth of bytes has
- * come from the callback (a trickle is not recovery); until then every tick completes the
+ * fills silence at the period rate (a tick with less than a quarter period of bytes counts
+ * as idle). The stall ends once a whole period's worth of bytes came from the callback
+ * within two ticks (a trickle is not recovery); until then every tick completes the
  * current period with zeros, paced from an epoch. While stalled the input is reopened every
  * 5 s (no new session); if the reopen fails the silence path keeps retrying (cap_retry). */
 static void bst_audio_cap_watchdog(BstAudioState *s)
@@ -498,7 +511,7 @@ static void bst_audio_cap_watchdog(BstAudioState *s)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     int64_t per_ns = (int64_t)st->period_bytes * NANOSECONDS_PER_SECOND /
                      MAX(st->bytes_per_sec, 1u);
-    bool rx = s->wd_rx != 0;
+    bool rx = s->wd_rx >= st->period_bytes / 4;   /* a trickle does not count as data */
     bool backlog = st->pending >= bst_audio_cap_limit(st);
 
     if (!s->wd_stalled) {
@@ -510,7 +523,7 @@ static void bst_audio_cap_watchdog(BstAudioState *s)
         } else if (++s->wd_idle >= (s->wd_seen_data ? 5u : 25u)) {
             s->wd_stalled = true;
             s->wd_stall_ns = now;
-            s->wd_stall_rx = 0;
+            s->wd_rx_prev = 0;
             s->wd_t0_ns = now - per_ns;     /* the fill below is the first period of the epoch */
             s->wd_tn = 0;
             fprintf(stderr, "[bstaudio] capture: host input STALLED, filling silence\n");
@@ -521,9 +534,10 @@ static void bst_audio_cap_watchdog(BstAudioState *s)
             return;
         }
     } else {
-        s->wd_stall_rx += s->wd_rx;
+        uint64_t two = s->wd_rx_prev + s->wd_rx;      /* a period's worth within 2 ticks */
+        s->wd_rx_prev = s->wd_rx;
         s->wd_rx = 0;
-        if (s->wd_stall_rx >= st->period_bytes) {
+        if (two >= st->period_bytes) {
             s->wd_stalled = false;
             s->wd_idle = 0;
             fprintf(stderr, "[bstaudio] capture: host input delivering again\n");
@@ -540,15 +554,14 @@ static void bst_audio_cap_watchdog(BstAudioState *s)
         fprintf(stderr, "[bstaudio] capture: retrying the host input\n");
         bst_audio_close_capture(s);
         if (!bst_audio_open_cap_voice(s)) {
-            fprintf(stderr, "[bstaudio] capture: host input reopen FAILED, silence (retrying every 5 s)\n");
+            fprintf(stderr, "[bstaudio] capture: host input reopen FAILED, silence (retrying, backing off to 60 s)\n");
             s->wd_stalled = false;
-            s->cap_retry = true;
-            s->cap_retry_ns = now + 5 * NANOSECONDS_PER_SECOND;
+            bst_audio_retry_arm(s, now);
             bst_audio_silence_start(st);
             return;
         }
         s->wd_rx = 0;
-        s->wd_stall_rx = 0;
+        s->wd_rx_prev = 0;
     }
     int64_t next = s->wd_t0_ns + (int64_t)(s->wd_tn + 1) * per_ns;   /* paced from the epoch */
     if (next <= now) {
@@ -580,7 +593,9 @@ static void bst_audio_cap_tick(void *opaque)
     if (s->cap_retry && s->mic && s->audio_be) {      /* the input failed: try it again */
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         if (now >= s->cap_retry_ns) {
-            s->cap_retry_ns = now + 5 * NANOSECONDS_PER_SECOND;
+            s->cap_retry_delay_ns = MIN(s->cap_retry_delay_ns * 2,
+                                        60 * NANOSECONDS_PER_SECOND);
+            s->cap_retry_ns = now + s->cap_retry_delay_ns;
             if (bst_audio_open_cap_voice(s)) {
                 bst_audio_wd_arm(s);
                 s->wd_seen_data = true;             /* no slow-start grace on a retry */

@@ -20,6 +20,7 @@ from .. import paths
 from ..qemu_engine import ENGINE, controls_port
 from . import cloud, store
 from .bscfg import ControlsFile
+from . import padnative
 from .engine import Engine
 from .runtime import Pan
 from .overlay import Overlay
@@ -75,6 +76,7 @@ class ControlsSession(QObject):
     status = Signal(str)
     editor_requested = Signal()
     _fetch_done = Signal(str, str)       # package, cloud.fetch result (from a worker thread)
+    gamepad_chosen = Signal(str)         # the menu picked a gamepad routing setting
 
     def __init__(self, inst, adb, display, parent=None, download=lambda: True):
         super().__init__(parent)
@@ -89,6 +91,7 @@ class ControlsSession(QObject):
         self.engine.status.connect(self.status)
         self.engine.text.connect(self._type_text)
         self.engine.changed.connect(lambda: self.overlay.update())
+        self.engine.gamepad_setting = self._gamepad_setting()
         self.watch = PackageWatch(adb, lambda: ENGINE.is_running(inst), self)
         self.watch.package.connect(self._on_package)
         self.watch.rotation.connect(self._on_guest_rotation)
@@ -117,6 +120,17 @@ class ControlsSession(QObject):
         self.overlay.stop()
         self.overlay.deleteLater()
         self.engine.stop()
+
+    # -- gamepad routing (padnative.py)
+    def _gamepad_setting(self) -> str:
+        v = getattr(self.inst, "gamepad", padnative.GAMEPAD_AUTO)
+        return v if v in padnative.GAMEPAD_MODES else padnative.GAMEPAD_AUTO
+
+    def apply_gamepad(self) -> None:
+        """The instance's Gamepad setting (Auto / Game controls / Android) changed."""
+        self.engine.gamepad_setting = self._gamepad_setting()
+        self.engine.update_route()
+        self.status.emit(self.engine.routing_text())
 
     # -- geometry
     def _screen_rect(self) -> Optional[QRect]:
@@ -166,6 +180,7 @@ class ControlsSession(QObject):
         self.package = pkg
         self.engine.package = pkg
         self.reload()
+        self.engine.update_route()       # also while the editor holds the controls
         self._maybe_fetch(pkg)
 
     def _maybe_fetch(self, pkg: str, force: bool = False) -> None:
@@ -288,6 +303,18 @@ class ControlsSession(QObject):
                 act.setChecked(e.scheme is s)
                 g.addAction(act)
                 act.triggered.connect(lambda _=False, n=s.name: self._pick_scheme(n))
+        gm = m.addMenu("Gamepad goes to")
+        gg = QActionGroup(gm)
+        for mode in padnative.GAMEPAD_MODES:
+            act = gm.addAction(padnative.GAMEPAD_LABELS[mode] + (
+                "  (Android for controller games, else game controls)"
+                if mode == padnative.GAMEPAD_AUTO else ""))
+            act.setCheckable(True)
+            act.setChecked(e.gamepad_setting == mode)
+            gg.addAction(act)
+            act.triggered.connect(lambda _=False, v=mode: self.gamepad_chosen.emit(v))
+        gi = gm.addAction(e.routing_text())
+        gi.setEnabled(False)
         m.addSeparator()
         info = m.addAction(self.describe())
         info.setEnabled(False)

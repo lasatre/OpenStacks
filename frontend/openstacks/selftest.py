@@ -90,11 +90,12 @@ def check_store_roundtrip() -> None:
         it.root_image = "Root_patched.vhd"
         it.pgaipc_gr = False
         it.hvmem_mb = 256
+        it.gamepad = "android"
         store.update(it)
         store2 = Store(conf)
         it2 = store2.get_instance("RK")
         ok = (it2.root_image == "Root_patched.vhd"
-              and it2.pgaipc_gr is False and it2.hvmem_mb == 256)
+              and it2.pgaipc_gr is False and it2.hvmem_mb == 256 and it2.gamepad == "android")
         store2.delete("RK")
         _record((PASS if ok else FAIL), "store roundtrip (root_image/pgaipc_gr/hvmem_mb)")
 
@@ -507,6 +508,120 @@ def check_shfl_host_c_test() -> None:
                 "shfl host C test (path confinement, links, read-only)", "; ".join(tail[-6:]))
 
 
+def check_gamepad_native() -> None:
+    """Gamepad as an Android controller (controls/padnative.py, NOTES 10ac): the evdev
+    mapping and axis conventions, slot tracking, hot-plug, and the routing decision."""
+    from .controls import padnative as pn
+
+    btn = [0] * 15
+    ax = [0] * 6
+    # buttons, hat, sticks (vertical axes keep SDL's down-positive sign), analog triggers
+    btn[0] = btn[4] = btn[9] = btn[13] = btn[11] = 1       # A, BACK, LB, DPAD_LEFT, DPAD_UP
+    ax[:] = [-32768, 32767, 1000, -1000, 16384, 32767]
+    v = pn.values(btn, ax)
+    want = {(0, 304): 1, (0, 314): 1, (0, 310): 1, (0, 305): 0, (0, 315): 0,
+            (1, 16): -1, (1, 17): -1,                      # HAT0X left, HAT0Y up
+            (1, 0): -32768, (1, 1): 32767, (1, 2): 1000, (1, 5): -1000,
+            (1, 10): 127, (1, 9): 255, (0, 312): 1, (0, 313): 1}
+    ok1 = all(v[k] == x for k, x in want.items()) and len(v) == 10 + 2 + 4 + 2 + 2
+    btn[11] = btn[13] = 0
+    btn[12] = btn[14] = 1                                  # DOWN + RIGHT
+    v2 = pn.values(btn, [0] * 6)
+    ok1 = ok1 and v2[(1, 17)] == 1 and v2[(1, 16)] == 1 and v2[(0, 312)] == 0
+
+    out: list[str] = []
+    n = pn.NativePads(out.append)
+    ok2 = n.attach(7) == 0 and out == ["p 0 2 0 1"]
+    ok2 = ok2 and n.attach(7) == 0 and len(out) == 1       # never a second create for a live slot
+    ok2 = ok2 and n.attach(9) == 1 and n.attach(11) == 2 and n.attach(12) == 3
+    ok2 = ok2 and n.attach(13) is None                     # a fifth pad: no slot above 3
+    out.clear()
+    b = [0] * 15
+    b[0] = 1
+    a = [0, 0, 0, 0, 0, 0]
+    ok3 = n.update(7, b, a) == 1 and out == ["p 0 0 304 1"]  # only what changed
+    out.clear()
+    ok3 = ok3 and n.update(7, b, a) == 0 and not out       # unchanged: silent
+    a[1] = 5000
+    ok3 = ok3 and n.update(7, b, a) == 1 and out == ["p 0 1 1 5000"]
+    out.clear()
+    n.detach(7)                                            # releases what it holds, then destroys
+    ok4 = out == ["p 0 0 304 0", "p 0 1 1 0", "p 0 2 0 0"]
+    ok4 = ok4 and n.attach(13) == 0                        # the freed slot is reused
+    out.clear()
+    n.update(13, b, a)
+    n.resync(0)                                            # the guest re-created it: re-send
+    out.clear()
+    n.update(13, b, a)
+    ok4 = ok4 and sorted(out) == ["p 0 0 304 1", "p 0 1 1 5000"]
+    out.clear()
+    n.detach_all()
+    ok4 = ok4 and out.count("p 0 2 0 0") == 1 and out[-1].endswith(" 2 0 0") and not n.slots
+    n.forget()
+
+    dec = pn.decide
+    A, C, N = pn.GAMEPAD_AUTO, pn.GAMEPAD_CONTROLS, pn.GAMEPAD_ANDROID
+    ok5 = (dec(A, True, True) and dec(A, True, False) and not dec(A, False, True)
+           and dec(A, False, False) and not dec(C, True, False) and dec(N, False, True)
+           and not dec(C, False, False))
+
+    class _C:                                              # a control with a pad binding / none
+        def __init__(self, names, stick=""):
+            self._n, self.stick = names, stick
+
+        def bound_names(self):
+            return set(self._n)
+    ok5 = ok5 and pn.has_gamepad_bindings([_C(["KeyW"]), _C(["GamepadA"])]) \
+        and pn.has_gamepad_bindings([_C([], "LeftStick")]) \
+        and not pn.has_gamepad_bindings([_C(["KeyW", "MouseLButton"])])
+    ok = ok1 and ok2 and ok3 and ok4 and ok5
+    _record(PASS if ok else FAIL, "gamepad native: mapping, slots, hot-plug, routing",
+            f"values={ok1} slots={ok2} delta={ok3} detach/reuse={ok4} decide={ok5}")
+
+
+def check_gamepad_virtual_sdl() -> None:
+    """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU)."""
+    import os
+    from .controls import padnative as pn
+    from .controls.gamepad import Gamepads
+    from .controls.vpad_test import VirtualPad
+    g = Gamepads()
+    if not g.available:
+        _record(SKIP, "gamepad virtual SDL pad", g.error or "SDL2 not available")
+        return
+    out: list[str] = []
+    n = pn.NativePads(out.append)
+    events: list[str] = []
+    g.on_attach = lambda i, name: (n.attach(i), events.append("attach"))
+    g.on_detach = lambda i: (n.detach(i), events.append("detach"))
+    vp = VirtualPad(g.sdl)
+    try:
+        if vp.attach() != "ok":
+            _record(SKIP, "gamepad virtual SDL pad", "SDL has no virtual joystick support")
+            return
+        for _ in range(3):
+            g._scan_countdown = 0
+            g.pump()
+        vp.command("b 1 1")
+        vp.command("a 0 -32768")
+        vp.command("a 5 32767")
+        g.pump()
+        for i in g.pad_ids():
+            n.update(i, *g.raw(i))
+        got = set(out)
+        ok = ("p 0 2 0 1" in got and "p 0 0 305 1" in got and "p 0 1 0 -32768" in got
+              and "p 0 1 9 255" in got and "p 0 0 313 1" in got and events == ["attach"])
+        vp.detach()
+        for _ in range(3):
+            g._scan_countdown = 0
+            g.pump()
+        ok = ok and events == ["attach", "detach"] and out[-1] == "p 0 2 0 0"
+        _record(PASS if ok else FAIL, "gamepad virtual SDL pad -> native lines",
+                f"{len(out)} lines, events={events}")
+    finally:
+        g.close()
+
+
 def check_hmp_parse() -> None:
     """qom-get replies come back wrapped in the monitor's line-editor echo."""
     from .qemu_engine import hmp_value
@@ -641,6 +756,8 @@ def main() -> int:
     check_transfer_host_side()
     check_export_hostile_names()
     check_shfl_host_c_test()
+    check_gamepad_native()
+    check_gamepad_virtual_sdl()
     check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()

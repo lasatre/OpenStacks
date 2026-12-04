@@ -1225,6 +1225,85 @@ move 4 KiB per HGCM call (no guest page cache for regular reads); `dd bs=8M` giv
 Pie's toybox `dd` wants `bs=8388608`, not `8M`. A guest program needs `cbOut = 28` for the
 HGCM_CONNECT ioctl and `cbOut == cbIn` for calls.
 
+## 10ac. Gamepad as a real Android controller (#15 step 2)
+
+Spec: `docs/re/gamepad_spec.md` (guest module, wire format, HD-Player's logic, what was built,
+live checks).
+
+**How BlueStacks does it.** The guest kernel module `bstinput` creates an input device per
+slot (`BlueStacks Virtual Gamepad[N]`, slots 0..3, 12 buttons, two sticks, two triggers, a
+hat; no uinput, no EV_FF) when it receives bstinput message type 3 on the `inp` service (the
+touch channel): `{u32 3, kind, code, s32 value, slot}` with kind 0 key, 1 axis, 2 create or
+destroy. Every event gets its own SYN. HD-Player routes a pad exclusively either to its
+controls engine or to Android, per `bst.enable_native_gamepad` (0/1/2; auto uses the
+per-app `enableNativeGamePad` flag the guest reports through hcall 22). gcall 0x401 is only a
+broadcast for BlueStacks' console-mode app, which no image has, so it is not sent.
+
+**Guest-side traps handled on the host.** A slot above 3 is out of bounds in three of the four
+modules; a second create for a live slot leaks an input device (Android then sees two pads).
+`bst_vmsg.c` therefore tracks wanted and live slots: it never double-creates, ignores slots
+outside 0..3, clamps axis values to the declared ranges, drops events for slots that do not
+exist, destroys everything when the front-end disconnects, and re-creates the wanted slots 1 s
+after `inp` attaches (bstinput has to register its callback first; queued type-3 messages from
+before are purged). Axis updates coalesce per (slot, code) like touch moves and are limited to
+48 of the 64 queue entries so releases are never the thing that is dropped.
+
+**hcall 22 (SetAppConfigDbParams)** used to be rejected with the shared reject path, which
+wrote its -1 where the caller does not read it and left a stale word at the start of the reply
+window (the bug class in BACKLOG "Unanswered host calls"). It is parsed (package, flag; the
+message length bounds every read) and answered with u32 0 at +0 and +P like hcall 44;
+(package, flag) changes go to the front-end as `N <0|1> <package>`, and are re-sent when the
+front-end connects. hcalls 24, 7, 44, 68 and the props reply are untouched. The guest evaluates
+config.db's rules (`oems`, `prodversion_gte`) itself: with `bst.oem=nxt` Roblox's rule
+(`nxt_mac2`) does not match and it reports 0.
+
+**Front-end.** `controls/padnative.py` (pure, selftest-covered): SDL GameController state ->
+evdev lines, stable slot per pad (lowest free of 4, a fifth pad ignored), release before
+destroy, only changed values per 16 ms tick, and the routing decision. Mapping notes: SDL's
+stick Y is already down-positive like Android's, so (unlike HD-Player, which gets XInput's
+up-positive Y) nothing is negated; triggers go out analog (ABS_BRAKE/ABS_GAS 0..255) plus the
+digital BTN_TL2/TR2 from 30/255 (HD-Player binarises them); no host deadzone; Guide has no
+target. Routing (`Engine.update_route`): per-instance `gamepad=auto|controls|android`
+(Manager > Settings > Gamepad, and the game-controls menu). Auto goes to Android when the
+foreground app is flagged (hcall 22) or the loaded scheme has no gamepad binding (`Gamepad*`
+key or `GamepadStick`) or game controls are off, otherwise to the controls; the second rule is
+ours (BlueStacks only has the flag) so controller games missing from config.db still work.
+The two ways never overlap: switching releases the controls' pad keys and sticks, or zeroes
+and destroys the devices. Native routing ignores window focus (HD-Player's poll thread does
+too). The player shows it in the game-controls button's tooltip and in the activity log.
+`Gamepads` got hot-plug callbacks and a 4 Hz scan (was every ~4 s, and only while the controls
+were polling).
+
+**Test hook.** SDL state is per process, so for the checks the front-end can open a scriptable
+SDL virtual joystick (`OST_VIRTUAL_PAD=<port>`, `controls/vpad_test.py`, driver
+`tools/gamepad_vpad.py`; SDL 2.30's default virtual mapping makes it an Xbox-style
+GameController; trigger axes rest at -32768, not 0). `tools/gamepad_tester` builds a tiny
+test app (controllers, held keys, axes, last events). Evidence: `work/evidence/gamepad/`.
+
+**Verified** (Android13 Tiramisu64 and Pie64): `getevent -lp` lists the device with the
+expected keys/axes, `getevent -lt` the scripted buttons, hat, sticks (down = +32767) and
+triggers with the right codes and values; `dumpsys input` says `KEYBOARD | GAMEPAD |
+JOYSTICK`; the test app shows the pad with all axes and held buttons; the device disappears on
+unplug, on routing to game controls and when the app closes (dmesg created = destroyed);
+replugging creates it once. Slots 0/1/3 together (`...Gamepad`, `...Gamepad1`, `...Gamepad3`),
+triple create = one device, slots 4/7/-1 and undeclared axes ignored, out-of-range values
+clamped. Mode switching on Android13 with a game that has a stick-bound scheme: Auto = controls
+(touch events only, no type-3), Android = pad only (no touch), `N 1`/`N 0` switch Auto. A QEMU
+restart with the pad plugged in creates the slot 1 s after `inp` attaches.
+
+**Not verified.** A physical controller (only SDL's virtual one). A game for which the guest
+sends `nativeGamepad=1` (none installed; that case was driven with an injected `N` line).
+Rumble (no EV_FF on the device; HD-Player's vibration is host-side), Guide button. A bstinput
+reload without restarting QEMU. Nougat64 and Rvc64 (same tables, not booted). Linux (the same
+code; built on the Windows box only).
+
+**Gotchas.** Android 13's framework renames the device for apps (`InputDevice.getName()` is
+`Synaptics-<id>`; `dumpsys input` and the kernel keep the real name). Android 9 reports the
+triggers as AXIS_BRAKE/GAS only, Android 13 also as LTRIGGER/RTRIGGER. A guest `reboot` leaves
+QEMU paused (`-no-reboot -no-shutdown`), so "reboot" means restarting the instance.
+`/data/downloads/.config_user.db` is not writable from adb root. Heredocs in this shell
+choke on unbalanced quotes; write files with an editor tool.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

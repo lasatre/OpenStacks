@@ -209,6 +209,44 @@ def main() -> int:
                     f.write(src)
                 print("patched util/main-loop.c (fd_set larger than FD_SETSIZE)")
 
+    # dsound: realize() failed outright when DirectSoundCapture could not be created or
+    # initialised (a PC without any recording device, or microphone access denied), so
+    # the whole instance refused to start even though playback was fine and the guest
+    # only needs capture when an app records. Make it non-fatal: no capture object means
+    # audio_be_open_in fails (dsound_init_in checks it) and bstaudio delivers silence.
+    dsa = os.path.join(tree, "audio", "dsoundaudio.c")
+    if os.path.exists(dsa):
+        with open(dsa, "r", encoding="utf-8", newline="") as f:
+            src = f.read()
+        if "bst-patch: capture optional" in src:
+            print("audio/dsoundaudio.c already patched")
+        else:
+            eol = "\r\n" if "\r\n" in src else "\n"
+            a1 = ('        dserror_set(errp, hr, "Could not create DirectSoundCapture instance");' + eol +
+                  '        return false;' + eol)
+            a2 = ('        dserror_set(errp, hr, "Could not initialize DirectSoundCapture");' + eol +
+                  '        return false;' + eol)
+            a3 = '    hr = IDirectSoundCapture_Initialize (s->dsound_capture, NULL);' + eol
+            if a1 not in src or a2 not in src or a3 not in src:
+                # all three anchors or nothing: a half-applied patch would call Initialize on NULL
+                print("ERROR: audio/dsoundaudio.c capture init block not found (QEMU version "
+                      "changed?); refusing to build with a half-patched dsound")
+                return 1
+            else:
+                n = ('        /* bst-patch: capture optional */' + eol +
+                     '        warn_report("dsound: no usable capture device (0x%lx), recording off",' + eol +
+                     '                    (unsigned long)hr);' + eol)
+                src = src.replace(a1, n + '        s->dsound_capture = NULL;' + eol)
+                src = src.replace(a3, '    hr = s->dsound_capture ?' + eol +
+                                  '         IDirectSoundCapture_Initialize(s->dsound_capture, NULL) : S_OK;' + eol)
+                src = src.replace(a2, '        if (s->dsound_capture) {' + eol +
+                                  n.replace('        ', '            ') +
+                                  '            IDirectSoundCapture_Release(s->dsound_capture);' + eol +
+                                  '            s->dsound_capture = NULL;' + eol + '        }' + eol)
+                with open(dsa, "w", encoding="utf-8", newline="") as f:
+                    f.write(src)
+                print("patched audio/dsoundaudio.c (DirectSoundCapture optional)")
+
     print("done - now run configure and ninja")
     return 0
 

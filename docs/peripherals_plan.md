@@ -24,6 +24,8 @@ paravirtual devices, and passthrough takes the device away from the host.
 ## Plan, in order of value
 
 ### 1. Microphone (the reported bug)
+**Landed (branch peripherals-mic, NOTES 10aa):** items 1-3 are done on Windows: capture through the audiodev input voice (open only between ops 0xb and 0xc, silence watchdog if it stalls), `mic` / `capture-active` / `capture-sessions` QOM properties, per-instance `microphone` setting (default off, applied live with or without a player window), player rail button, indicator and tab marker, dsound no longer blocks start-up on a PC without a recording device. Verified on Android 13 and 9 with AudioRecord (tone, TTS speech) and Google app voice search on Android 13. Not verified: Gemini voice input (no Gemini app on the images), Linux `pa` (built, not live-tested), the no-recording-device path (reasoned from source). The original plan text follows.
+
 1. **Host capture:** open the QEMU audiodev input voice (`AUD_open_in`) in `bst_audio.c` with
    the rate, bits and channels from capture config (op 0xa). Fill the capture ring
    (`+0x1000`) in periods, bump the completed-periods counter (`+0x800`) and raise event 13,

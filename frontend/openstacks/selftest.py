@@ -156,6 +156,145 @@ def check_argv_shape(store: Store | None = None) -> None:
             f"-serial -> {eng.serial_log_path(inst)}")
 
 
+def check_microphone_argv(store: Store | None = None) -> None:
+    """Microphone setting -> bstaudio mic=on|off (default off), audiodev kept for input."""
+    store = store or Store()
+    eng = QemuEngine()
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
+    if src is None:
+        _record(SKIP, "microphone argv", "no instances in conf")
+        return
+    from dataclasses import replace
+    try:
+        res = {}
+        for on in (False, True):
+            argv, _w = eng.build_argv(replace(src, microphone=on), store.global_settings)
+            dev = next((a for a in argv if a.startswith("bstaudio")), "")
+            res[on] = (dev, "-audiodev" in argv)
+    except Exception as e:
+        _record(SKIP, "microphone argv", f"cannot build: {e}")
+        return
+    if "bstaudio" not in " ".join(src.device_list() or ["bstaudio"]) and not res[False][0]:
+        _record(SKIP, "microphone argv", "instance has no bstaudio")
+        return
+    ok = (Instance().microphone is False and "mic=off" in res[False][0]
+          and "mic=on" in res[True][0] and res[True][1])
+    _record(PASS if ok else FAIL, "microphone argv (default off, mic=on|off, audiodev)",
+            f"off: {res[False][0]}; on: {res[True][0]}")
+
+
+def check_microphone_none_backend(store: Store | None = None) -> None:
+    """The sound backend is probed per launch and remembered per instance: with audiodev none
+    mic=off whatever the setting says and the engine never wants the device's mic on (no
+    false in-use dot, no re-send loop); a later launch with a backend turns it back on."""
+    from dataclasses import replace
+    from . import qemu_engine as qe
+    store = store or Store()
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
+    if src is None:
+        _record(SKIP, "microphone none backend", "no instances in conf")
+        return
+    orig = qe.probe_audio_driver
+    eng = QemuEngine()
+    try:
+        a = replace(src, name="selftest_a", microphone=True)
+        b = replace(src, name="selftest_b", microphone=True)
+        qe.probe_audio_driver = lambda: "none"
+        argv, _w = eng.build_argv(a, store.global_settings)
+        dev = next((x for x in argv if x.startswith("bstaudio")), "")
+        none_ok = ("mic=off" in dev and "mic=on" not in dev and not eng.mic_effective(a)
+                   and "none,id=snd0" in argv[argv.index("-audiodev") + 1])
+        qe.probe_audio_driver = lambda: "dsound"
+        eng.build_argv(b, store.global_settings)
+        per_inst = (not eng.mic_effective(a)) and eng.mic_effective(b)      # a still "none"
+        eng.build_argv(a, store.global_settings)                            # relaunch, server back
+        relaunch = eng.mic_effective(a)
+        ok = none_ok and per_inst and relaunch
+        _record(PASS if ok else FAIL, "microphone: per-launch backend, none keeps it off",
+                f"none={none_ok} per-instance={per_inst} relaunch={relaunch}")
+    except Exception as e:
+        _record(SKIP, "microphone none backend", f"cannot build: {e}")
+    finally:
+        qe.probe_audio_driver = orig
+
+
+def check_adopted_audio_driver() -> None:
+    """An instance this process did not launch: the driver comes from the record written next
+    to the pidfile at launch, not from probing now (a `none` instance must stay off)."""
+    import tempfile
+    from . import qemu_engine as qe
+    with tempfile.TemporaryDirectory() as d:
+        eng = QemuEngine(logs_dir=d)
+        inst = Instance(name="selftest_adopted", microphone=True)
+        orig = qe.probe_audio_driver
+        try:
+            qe.probe_audio_driver = lambda: "dsound"      # what a probe now would say
+            eng.audio_path(inst.name).write_text("none", encoding="ascii")
+            none_ok = eng.audio_driver_for(inst) == "none" and not eng.mic_effective(inst)
+            eng.audio_path(inst.name).write_text("pa", encoding="ascii")
+            pa_ok = eng.audio_driver_for(inst) == "pa" and eng.mic_effective(inst)
+            eng.audio_path(inst.name).unlink()
+            qe.probe_audio_driver = lambda: "none"
+            fallback = eng.audio_driver_for(inst) == "none"     # no record: probe
+        finally:
+            qe.probe_audio_driver = orig
+    ok = none_ok and pa_ok and fallback
+    _record(PASS if ok else FAIL, "adopted instance reads its audiodev record",
+            f"none={none_ok} pa={pa_ok} fallback={fallback}")
+
+
+def check_microphone_worker() -> None:
+    """set_microphone worker: a poll is refused while a set is queued, a crashing monitor does
+    not lose the request, and the worker unregisters itself when done."""
+    import time as _t
+    eng = QemuEngine()
+    inst = Instance(name="selftest_w", monitor_port=1)
+    st = eng._mic_state(inst.name)
+    st["want"] = True                                  # a set queued, nothing started yet
+    stale = eng.poll_microphone(inst) is None
+    st["want"] = None
+    calls = []
+    eng.is_running = lambda i: True
+    def boom(i, cmds, timeout=3.0):
+        calls.append(cmds[0])
+        raise ValueError("not an OSError")
+    eng.monitor_many = boom
+    import openstacks.qemu_engine as qe
+    orig_sleep = real_sleep = qe.time.sleep
+    qe.time.sleep = lambda x: None
+    got = []
+    try:
+        eng.set_microphone(inst, True, lambda ok, msg: got.append((ok, msg)))
+        for _ in range(100):
+            if got:
+                break
+            real_sleep(0.05)
+    finally:
+        qe.time.sleep = orig_sleep
+    for _ in range(50):
+        if st["thread"] is None:
+            break
+        real_sleep(0.02)
+    ok = stale and len(calls) == 8 and got and got[0][0] is False and st["thread"] is None
+    _record(PASS if ok else FAIL, "microphone worker (stale poll, exceptions, unregister)",
+            f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
+
+
+def check_hmp_parse() -> None:
+    """qom-get replies come back wrapped in the monitor's line-editor echo."""
+    from .qemu_engine import hmp_value
+    echo = "qom-get /machine/peripheral/bstaudio0 mic" + '\x1b' + "[K" + '\r\n'
+    cases = [(echo + "true" + '\r\n' + "(qemu) ", True), (echo + "false" + '\r\n' + "(qemu) ", False),
+             (echo + "7" + '\r\n' + "(qemu) ", 7), (echo + "(qemu) ", None), ("", None)]
+    redraw = ("(qemu) q" + '\x1b' + "[K" + "qo" + '\x1b' + "[K" + "qom-get x y" + '\r\n' + "false" + '\r\n' + "(qemu) ")
+    cases.append((redraw, False))
+    cases.append((echo + "true" + "\r\n(qemu) \r\n(qemu) ", True))   # stacked prompts
+    bad = [(o, hmp_value(o)) for o, want in cases if hmp_value(o) != want]
+    _record(FAIL if bad else PASS, "hmp qom-get parsing", f"{bad}" if bad else "bool/int/empty ok")
+
+
 def check_serial_path_alignment() -> None:
     eng = QemuEngine()
     inst = Instance(name="Ali")
@@ -268,6 +407,11 @@ def main() -> int:
     check_store_roundtrip()
     check_append()
     check_argv_shape()
+    check_microphone_argv()
+    check_microphone_none_backend()
+    check_adopted_audio_driver()
+    check_microphone_worker()
+    check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()
     check_adb_graceful_failures()

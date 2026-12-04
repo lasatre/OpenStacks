@@ -356,6 +356,8 @@ so the pristine image is never modified (user data lives on Data_ost1.qcow2).
 
 ## 10g. Phase 69: audio playback (bstaudio)
 
+(Capture is implemented in 10aa; this section is the protocol decode.)
+
 Decode (Sonnet subagent; dev/re_scratch/{dis,ro,reladata}.txt). It corrects the old stub:
 events at BAR1+0x000 (7 = playback period, 13 = capture), command mailbox at BAR1+0x400
 {op, -, len, payload @+0x0c} + doorbell BAR0+0x00 (nothing read back), IRQ ack BAR0+0x08,
@@ -881,6 +883,132 @@ entry points, I-variant tex/sampler parameters to the integer ones, replies of t
 guest reads for the getters (label getters and glGetUCTList answered with zeros), the rest dropped
 and logged once ("gles2: BlueStacks opcode N ... consumed"). Dropped draws (BaseVertex,
 Compressed*Cache) would show as missing geometry/textures; not seen yet.
+
+## 10aa. Microphone (bstaudio capture, #15 step 1)
+
+Capture used to deliver silence (10g). It now records from the host microphone through QEMU's
+audio layer, off by default.
+
+**Device (`bst_audio.c`).** Op 0xa (capture config) only stores rate/bits/channels/ring/period.
+Op 0xb (start) opens an input voice (`audio_be_open_in`, same `audsettings` as the config) when
+the `mic` property is on and an audiodev exists; op 0xc (stop) and a new 0xa close it. The
+backend's read callback copies into the capture ring (+0x1000) at `n*period + in_period`
+(wrapping, like the playback side) and on each full period runs the same `period_done` as
+playback: counter +0x800, event 13, next event only after the BAR0+0x08 ack. Playback and
+capture share one event/ack queue, so they cannot break each other. QEMU's mixeng sits between
+the backend and the voice and resamples/converts, so the guest's 48000 Hz / 2 ch / S16 request
+works whatever the host device runs at. Fallbacks, each logged: no audiodev, `mic` off or an
+open failure start the old real-time silence timer. Period 4096 B at 192000 B/s is 21.3 ms,
+the ring 16384 B is 4 periods; every test below recorded the expected byte count in real time
+(no gaps).
+
+**QOM properties** on `/machine/peripheral/bstaudio0`: `mic` (bool, default off; `-device
+bstaudio,...,mic=on|off`, and settable at run time with `qom-set`: it opens/closes the host
+input even in the middle of a recording, the guest keeps getting periods, silent while off) and
+`capture-active` (read-only: the guest is recording and the host input is open). The player
+polls it with `qom-get` over the monitor port every 1.5 s while the instance runs (whatever the
+setting says, so a device that disagrees with it is noticed). Log lines: `microphone enabled|disabled`, `capture start (mic on|off)`,
+`capture: host input OPENED <rate> Hz ...`, `capture: host input CLOSED`, `capture stop`,
+`capture: silence (microphone disabled|no audiodev)`.
+
+**Audiodev.** Windows keeps `-audiodev dsound,id=snd0`; the input side is on by default (this
+build has `none dbus dsound wav`, no wasapi). Linux keeps `pa` (PipeWire through
+pipewire-pulse); QEMU's paaudio connects the record stream (uncorked, no
+PA_STREAM_START_CORKED) inside `audio_be_open_in`, which bstaudio only calls at capture start,
+so the host's "recording" indicator follows the guest's recording. The Linux path is built
+(argv differs only by `mic=`) but **not live-tested**. The backend is probed at every launch
+(`probe_audio_driver`, a PulseAudio server can come and go) and remembered per instance
+(`audio_driver_for`). `start()` also writes the driver to `<name>.audiodrv` next to the pidfile, so
+a front-end that adopts a running instance (or another process) reads how it was really started
+instead of probing now; an instance from before that record existed falls back to a probe. With no
+server the audiodev is `none`: the front-end then treats the setting as off for that instance
+(`mic_effective`: argv `mic=off`, no qom-set to on, no mismatch re-send, no red dot, the rail
+button shows the off icon and a click only says there is no sound server); selftest checks it,
+including a relaunch once the server is back.
+
+**dsound without a recording device.** dsound's `realize()` created DirectSoundCapture
+unconditionally and failed the whole audiodev on error, so a PC with no recording device (or
+microphone access denied for desktop apps) could not start any instance, even with the setting
+off. `qemu/apply_to_tree.py` now patches `audio/dsoundaudio.c` (`bst-patch: capture optional`):
+a capture failure only logs a warning and leaves `dsound_capture` NULL; `dsound_init_in` already
+returns -1 for that, `audio_be_open_in` fails, and bstaudio logs `host input open FAILED,
+silence` and delivers silence. Playback is unaffected. Verified: the patched build runs and
+records normally with a microphone. **Not verified:** the failure path itself (there is no way
+here to remove the recording device or revoke access without changing host settings); it is
+reasoned from `dsoundaudio.c`.
+
+**Watchdog.** While the input is open the capture timer ticks once per period and the read
+callback counts the bytes it delivers. A tick with no bytes (and the guest not backlogged)
+counts as idle; after 5 idle ticks (25 before the first data after an open, dsound starts
+slowly) the input is STALLED: every tick completes the current period with zeros, paced from
+an epoch at the period rate (the first fill is on the stall tick, no gap), so the guest's
+recording keeps moving in real time instead of blocking in ALSA. The stall ends (`delivering
+again`) only once a whole period's worth of bytes has come from the callback within two ticks, and
+a tick with less than a quarter period counts as idle for stall entry, so a trickle is neither
+data nor recovery; real data and zeros are not interleaved after that. While stalled the input
+is reopened every 5 s without ending the stall; if the reopen (or the very first open) fails, the
+silence path keeps trying while the mic is on and the capture runs, 5 s, 10 s ... backing off to
+60 s apart. Each attempt makes QEMU's audio core log a "Could not create a backend for voice
+'bstaudio-cap'" line (the qemu log is never rotated, hence the backoff); bstaudio itself logs the
+failure once per episode. Whether a retry can succeed depends on the backend: PulseAudio opens a
+new stream each time, so a replugged source can come back mid-recording (not verified here); on
+dsound, if QEMU started with no recording device or microphone access denied, the capture object
+(created once at backend start) does not exist, so retries cannot succeed until QEMU is
+restarted (not verified either; reasoned from `dsoundaudio.c`). A capture bumps
+`capture-sessions` once however many reopens it needs; STALLED is logged once per episode. The
+read callback stops pulling when `buffer/period - 1` periods are waiting for the guest (the
+rest stays in QEMU's buffer, no wrap-around over unread periods). Test hook: `qom-set
+.../bstaudio0 x-mic-drop on|off` makes the read callback ignore the input. Evidence
+(`r5_dead.*`, `r5_dead_log.txt`): a 14 s `AudioRecord` with the input dropped for 7 s returned
+13.2 s of audio (the shortfall is recorder start-up, the same as in plain recordings), exactly
+0.0 RMS while dropped and clean real signal as soon as it was restored; the log has STALLED
+once, one retry (REOPENED), then `delivering again`.
+
+**Reset.** A device reset stops both streams, closes the input and clears the counters
+(`capture-active` false).
+
+**Short captures.** `capture-sessions` (read-only uint32) counts captures that opened the host input (retries within a capture are not counted); the player shows
+the red dot for at least 2 s after the counter moves, so a capture shorter than the 1.5 s poll
+is still visible (a 1 s `AudioRecord` shows ~3 s of dot; Android opens the input twice).
+
+**Front-end.** Instance field `microphone` (bool, default false), a "Microphone" checkbox in the
+instance settings, a rail button in the player (slashed mic = off, mic = on, mic with a red dot =
+the device reports a capture; a click toggles the setting) and a `● mic` suffix on the tab.
+Applying the setting goes through `QemuEngine.set_microphone`: one serialized worker per
+instance (the monitor takes one client), latest request wins (the worker unregisters itself
+under the lock when it has nothing left, so a request is never lost), retried while the monitor
+is not up yet, verified by reading `mic` back. The manager's settings dialog calls it for a running
+instance whether or not a player window is open, and validates a copy of the instance first
+(a rejected dialog changes nothing). The player pane polls `mic`, `capture-active` and
+`capture-sessions` over one monitor connection every 1.5 s whenever the instance runs (not only
+when the setting is on), re-sends the setting if the device disagrees (ignoring a poll that started before the latest
+set request), re-sends it when the QEMU pid changes (and restarts the `capture-sessions`
+baseline, only increases show the dot), drives the dot from the device alone, and stops its timer in `shutdown()`.
+`selftest` checks the argv for mic on/off and the qom-get parser (`hmp_value`).
+
+**Evidence** (dev box, host mic about a foot from the speakers, `work/evidence/mic/`; recorder:
+`tools/mic_probe`, real `AudioRecord`):
+- Android 13: a host 1 kHz tone was recorded as dominant 1000 Hz, RMS about 6700 against a 0.4
+  RMS silent baseline. Windows TTS "What is the weather like in Paris today": speech RMS about
+  1400 vs the same baseline. Google app voice search (existing sign-in, mic button in the
+  search bar) recognised "What is the weather like in Paris today?".
+- Android 9: tone dominant 1000 Hz (RMS about 1500-2000 on the tone), speech RMS about 100-130
+  on the words. Its capture gain is lower than Android 13's (guest mixer).
+- Setting off: recording while sound played gave exactly 0.0 RMS (digital silence, not the
+  noise floor) and the log has no `OPENED`; `qom-set mic on` in the middle of a recording turned
+  silence into the noise floor and the log shows OPENED at that point.
+- Indicator: tab `Android13 ● mic` and the red-dot icon while recording, gone afterwards.
+
+**Gotchas.** `AudioRecord` from `app_process` on Android 9 segfaults in `native_setup` (null op
+package name) unless an Application context is faked (`REC_CTX=1`), and its shell uid lacks
+RECORD_AUDIO (use `su`). Android 13's `VOICE_COMMAND`/`WEB_SEARCH` intents go to Google's
+hands-free activity, which refuses without a headset; use the mic button in the Google app's
+search bar. Keep test sounds quiet and low-pitched; speech is better than a 1 kHz tone.
+
+**Not done.** Linux `pa` capture untested; Gemini voice input untested (no Gemini app on
+the images; Google app voice search is what was tested); no host input device choice, no input
+volume property; Windows' own microphone privacy setting for desktop apps still applies (a
+denied app gets silence from dsound or, with the patch, a failed open and silence from us).
 
 ## 11. Next
 

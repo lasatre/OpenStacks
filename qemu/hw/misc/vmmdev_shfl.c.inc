@@ -48,9 +48,37 @@
 #define SHFL_HANDLE_NIL             UINT64_MAX
 #define SHFL_MAX_HANDLES            1024    /* per client */
 #define SHFL_MAX_HANDLES_TOTAL      1536    /* all clients: host fds/handles are finite */
+#define SHFL_FD_RESERVE             512     /* POSIX: fds left to the rest of QEMU */
+#define SHFL_MIN_HANDLES_TOTAL      64
 #define SHFL_MAX_CLIENTS            8       /* vboxsf uses one; the rest are tools */
 
 static unsigned g_shfl_open_handles;
+static unsigned g_shfl_max_total = SHFL_MAX_HANDLES_TOTAL;   /* shfl_limits_init */
+
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
+/* POSIX hosts hold one fd per open guest handle. QEMU raised its soft RLIMIT_NOFILE to the
+ * hard limit at start (os_setup_limits), so a low `ulimit -n` (1024) is not the cap; but
+ * when the hard limit itself is low, keep SHFL_FD_RESERVE fds for the rest of QEMU (sockets,
+ * gfxstream, eventfds) and refuse guest opens with "too many open files" at our own cap
+ * instead of letting EMFILE hit whichever part of QEMU opens a file next (NOTES 10af.6).
+ * Windows: handles are not limited this way. Called at realize, before any guest call. */
+static void shfl_limits_init(void)
+{
+#ifndef _WIN32
+    struct rlimit rl;
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
+        rl.rlim_cur < (rlim_t)SHFL_MAX_HANDLES_TOTAL + SHFL_FD_RESERVE) {
+        rlim_t room = rl.rlim_cur > SHFL_FD_RESERVE ? rl.rlim_cur - SHFL_FD_RESERVE : 0;
+        g_shfl_max_total = MAX(SHFL_MIN_HANDLES_TOTAL, (unsigned)room);
+        fprintf(stderr, "[vmmdev] open-file limit %llu: shared folder handles capped at %u\n",
+                (unsigned long long)rl.rlim_cur, g_shfl_max_total);
+    }
+#endif
+}
 
 #define SHFL_INFO_SET               0x1
 #define SHFL_INFO_SIZE              0x4
@@ -104,7 +132,7 @@ static void shfl_client_free(ShflClient *cl)
 static bool shfl_handle_room(ShflClient *cl)
 {
     return g_hash_table_size(cl->handles) < SHFL_MAX_HANDLES &&
-           g_shfl_open_handles < SHFL_MAX_HANDLES_TOTAL;
+           g_shfl_open_handles < g_shfl_max_total;
 }
 
 static uint64_t shfl_handle_add(ShflClient *cl, uint32_t root, ShflObj *o)

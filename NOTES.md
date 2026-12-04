@@ -1839,6 +1839,28 @@ in front with routing Android and with Auto (Settings has no gamepad binding); r
 Settings stays. Selftest `check_gamepad_guide` (edge table, no key sent for Guide). Not checked: a
 physical pad's Guide (the owner's pads; Windows may route it to the Game Bar first), Pie64.
 
+### 10af.6 Shared folder on Linux: open-file limit
+
+The BACKLOG worry (a soft `ulimit -n` of 1024 makes the Linux host layer's opens fail with EMFILE
+before the 1536-handle cap) does not happen: QEMU itself raises its soft RLIMIT_NOFILE to the hard
+limit at start (`os_setup_limits()` in os-posix.c, called early in qemu_init). Checked in
+OpenStacksDev (`work/evidence/backlog-a/nofile_qtest_linux.txt`): started with soft 1024 or 256 and
+hard 1048576, `/proc/<pid>/limits` shows 1048576/1048576; with hard 2048, 2048/2048. So no preexec
+in qemu_engine (it would duplicate QEMU's own code; decision).
+
+What was left is a low *hard* limit, where QEMU's other users of fds (sockets, gfxstream, eventfds,
+disk images) would meet EMFILE at a random point once the guest holds many files. `vbox-vmmdev` now
+reads the limit at realize when a share is attached and, below 1536 + 512, caps the shared folder's
+handles at limit - 512 (at least 64), logging `[vmmdev] open-file limit 1024: shared folder handles
+capped at 512`; the guest gets "too many open files" (VERR_TOO_MANY_OPEN_FILES) from our cap, as it
+did at 1536. Windows is unchanged (no such per-process limit).
+
+**Test:** `qemu/tests/nofile_qtest.py` (Linux, run by selftest `check_nofile_qtest`; SKIP on
+Windows): soft 256 at launch -> soft = hard in /proc; no cap line with a high hard limit; hard
+1024 -> cap 512. Passed on the Linux build in WSL; the Windows build compiles the guarded code out
+(shfl host C test still 88/88). Not checked: a guest actually opening 500+ files against the cap
+(needs a Linux host instance; the cap check itself is the existing one with a variable bound).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

@@ -979,6 +979,32 @@ def check_export_adb_tree() -> None:
             f"copied={got} escaped={escaped} content={content_ok}; {res[:90]}")
 
 
+def check_nofile_qtest() -> None:
+    """Linux: qemu/tests/nofile_qtest.py (NOTES 10af.6): QEMU runs with its soft open-file
+    limit at the hard limit whatever `ulimit -n` it was started with, and caps the shared
+    folder's handles below a low hard limit."""
+    from . import qemu_engine as qe
+    if sys.platform == "win32":
+        _record(SKIP, "open-file limit qtest", "Linux only (Windows handles are not capped so)")
+        return
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / "qemu" / "tests" / "nofile_qtest.py"
+    qemu = Store().global_settings.resolved_qemu_path()
+    if not script.exists() or not qemu or "vbox-vmmdev" not in qe.qemu_device_map(qemu):
+        _record(SKIP, "open-file limit qtest", "no source checkout or no QEMU with vbox-vmmdev")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), qemu], capture_output=True, text=True,
+                           errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        _record(FAIL, "open-file limit qtest", "timed out")
+        return
+    fails = [l for l in r.stdout.splitlines() if l.startswith("[FAIL]")]
+    _record(PASS if r.returncode == 0 else FAIL, "open-file limit qtest (soft = hard, cap)",
+            "; ".join(fails[:2]) or r.stdout.strip().splitlines()[-1:][0] if r.stdout.strip()
+            else r.stderr[-200:])
+
+
 def check_shfl_host_c_test() -> None:
     """Build and run the C test of the shared-folder host layer (qemu/tests/shfl_host_test.c:
     path validation and confinement, links, read-only shares) when a C compiler is around."""
@@ -1475,6 +1501,7 @@ def main() -> int:
     check_export_hostile_names()
     check_export_adb_tree()
     check_shfl_host_c_test()
+    check_nofile_qtest()
     check_gamepad_native()
     check_gamepad_guide()
     check_gamepad_virtual_sdl()

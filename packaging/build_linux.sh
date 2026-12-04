@@ -85,12 +85,48 @@ fi
 "$VENV/bin/python" -m pip install -q -r frontend/requirements.txt pyinstaller
 "$VENV/bin/python" -m PyInstaller --noconfirm --log-level WARN --distpath "$WORK/dist" \
   --workpath "$WORK/build-pyi" packaging/openstacks.spec
-# camera (NOTES 10ad): the Qt Multimedia FFmpeg plugin must find every library it links in the
-# bundle or on every desktop; the spec once dropped Qt6Quick/Qml and the backend did not load
-PLUGIN="$WORK/dist/OpenStacks/_internal/PySide6/Qt/plugins/multimedia/libffmpegmediaplugin.so"
-[ -f "$PLUGIN" ] || { echo "Qt Multimedia FFmpeg plugin missing from the bundle"; exit 1; }
-missing=$(LD_LIBRARY_PATH="$WORK/dist/OpenStacks/_internal:$WORK/dist/OpenStacks/_internal/PySide6/Qt/lib" \
-  ldd "$PLUGIN" | grep "not found" || true)
+# camera (NOTES 10ad): every library the Qt Multimedia pieces need (the FFmpeg backend plugin,
+# Qt6Multimedia, the Python module, and what those pull from the bundle) must be bundled or be
+# one an AppImage leaves to the system: the AppImage excludelist (pkg2appimage, below) plus
+# libpulse (QEMU needs it too). PySide6 6.12.1's Qt6Multimedia links libva/libva-drm itself:
+# they come from the build machine (libva2 libva-drm2) and are bundled; the VA drivers stay
+# system-side (hardware decoding only, the camera works without them).
+B="$WORK/dist/OpenStacks/_internal"
+SYSTEM_OK=" ld-linux.so.2 ld-linux-x86-64.so.2 libanl.so.1 libBrokenLocale.so.1 libcidn.so.1 \
+  libc.so.6 libdl.so.2 libm.so.6 libmvec.so.1 libnss_compat.so.2 libnss_dns.so.2 \
+  libnss_files.so.2 libnss_hesiod.so.2 libnss_nisplus.so.2 libnss_nis.so.2 libpthread.so.0 \
+  libresolv.so.2 librt.so.1 libthread_db.so.1 libutil.so.1 libstdc++.so.6 libGL.so.1 \
+  libEGL.so.1 libGLdispatch.so.0 libGLX.so.0 libOpenGL.so.0 libdrm.so.2 libglapi.so.0 \
+  libgbm.so.1 libxcb.so.1 libX11.so.6 libX11-xcb.so.1 libwayland-client.so.0 libasound.so.2 \
+  libfontconfig.so.1 libfreetype.so.6 libharfbuzz.so.0 libcom_err.so.2 libexpat.so.1 \
+  libgcc_s.so.1 libgpg-error.so.0 libICE.so.6 libSM.so.6 libusb-1.0.so.0 libuuid.so.1 \
+  libz.so.1 libjack.so.0 libpipewire-0.3.so.0 libxcb-dri3.so.0 libxcb-dri2.so.0 \
+  libfribidi.so.0 libgmp.so.10 libpulse.so.0 "
+SYSTEM_OK=" $(echo $SYSTEM_OK) "
+todo="$B/PySide6/Qt/plugins/multimedia/libffmpegmediaplugin.so $B/PySide6/Qt/lib/libQt6Multimedia.so.6"
+todo="$todo $(ls "$B"/PySide6/QtMultimedia*.so 2>/dev/null || true)"
+seen=" "
+unbundled=""
+while [ -n "$(echo $todo)" ]; do
+  set -- $todo; f="$1"; shift; todo="$*"
+  [ -f "$f" ] || { unbundled="$unbundled $(basename "$f")(not in the bundle)"; continue; }
+  for n in $(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+    case "$seen" in *" $n "*) continue;; esac
+    seen="$seen$n "
+    p=$(find "$B" -name "$n" -print -quit)
+    if [ -n "$p" ]; then
+      todo="$todo $p"
+    else
+      case "$SYSTEM_OK" in *" $n "*) ;; *) unbundled="$unbundled $n";; esac
+    fi
+  done
+done
+[ -z "$unbundled" ] || {
+  echo "Qt Multimedia needs libraries that are neither bundled nor left to the system:$unbundled"
+  echo "(install them on the build machine so PyInstaller bundles them, see .github/workflows)"
+  exit 1; }
+missing=$(LD_LIBRARY_PATH="$B:$B/PySide6/Qt/lib" \
+  ldd "$B/PySide6/Qt/plugins/multimedia/libffmpegmediaplugin.so" | grep "not found" || true)
 [ -z "$missing" ] || { echo "FFmpeg media plugin dependencies missing: $missing"; exit 1; }
 
 mkdir -p "$DL"

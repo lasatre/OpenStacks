@@ -1476,6 +1476,19 @@ the next line with `
 `. `--smoke`'s backend check is meaningful for packaged builds (one
 backend bundled); Qt has no public "active backend" name.
 
+**Linux CI: libva.** PySide6 6.12.1 (CI installs the newest; 6.12.0 did not) links
+libva.so.2/libva-drm.so.2 into Qt6Multimedia itself, so without libva on the machine even
+`import PySide6.QtMultimedia` fails. The Ubuntu runner has no libva, PyInstaller could not
+resolve it and build_linux.sh's check stopped the build (PR #31's first run). Now CI installs
+`libva2 libva-drm2` and PyInstaller bundles both (the AppImage excludelist leaves libva to the
+app; the VA drivers stay system-side, used only for hardware decoding). build_linux.sh walks the
+whole Qt Multimedia closure (plugin, Qt6Multimedia, the Python module and what they pull from the
+bundle) and fails on any library that is neither bundled nor on the AppImage excludelist or
+libpulse. Checked in WSL (Ubuntu 22.04 like the runner, no system libva): the check passes with
+libva bundled and fails without it, and the frozen app loads the FFmpeg backend (11 decodable
+formats). Elsewhere in the bundle (not camera): the Wayland client libs and a bundled
+libgbm.so.1 (on the excludelist) are left as they were.
+
 **Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
 frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a
 faked Application context like tools/mic_probe (null op package name otherwise). The Camera app

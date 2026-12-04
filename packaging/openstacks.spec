@@ -49,7 +49,9 @@ _DROP = ("opengl32sw.dll", "qt6pdf", "qpdf.dll", "qt6virtualkeyboard",
 # backend and its libraries (about 20 MB) stay out. Linux keeps FFmpeg (its V4L2 cameras),
 # which links Qt6Quick and Qt6Qml (+QmlModels/QmlMeta/QmlWorkerScript, about 17 MB): without
 # them the plugin fails to load ("No QtMultimedia backends found"). The GStreamer plugin, which
-# would need the system's GStreamer, stays out.
+# would need the system's GStreamer, stays out. PySide6 6.12.1's Qt6Multimedia also links
+# libva/libva-drm: they are bundled from the build machine (CI installs libva2 libva-drm2;
+# packaging/build_linux.sh checks the whole Qt Multimedia closure).
 if sys.platform == "win32":
     _DROP += ("qt6quick", "qt6qml", "ffmpegmediaplugin", "avcodec-", "avformat-", "avutil-",
               "swscale-", "swresample-")

@@ -53,6 +53,7 @@ class Engine(QObject):
     text = Signal(str)               # Script `text`: the player types it through adb
     changed = Signal()               # controls loaded / aim mode toggled (overlay redraw)
     routing = Signal(str)            # where the gamepads go now (padnative.describe)
+    home = Signal()                  # Guide pressed while the pads go to Android (NOTES 10af.5)
 
     def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
@@ -67,6 +68,7 @@ class Engine(QObject):
         self.gamepad_setting = padnative.GAMEPAD_AUTO
         self.app_native: dict[str, bool] = {}    # package -> enableNativeGamePad (hcall 22, N lines)
         self.native = False                      # current routing: pads go to Android
+        self._guide: dict[int, bool] = {}        # pad id -> Guide state seen last tick (native)
         self._owns = False                       # this engine's tab owns the pads (gamepad.claim)
         self.native_pads = NativePads(self.ch.send)
         self._routing_text = ""
@@ -561,16 +563,26 @@ class Engine(QObject):
     def _tick(self) -> None:
         t = now()
         self._sync_owner()
+        if not (self._owns and self.native):
+            self._guide = {}             # a Guide held across a routing switch never fires
         if not self._owns:
             self.pads.pump()             # hot-plug is still noticed
         elif self.native:
             # pads -> Android: independent of window focus (like HD-Player's poll thread)
             self.pads.pump()
             if self.ch.is_open:
+                seen = {}
                 for iid in self.pads.pad_ids():
                     raw = self.pads.raw(iid)
                     if raw:
                         self.native_pads.update(iid, *raw)
+                        down = bool(raw[0][padnative.GUIDE])
+                        if padnative.guide_edge(self._guide.get(iid), down):
+                            self.home.emit()     # the device has no BTN_MODE: Home instead
+                        seen[iid] = down
+                self._guide = seen
+            else:
+                self._guide = {}
         elif self.enabled and self._focused:
             for ev in self.pads.poll():
                 if ev[0] == "button":

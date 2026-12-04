@@ -1083,6 +1083,22 @@ def check_gamepad_native() -> None:
             f"values={ok1} slots={ok2} delta={ok3} detach/reuse={ok4} decide={ok5}")
 
 
+def check_gamepad_guide() -> None:
+    """Gamepad Guide -> Android Home while the pads go to Android (NOTES 10af.5): one Home
+    per press, none for a Guide already held when the pad is first seen (a routing switch
+    or a hot-plug with Guide down), and Guide is still not sent to the guest device."""
+    from .controls import padnative
+    seq = [(None, True), (True, True), (True, False), (False, True), (True, True),
+           (True, False), (None, False), (False, False)]
+    fired = [padnative.guide_edge(p, d) for p, d in seq]
+    want = [False, False, False, True, False, False, False, False]
+    sent = padnative.values([0] * 5 + [1] + [0] * 9, [0, 0, 0, 0, -32768, -32768])
+    leaked = [k for k, v in sent.items() if v and k[0] == padnative.KEY]
+    ok = fired == want and not leaked and padnative.GUIDE not in padnative.BUTTON_KEYS
+    _record(PASS if ok else FAIL, "gamepad Guide -> Home edge (native routing only)",
+            f"fired={fired} keys sent for Guide={leaked}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -1460,6 +1476,7 @@ def main() -> int:
     check_export_adb_tree()
     check_shfl_host_c_test()
     check_gamepad_native()
+    check_gamepad_guide()
     check_gamepad_virtual_sdl()
     check_hmp_parse()
     check_clipboard_helpers()

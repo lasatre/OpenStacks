@@ -311,6 +311,9 @@ class PlayerPane(QWidget):
             self.controls.status.connect(self.flash)
             self.controls.editor_requested.connect(self.open_controls_editor)
             self.controls.gamepad_chosen.connect(self._gamepad_chosen)
+            # Guide -> Android Home, the side bar's path (NOTES 10af.5); game-controls mode
+            # leaves Guide unbound (gamepad.py has no name for it)
+            self.controls.home_requested.connect(self.nav_home)
             self.controls.engine.routing.connect(lambda _t: self.gamepadChanged.emit())
 
         # shared clipboard (NOTES 10ae): rides the controls channel, so native display only

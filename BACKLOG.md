@@ -84,8 +84,6 @@ brackets). Move an item to NOTES when it lands.
 - **Gamepad: rumble** - the guest device has no EV_FF, so Android apps cannot rumble. HD-Player
   vibrates from its controls engine (`bst.enable_gamepad_vibration`); OpenStacks does not.
   Would need either that (SDL_GameControllerRumble from control events) or an EV_FF device.
-- **Gamepad: Guide button** - the guest device has no BTN_MODE, so Guide/Home/Share are not
-  sent. Could open a host menu instead.
 - **Gamepad: a flagged game** - no installed game makes the guest send `nativeGamepad=1`
   (hcall 22); that route was only tested with an injected `N` line. Re-check with Minecraft or
   another config.db title that matches `oems` `nxt`.

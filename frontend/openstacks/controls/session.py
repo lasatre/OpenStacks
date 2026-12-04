@@ -77,6 +77,7 @@ class ControlsSession(QObject):
     editor_requested = Signal()
     _fetch_done = Signal(str, str)       # package, cloud.fetch result (from a worker thread)
     gamepad_chosen = Signal(str)         # the menu picked a gamepad routing setting
+    home_requested = Signal()            # gamepad Guide while the pads go to Android
 
     def __init__(self, inst, adb, display, parent=None, download=lambda: True):
         super().__init__(parent)
@@ -91,6 +92,7 @@ class ControlsSession(QObject):
                              token=lambda: ENGINE.channel_token(inst.name))
         self.engine.status.connect(self.status)
         self.engine.text.connect(self._type_text)
+        self.engine.home.connect(self.home_requested)
         self.engine.changed.connect(lambda: self.overlay.update())
         self.engine.gamepad_setting = self._gamepad_setting()
         self.watch = PackageWatch(adb, lambda: ENGINE.is_running(inst), self)

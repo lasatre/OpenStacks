@@ -1820,6 +1820,25 @@ guest` line from the injected `clip`, no CLOSE_WAIT left (netstat). The front-en
 Selftest `check_channel_token`: private file, new token per launch, strict parsing, argv carries the
 path. Not checked: a Linux desktop session live (WSL only), the packaged app.
 
+### 10af.5 Gamepad Guide button -> Android Home
+
+The guest's `BlueStacks Virtual Gamepad` declares no BTN_MODE, so SDL's Guide button (5) had no
+target. While the pads go to Android (routing Android, or Auto deciding Android), the engine now
+watches each pad's Guide in its 16 ms tick and emits `home` once per press (`padnative.guide_edge`:
+the previous tick's state must be "up"; a Guide already held when the pad is first seen, after a
+hot-plug or a routing switch, does not fire). `ControlsSession.home_requested` goes to
+`PlayerPane.nav_home`, the side bar's path (`sendkey ac_home` on the monitor). Guide is still not
+sent to the guest device. In game-controls mode Guide stays unbound: `gamepad.py` has no name for
+button 5, so no scheme can bind it and nothing happens. Like the rest of native routing it works
+whatever window has focus, for the tab that owns the pads. On Windows the Guide button may also open
+the Xbox Game Bar (system setting), which OpenStacks cannot suppress.
+
+**Verified** on Android13 with the SDL virtual pad (`OST_VIRTUAL_PAD`, `tools/gamepad_vpad.py`,
+`work/evidence/backlog-a/guide_android13.txt`): Settings in front, Guide press/release -> Lawnchair
+in front with routing Android and with Auto (Settings has no gamepad binding); routing Controls ->
+Settings stays. Selftest `check_gamepad_guide` (edge table, no key sent for Guide). Not checked: a
+physical pad's Guide (the owner's pads; Windows may route it to the Game Bar first), Pie64.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

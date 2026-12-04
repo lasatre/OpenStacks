@@ -25,7 +25,9 @@ BUTTON_KEYS = {0: 304, 1: 305, 2: 307, 3: 308,       # A B X Y (BTN_A, BTN_B, BT
                4: 314, 6: 315,                       # BACK -> BTN_SELECT, START -> BTN_START
                7: 317, 8: 318,                       # LEFTSTICK / RIGHTSTICK -> BTN_THUMBL / R
                9: 310, 10: 311}                      # LEFTSHOULDER / RIGHTSHOULDER -> BTN_TL / TR
-# GUIDE (5), MISC1, paddles, touchpad: the device has no BTN_MODE; not sent
+# GUIDE (5), MISC1, paddles, touchpad: the device has no BTN_MODE; not sent. GUIDE becomes
+# Android Home instead, through the player's navigation path (guide_edge, NOTES 10af.5)
+GUIDE = 5
 DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT = 11, 12, 13, 14
 BTN_TL2, BTN_TR2 = 312, 313          # the digital triggers HD-Player sends next to the axes
 ABS_X, ABS_Y, ABS_Z, ABS_RZ = 0, 1, 2, 5
@@ -67,6 +69,13 @@ def values(buttons, axes) -> dict[tuple[int, int], int]:
     out[(ABS, ABS_HAT0X)] = _hat(buttons[DPAD_LEFT], buttons[DPAD_RIGHT])
     out[(ABS, ABS_HAT0Y)] = _hat(buttons[DPAD_UP], buttons[DPAD_DOWN])
     return out
+
+
+def guide_edge(prev: Optional[bool], down: bool) -> bool:
+    """True once per Guide press: `prev` is the state seen on the previous tick, None when
+    the pad was not observed yet (a Guide already held when the pads start going to
+    Android, or when the pad appears, does not count)."""
+    return prev is False and down
 
 
 def line(slot: int, kind: int, code: int, value: int) -> str:

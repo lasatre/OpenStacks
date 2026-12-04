@@ -1463,6 +1463,19 @@ unpacked, +16.6 MB gzipped), and the build machine's libpulse family is not bund
   created by the front-end; the C converter test SKIPs on a compile error. camera_qtest has 47
   checks on Windows (48 on Linux): plus eject, coalescing, resend, VM stopped, error-line flood.
 
+**Second review (Lows).** A failed open (camera not connected, mapping missing) is retried
+when the camera list changes (QMediaDevices.videoInputsChanged) or the setting changes, not on
+QEMU's 2 s resends, and reported once; a camera error closes the QCamera and the indicator
+shows only while the webcam is really open (not for a wanted-but-failed stream). Live: a stream
+with the chosen camera "Missing Cam" gave black and one message, picking the C920 in the
+settings dialog (UI automation) opened it at once and the preview appeared, no restart
+(`l3_*`). The mapping name now carries a per-launch nonce (`...-<16 hex>`), QEMU announces it
+in `hello 1 <name>`, the front-end opens only names of its own instance with that shape (stale
+Linux files of killed QEMUs are removed at launch). After a partial socket write QEMU starts
+the next line with `
+`. `--smoke`'s backend check is meaningful for packaged builds (one
+backend bundled); Qt has no public "active backend" name.
+
 **Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
 frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a
 faked Application context like tools/mic_probe (null op package name otherwise). The Camera app

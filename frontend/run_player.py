@@ -84,7 +84,10 @@ def smoke(report: str = "") -> int:
         from PySide6.QtCore import QCoreApplication
         _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841
         # the plugin file alone proves nothing (Linux: a missing dependency gave "No
-        # QtMultimedia backends found"); a loaded backend reports the formats it can decode
+        # QtMultimedia backends found"); a loaded backend reports the formats it can decode.
+        # Meaningful for packaged builds, where the spec bundles exactly one backend; from
+        # source Qt may fall back to another installed one (Qt exposes no public "active
+        # backend" name to check instead).
         from PySide6.QtMultimedia import QMediaFormat
         n = len(QMediaFormat().supportedFileFormats(QMediaFormat.ConversionMode.Decode))
         ok &= n > 0

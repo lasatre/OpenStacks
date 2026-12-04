@@ -4,7 +4,7 @@ QEMU's bstcamera device asks for pictures over a localhost line channel (the "os
 chardev, port monitor+3000) while an Android app streams and the instance's Camera setting
 is on:
 
-    QEMU -> here   hello 1 | start <w> <h> | stop | a <k> (half k reusable) | blocked
+    QEMU -> here   hello 1 <mapping> | start <w> <h> | stop | a <k> (half k reusable) | blocked
     here -> QEMU   f <k> <w> <h>  (a BGRA frame in half k of the shared mapping) | e <text>
 
 Only between `start` and `stop` is the host camera open (Qt Multimedia: QCamera +
@@ -212,10 +212,10 @@ class CameraBridge(QObject):
 
     def __init__(self, inst, parent=None):
         super().__init__(parent)
-        from .qemu_engine import camera_port, camera_shm_name
+        from .qemu_engine import camera_port
         self.inst = inst
         self.port = camera_port(inst)
-        self.shm_name = camera_shm_name(inst)
+        self.shm_name = ""           # announced by QEMU in `hello 1 <name>` (per launch)
         self._sock = QTcpSocket(self)
         self._sock.connected.connect(self._on_connected)
         self._sock.disconnected.connect(self._on_disconnected)
@@ -239,11 +239,19 @@ class CameraBridge(QObject):
         self.dropped = 0
         self._t_work = 0.0
         self._t_open = 0.0
+        self._failed = False         # the last open failed (or the camera died): retry on
+        self._fail_text = ""         # device changes, report each distinct failure once
+        self._media = None           # QMediaDevices (videoInputsChanged), made on first use
 
     # -- channel ---------------------------------------------------------------------------
     @property
     def capturing(self) -> bool:
         return self._cam is not None
+
+    @property
+    def failed(self) -> bool:
+        """A stream wants the camera but it could not be opened (or died)."""
+        return self._failed and self._cam is None
 
     @property
     def running(self) -> bool:
@@ -258,6 +266,8 @@ class CameraBridge(QObject):
         self._running = False
         self._retry.stop()
         self._want = None
+        self._failed = False
+        self._fail_text = ""
         self._close_camera()
         self._sock.abort()
         self._hello = False
@@ -265,18 +275,27 @@ class CameraBridge(QObject):
 
     def device_changed(self) -> None:
         """The Camera setting changed. Off: the webcam closes now (QEMU's stop follows).
-        Another camera chosen while one is open: reopen with it."""
+        Another camera chosen while one is open, or a failed open: try (again) with it."""
         if not getattr(self.inst, "camera", False):
             self._want = None
             self._close_camera()
             return
-        if self._cam is None or self._want is None:
+        if self._want is None:
             return
-        dev = find_device(getattr(self.inst, "camera_device", "") or "")
-        if dev is None or dev.description() != self._device_name:
-            w, h = self._want
-            self._want = None              # force the reopen
-            self._open_camera(w, h)
+        if self._cam is not None and not self._failed:
+            try:
+                dev = find_device(getattr(self.inst, "camera_device", "") or "")
+            except Exception:
+                dev = None
+            if dev is not None and dev.description() == self._device_name:
+                return                     # the same camera, already open
+        self._try_open()
+
+    def _inputs_changed(self) -> None:
+        """A camera was plugged in or out: retry a stream that has no working camera."""
+        if self._want is not None and (self._failed or self._cam is None) \
+                and getattr(self.inst, "camera", False):
+            self._try_open()
 
     def _retry_later(self) -> None:
         if self._running and not self._retry.isActive():
@@ -312,8 +331,15 @@ class CameraBridge(QObject):
             self._line(raw.decode("ascii", "replace").strip())
 
     def _line(self, line: str) -> None:
-        if line == "hello 1":
+        if line == "hello 1" or line.startswith("hello 1 "):
+            from .qemu_engine import camera_shm_valid
             self._hello = True
+            name = line[len("hello 1 "):] if line != "hello 1" else ""
+            # only this instance's names (prefix + nonce): never a path chosen by the peer
+            new = name if name and camera_shm_valid(self.inst, name) else ""
+            if new != self.shm_name:
+                self._close_map()
+                self.shm_name = new
         elif not self._hello:
             return                     # nothing counts before QEMU's greeting
         elif line.startswith("a "):
@@ -352,25 +378,42 @@ class CameraBridge(QObject):
         if not getattr(self.inst, "camera", False):
             return                     # Off: never open the host camera, whatever QEMU says
         if self._want == (w, h):
-            return                     # the same stream again (QEMU resends its state)
-        self._close_camera()
+            return                     # the same stream again (QEMU resends its state); a
+                                       # failed open is retried on device changes, not here
         self._want = (w, h)
+        self._fail_text = ""
+        self._try_open()
+
+    def _watch_inputs(self) -> None:
+        if self._media is None:
+            from PySide6.QtMultimedia import QMediaDevices
+            self._media = QMediaDevices(self)
+            self._media.videoInputsChanged.connect(self._inputs_changed)
+
+    def _try_open(self) -> None:
+        """Open the chosen camera for self._want (closing any open one first)."""
+        self._close_camera()
+        self._failed = True              # until it is open
+        w, h = self._want
         if self._map is None:
             try:
+                if not self.shm_name:
+                    raise OSError("QEMU announced none")
                 self._map = _FrameMap(self.shm_name)
             except (OSError, ValueError) as e:
                 self._fail(f"camera: frame mapping unavailable ({e})")
                 return
         want = getattr(self.inst, "camera_device", "") or ""
         try:
+            self._watch_inputs()
             dev = find_device(want)
         except Exception as e:          # Qt Multimedia missing or its backend failed to load
             self._fail(f"camera: Qt Multimedia unavailable ({e}); Android gets a black picture")
             return
         if dev is None:
-            self._fail(f"camera: {want} not connected; Android gets a black picture"
+            self._fail(f"camera: {want} not connected; Android gets a black picture until it is"
                        if want else "camera: no camera found on this computer; Android gets a "
-                       "black picture")
+                       "black picture until one is connected")
             return
         fmts = list(dev.videoFormats())
         i = pick_format([(f.resolution().width(), f.resolution().height(), f.maxFrameRate(),
@@ -384,6 +427,8 @@ class CameraBridge(QObject):
         self._t_work = 0.0
         self._t_open = time.monotonic()
         self._busy = [0.0, 0.0]
+        self._failed = False
+        self._fail_text = ""
         self._cam.start()
         self._watch.start()
         self.message.emit(f"camera: {self._device_name} opened for Android ({w}x{h}"
@@ -428,8 +473,12 @@ class CameraBridge(QObject):
             self._map = None
 
     def _fail(self, text: str) -> None:
+        if text == self._fail_text:
+            return                     # each distinct failure once, not on every retry
+        self._fail_text = text
         self.message.emit(text)
         self._send("e " + text[:100])
+        self.captureChanged.emit(self.capturing)     # the indicator re-reads `failed`
 
     def _on_cam_error(self, _err, text: str) -> None:
         hint = ""
@@ -438,7 +487,14 @@ class CameraBridge(QObject):
                     "Let desktop apps access your camera)")
         elif sys.platform.startswith("linux"):
             hint = " (check that your user may open /dev/video*, e.g. the video group)"
-        self._fail(f"camera error: {text or _err}{hint}")
+        # fatal for this open (unplugged, denied): release it so the indicator goes off, and
+        # retry when the camera list changes or the setting is changed
+        # (deferred: not inside the QCamera's own signal; only if it is still this camera)
+        cam = self._cam
+        QTimer.singleShot(0, lambda c=cam: self._close_camera() if self._cam is c else None)
+        self._fail_text = ""                          # always report a runtime error
+        self._failed = True
+        self._fail(f"camera error: {text or _err}{hint}; Android gets a black picture")
 
     def _no_frames(self) -> None:
         if self._cam is not None and self.frames == 0:

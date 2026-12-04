@@ -190,7 +190,7 @@ def main() -> int:
 
         fe = FrontEnd(cport)
         got = fe.lines(0.5)
-        check("hello 1" in got, f"front-end hello ({got})")
+        check(f"hello 1 {shm}" in got, f"front-end hello announces the mapping ({got})")
         mm = open_map(shm)
 
         check(q.readl(BAR0 + 0x30) == 1280, "MAXW 1280")
@@ -298,7 +298,8 @@ def main() -> int:
         time.sleep(0.3)
         fe = FrontEnd(cport)
         got = fe.lines(0.5)
-        check("hello 1" in got and f"start {W} {H}" in got, f"reconnect: hello + start ({got})")
+        check(f"hello 1 {shm}" in got and f"start {W} {H}" in got,
+              f"reconnect: hello + start ({got})")
         q.writel(BAR0, 1)
         check("stop" in fe.lines(0.5), "STREAMOFF: stop")
         # a front-end that keeps streaming after a lost stop is told again

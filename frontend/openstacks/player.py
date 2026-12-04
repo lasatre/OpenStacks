@@ -580,9 +580,12 @@ class PlayerPane(QWidget):
 
     def cam_shown(self) -> bool:
         """Red dot: the webcam is open here, or the device reports an app streaming from it
-        (or a stream ended < 2 s ago)."""
-        return (self.camera.capturing or self._cam_active
-                or time.monotonic() < self._cam_hold_until)
+        (or a stream ended < 2 s ago) and the webcam did not fail to open."""
+        if self.camera.capturing:
+            return True
+        if self.camera.failed:          # wanted, but the webcam is not open: not "in use"
+            return False
+        return self._cam_active or time.monotonic() < self._cam_hold_until
 
     def _cam_done(self, res) -> None:
         gen, r = res

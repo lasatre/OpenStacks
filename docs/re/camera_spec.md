@@ -248,7 +248,8 @@ Behaviour notes:
 
 ### 5.2 Host channel
 - Lines over the `chardev` (a localhost socket, QEMU the server, port = monitor port + 3000):
-  - QEMU -> front-end: `hello 1` (on connect, plus `start` again if a stream is running),
+  - QEMU -> front-end: `hello 1 <mapping name>` (on connect, plus `start` again if a stream is
+    running),
     `start <w> <h>` (open the host camera for this size), `stop`, `a <k>` (half k consumed),
     `blocked` (an app streams but the camera is off: the player says why it is black).
   - front-end -> QEMU: `f <k> <w> <h>` (a BGRA frame in half k), `e <text>` (logged).
@@ -257,13 +258,15 @@ Behaviour notes:
   full (a G_IO_OUT watch), every 2 s while connected, and at once when an unwanted frame
   arrives: a dropped line can not leave the webcam on [built, after review].
 - Frames go through a shared mapping (`shm` property; header page + two 1280x720x4 halves,
-  7.4 MB): Windows a pagefile-backed mapping `Local\openstacks-cam-<instance>` (no disk
+  7.4 MB): Windows a pagefile-backed mapping `Local\openstacks-cam-<instance>-<nonce>` (no disk
   writes; owner-only DACL plus a medium no-read-up label, so low-integrity processes of the
   same user can't read frames; an existing mapping of that name is refused; the front-end
-  opens it with OpenFileMappingW and never creates one), Linux a file `/dev/shm/openstacks-cam-<uid>-<instance>` (RAM; created by QEMU with
+  opens it with OpenFileMappingW and never creates one), Linux a file `/dev/shm/openstacks-cam-<uid>-<instance>-<nonce>` (RAM; created by QEMU with
   O_EXCL|O_NOFOLLOW 0600 after removing a stale one it owns, mapped read-only by QEMU, removed
-  at exit; the front-end checks owner, type and size before mapping it). The front-end never
-  takes a path from the socket. A half is rewritten only after its `a <k>`, so QEMU never reads
+  at exit; the front-end checks owner, type and size before mapping it). The nonce is new per launch
+  (a front-end still holding the previous QEMU's view never collides); QEMU announces the
+  name in `hello`, and the front-end opens only its own instance's names of that shape, never
+  an arbitrary path from the socket. A half is rewritten only after its `a <k>`, so QEMU never reads
   a frame being written.
 - Why not the frames over the socket: 1280x720 BGRA at 30 fps is 110 MB/s of chardev reads in
   4 KiB pieces on QEMU's main loop. YUYV can't be produced in Python cheaply, so the C side

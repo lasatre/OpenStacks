@@ -101,13 +101,41 @@ def camera_port(inst: Instance) -> int:
     return int(inst.monitor_port) + 3000
 
 
-def camera_shm_name(inst: Instance) -> str:
-    """The frame mapping bstcamera and camera.py share (NOTES 10ad): a pagefile-backed mapping
-    name on Windows, a file in /dev/shm (RAM) elsewhere; both sides derive it from the name."""
+def camera_shm_prefix(inst: Instance) -> str:
+    """Start of the frame mapping's name for this instance (NOTES 10ad): a pagefile-backed
+    mapping name on Windows, a file in /dev/shm (RAM) elsewhere."""
     if paths.WINDOWS:
-        return f"Local\\openstacks-cam-{inst.name}"
+        return f"Local\\openstacks-cam-{inst.name}-"
     base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-    return os.path.join(base, f"openstacks-cam-{os.getuid()}-{inst.name}")
+    return os.path.join(base, f"openstacks-cam-{os.getuid()}-{inst.name}-")
+
+
+def camera_shm_name(inst: Instance, nonce: str | None = None) -> str:
+    """The frame mapping of one launch: prefix + a random nonce, so a front-end still holding
+    the previous QEMU's mapping never collides with the new one. QEMU announces it in
+    `hello 1 <name>`; the front-end only opens names camera_shm_valid accepts."""
+    import secrets
+    return camera_shm_prefix(inst) + (nonce or secrets.token_hex(8))
+
+
+def camera_shm_valid(inst: Instance, name: str) -> bool:
+    pre = camera_shm_prefix(inst)
+    return name.startswith(pre) and re.fullmatch(r"[0-9a-f]{16}", name[len(pre):]) is not None
+
+
+def remove_stale_camera_shm(inst: Instance) -> None:
+    """Linux: frame files of this instance's earlier QEMUs that were killed (the instance is
+    not running when this is called)."""
+    if paths.WINDOWS:
+        return
+    import glob
+    for f in glob.glob(glob.escape(camera_shm_prefix(inst)) + "*"):
+        try:
+            st = os.lstat(f)
+            if os.path.isfile(f) and not os.path.islink(f) and st.st_uid == os.getuid():
+                os.unlink(f)
+        except OSError:
+            pass
 
 
 def disk_format(path: Path) -> str:
@@ -567,6 +595,7 @@ class QemuEngine:
             return LaunchResult(False, argv, warnings,
                                 f"{inst.name} looks already running: port(s) in use "
                                 f"({', '.join(busy)}). Stop the other QEMU first.")
+        remove_stale_camera_shm(inst)
         env = os.environ.copy()
         # Phase-80: the root disk is snapshot=on; QEMU's overlay ("vl.XXXXXX", can grow to
         # GBs) lives in TEMP and is left behind when QEMU is killed. Keep it per instance

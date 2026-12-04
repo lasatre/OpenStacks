@@ -29,6 +29,7 @@ What is covered:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -318,7 +319,10 @@ def check_camera_argv(store: Store | None = None) -> None:
           and "camera=off" in res[False][0] and "camera=on" in res[True][0]
           and "chardev=ostcam" in res[True][0] and "id=bstcam0" in res[True][0]
           and "shm=" in res[True][0] and f"port={port}," in res[True][1]
-          and "server=on,wait=off" in res[True][1])
+          and "server=on,wait=off" in res[True][1]
+          and qe.camera_shm_valid(src, re.search(r",shm=(.*?),camera=", res[True][0]).group(1))
+          and not qe.camera_shm_valid(src, "/tmp/x") and not qe.camera_shm_valid(
+              src, qe.camera_shm_prefix(src) + "../../x0123456789ab"))
     _record(PASS if ok else FAIL, "camera argv (default off, camera=on|off, chardev, shm)",
             f"off: {res[False][0]}; on: {res[True][0]}")
 
@@ -474,6 +478,9 @@ def check_camera_bridge_offline() -> None:
         if peer is None:
             pump(1.0)
             peer = srv.nextPendingConnection()
+        if peer is None:
+            _record(FAIL, "camera bridge (fake QEMU)", "the bridge never connected")
+            return
         br._map = Map()
         peer.write(b"start 640 480\n")                 # before hello: ignored
         pump()
@@ -503,10 +510,34 @@ def check_camera_bridge_offline() -> None:
         peer.disconnectFromHost()
         pump(0.5)
         disc_ok = not br.capturing
-        ok = early and off_ok and on_ok and same_ok and stop_ok and off_now and reopened and disc_ok
+        # a failed open (camera not connected) is retried when cameras change, not on every
+        # repeated start, and reported once; a fatal camera error closes it (indicator off)
+        msgs: list = []
+        br.message.connect(msgs.append)
+        pump(2.5)                                      # the bridge reconnects
+        peer = srv.nextPendingConnection()
+        retry_ok = fatal_ok = name_ok = False
+        if peer is not None:
+            br._map = Map()
+            cammod.find_device = lambda _d: None
+            n0 = len(created)
+            peer.write(b"hello 1 /etc/passwd\nstart 640 480\nstart 640 480\nstart 640 480\n")
+            pump()
+            name_ok = br.shm_name == ""                 # not this instance's mapping name
+            failed_once = len(created) == n0 and \
+                sum("not connected" in m or "no camera" in m for m in msgs) == 1
+            cammod.find_device = lambda _d: Dev()
+            br._inputs_changed()                        # the webcam was plugged in
+            retry_ok = failed_once and len(created) == n0 + 1 and br.capturing
+            br._on_cam_error(1, "unplugged")
+            pump()
+            fatal_ok = not br.capturing
+        ok = (early and off_ok and on_ok and same_ok and stop_ok and off_now and reopened
+              and disc_ok and retry_ok and fatal_ok and name_ok)
         _record(PASS if ok else FAIL, "camera bridge enforces Off, hello, stop/disconnect (fake QEMU)",
                 f"before-hello={early} off={off_ok} on={on_ok} same-start={same_ok} stop={stop_ok} "
-                f"off-now={off_now} reopen={reopened} disconnect={disc_ok} creates={len(created)}")
+                f"off-now={off_now} reopen={reopened} disconnect={disc_ok} retry={retry_ok} "
+                f"fatal-error={fatal_ok} foreign-name={name_ok} creates={len(created)}")
     finally:
         br.stop()
         srv.close()

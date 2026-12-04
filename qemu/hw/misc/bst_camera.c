@@ -22,7 +22,8 @@
  * the guest streams and the `camera` property is on. Channel: the `chardev` (a localhost
  * socket) carries lines, frames go through a shared mapping named by `shm` (Windows: a
  * pagefile-backed mapping name; elsewhere: a file path, normally in /dev/shm):
- *     QEMU -> front-end   hello 1 | start <w> <h> | stop | a <k> (half k consumed) | blocked
+ *     QEMU -> front-end   hello 1 [<mapping name>] | start <w> <h> | stop | a <k> (half k
+ *                         consumed) | blocked
  *     front-end -> QEMU   f <k> <w> <h>   (BGRA w*h, stride 4w, in half k) | e <text>
  * The wanted state (start w h / stop) is sent coalesced (20 ms), again whenever the socket
  * was full, every 2 s while connected, and at once when a frame arrives that is not wanted,
@@ -141,6 +142,7 @@ struct BstCameraState {
     char line[128];
     unsigned linelen;
     bool line_drop;
+    bool partial;               /* the last write stopped mid-line: start the next with \n */
 
     char *shm_name;
     const uint8_t *shm;         /* read-only view of the front-end's frames */
@@ -200,7 +202,7 @@ static bool cam_send(BstCameraState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3
 
 static bool cam_send(BstCameraState *s, const char *fmt, ...)
 {
-    char buf[96];
+    char buf[320];              /* hello carries the mapping name (an instance name inside) */
     va_list ap;
     int n;
 
@@ -215,9 +217,19 @@ static bool cam_send(BstCameraState *s, const char *fmt, ...)
     }
     n = MIN(n, (int)sizeof(buf) - 2);
     buf[n++] = '\n';
-    /* non-blocking; a partial line is garbage the front-end ignores */
-    if (qemu_chr_fe_write(&s->chr, (const uint8_t *)buf, n) == n) {
-        return true;
+    if (s->partial) {
+        /* the previous line was cut: end it first so the fragment can't eat this one */
+        if (qemu_chr_fe_write(&s->chr, (const uint8_t *)"\n", 1) == 1) {
+            s->partial = false;
+        }
+    }
+    if (!s->partial) {
+        /* non-blocking; a partial line is ended by the next send */
+        int w = qemu_chr_fe_write(&s->chr, (const uint8_t *)buf, n);
+        if (w == n) {
+            return true;
+        }
+        s->partial = w > 0;
     }
     if (!s->watch) {
         s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, cam_writable, s);
@@ -260,7 +272,8 @@ static void cam_sync_tick(void *opaque)
     BstCameraState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 
-    cam_sync(s, now - s->sent_ns >= SYNC_PERIOD_NS);
+    /* (tick and send times are both ~SYNC_PERIOD_NS apart: allow timer jitter) */
+    cam_sync(s, now - s->sent_ns >= SYNC_PERIOD_NS - 200 * MS);
     if (s->fe_open) {
         timer_mod(s->sync_timer, now + SYNC_PERIOD_NS);
     }
@@ -586,7 +599,14 @@ static void cam_event(void *opaque, QEMUChrEvent ev)
         s->line_drop = false;
         s->sent = SENT_UNKNOWN;
         cam_log(s, "front-end connected");
-        cam_send(s, "hello 1");
+        s->partial = false;
+        /* the mapping's name is per launch (a nonce in it): the front-end opens what is
+         * announced here, never a stale view of the previous QEMU's mapping */
+        if (s->shm && s->shm_name) {
+            cam_send(s, "hello 1 %s", s->shm_name);
+        } else {
+            cam_send(s, "hello 1");
+        }
         cam_sync(s, true);                  /* start (it missed it while away) or stop */
         timer_mod(s->sync_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SYNC_PERIOD_NS);
     } else if (ev == CHR_EVENT_CLOSED) {

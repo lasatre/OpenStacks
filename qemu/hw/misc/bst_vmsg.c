@@ -56,6 +56,7 @@
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-fe.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 
 #define TYPE_BST_VMSG "bstvmsg"
 OBJECT_DECLARE_SIMPLE_TYPE(BstVmsgState, BST_VMSG)
@@ -112,7 +113,7 @@ typedef struct BstVmsgConn {
 #define VMSG_CLIP_TO_HOST       2
 #define VMSG_CLIP_GUEST_MAX     4000u           /* HD-Player's cut; message = 13 + len <= 0x1000 */
 #define VMSG_CLIP_HOST_MAX      0x100000u       /* longest guest text forwarded (modified UTF-8) */
-#define VMSG_OUTQ_MAX           0x400000u       /* pending bytes to the front-end before drops */
+#define VMSG_OUTQ_MAX           0x100000u       /* pending control-line bytes to the front-end before drops */
 #define VMSG_INBUF_SIZE         8192            /* one controls line; longer ones are dropped */
 #define VMSG_TOUCH_NONE         0x7fffffffu
 
@@ -173,10 +174,13 @@ typedef struct BstVmsgState {
     unsigned clip_mode;             /* VMSG_CLIP_*; 0 until the front-end says (and when it leaves) */
     /* output to the front-end: lines are queued whole and written as the socket takes them
      * (a non-blocking write may be short; the clipboard's lines are far above a packet) */
-    QemuMutex outq_lock;
-    GString *outq;
+    GString *outq;                  /* control lines, then at most one "C" line in flight */
     size_t outq_pos;
+    size_t clip_end;                /* outq offset where the in-flight "C" line ends (0 = none) */
+    char *clip_pend;                /* the newest unsent "C <base64>\n" line, one at most */
+    size_t clip_pend_len;
     guint outq_tag;
+    int64_t clip_log_ns;            /* rate limit of the hcall 18 log line */
     struct { bool down; uint32_t x, y; } syn[VMSG_TOUCH_SLOTS];
     bool syn_dirty;
     bool prev_down[VMSG_TOUCH_SLOTS];
@@ -280,7 +284,18 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
         }
     }
     if (s->gq_t - s->gq_h >= VMSG_GCAL_SLOTS) {
-        s->gq_h++;                          /* full: drop the oldest */
+        /* full: drop the oldest call, but never the clipboard text (the front-end believes
+         * the guest has it); the 0x3f9 is at most one entry, so the next one goes then */
+        unsigned d = s->gq_h;
+        if (ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
+            d++;
+        }
+        for (; d > s->gq_h; d--) {          /* keep order: move the kept head up one */
+            memcpy(s->gq[d % VMSG_GCAL_SLOTS], s->gq[(d - 1) % VMSG_GCAL_SLOTS],
+                   VMSG_GCAL_MAX);
+            s->gq_len[d % VMSG_GCAL_SLOTS] = s->gq_len[(d - 1) % VMSG_GCAL_SLOTS];
+        }
+        s->gq_h++;
     }
     unsigned k = s->gq_t++ % VMSG_GCAL_SLOTS;
     memcpy(s->gq[k], m, len);
@@ -380,7 +395,9 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         return;
     }
 
-    if (method != 0 || s->reqlog < 20) {
+    /* method 18 carries the clipboard: its payload words (the first 8 bytes of whatever was
+     * copied) must never be logged, the generic line below prints in+0x0c / in+0x10 */
+    if (method != 18 && (method != 0 || s->reqlog < 20)) {
         s->reqlog += (method == 0);
         fprintf(stderr, "[bstvmsg] processRequest cid=%u goff=0x%x hoff=0x%x "
             "method=%u msglen=%u bufLen=%u d3=%u tail=%u\n", c - s->conn,
@@ -455,8 +472,12 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             uint8_t *t = g_malloc(n);
             memcpy(t, in + 0x0c, n);
             len = strnlen((char *)t, n);
-            fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText len=%zu%s\n", len,
-                    (len && (s->clip_mode & VMSG_CLIP_TO_HOST)) ? "" : " (not forwarded)");
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            if (now - s->clip_log_ns >= 1000000000LL) {      /* at most one line a second */
+                s->clip_log_ns = now;
+                fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText len=%zu%s\n", len,
+                        (len && (s->clip_mode & VMSG_CLIP_TO_HOST)) ? "" : " (not forwarded)");
+            }
             if (len && (s->clip_mode & VMSG_CLIP_TO_HOST)) {
                 ost_out_clip(s, t, len);
             }
@@ -1014,23 +1035,56 @@ unsigned ost_input_buttons(void)
     return ost_input_connected() ? g_vmsg->capbtn : 0;
 }
 
-/* Output to the front-end. Every line is appended whole to a queue and written as far as
- * the (non-blocking) socket takes it; the rest goes out from a G_IO_OUT watch. A line is
- * dropped when the queue is far behind, so a stalled front-end loses events rather than
- * stalling QEMU. Callers run on several threads (renderer events, vCPU MMIO). */
-static bool ost_out_flush_locked(BstVmsgState *s)
+/* Output to the front-end. Control lines (K/B/M/F/P/N/...) are appended whole to a queue and
+ * written as far as the (non-blocking) socket takes them; the rest goes out from a G_IO_OUT
+ * watch. Clipboard "C" lines are far bigger and must not delay or push out control lines:
+ * only the newest one is kept (clip_pend) and it is moved into the queue only when the
+ * queue is empty; once in flight it is written like the rest, control lines queue behind it
+ * and its bytes don't count against VMSG_OUTQ_MAX. A stalled front-end loses control lines
+ * past VMSG_OUTQ_MAX rather than stalling QEMU. Every caller holds the BQL (MMIO handlers,
+ * chardev callbacks, gr_render posts its input events with aio_bh_schedule_oneshot). */
+static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque);
+
+static bool ost_out_flush(BstVmsgState *s)
 {
-    while (s->outq_pos < s->outq->len) {
-        int r = qemu_chr_fe_write(&s->input, (const uint8_t *)s->outq->str + s->outq_pos,
-                                  (int)MIN(s->outq->len - s->outq_pos, 65536));
-        if (r <= 0) {
-            return false;                       /* would block (or closed): keep the rest */
+    for (;;) {
+        while (s->outq_pos < s->outq->len) {
+            int r = qemu_chr_fe_write(&s->input,
+                                      (const uint8_t *)s->outq->str + s->outq_pos,
+                                      (int)MIN(s->outq->len - s->outq_pos, 65536));
+            if (r <= 0) {
+                return false;                   /* would block (or closed): keep the rest */
+            }
+            s->outq_pos += r;
         }
-        s->outq_pos += r;
+        g_string_truncate(s->outq, 0);
+        s->outq_pos = 0;
+        s->clip_end = 0;
+        if (!s->clip_pend) {
+            return true;
+        }
+        g_string_append_len(s->outq, s->clip_pend, s->clip_pend_len);
+        s->clip_end = s->outq->len;
+        g_free(s->clip_pend);
+        s->clip_pend = NULL;
     }
+}
+
+static void ost_out_kick(BstVmsgState *s)
+{
+    if (!ost_out_flush(s) && !s->outq_tag) {
+        s->outq_tag = qemu_chr_fe_add_watch(&s->input, G_IO_OUT | G_IO_HUP,
+                                            ost_out_watch, s);
+    }
+}
+
+static void ost_out_clear(BstVmsgState *s)
+{
     g_string_truncate(s->outq, 0);
     s->outq_pos = 0;
-    return true;
+    s->clip_end = 0;
+    g_free(s->clip_pend);
+    s->clip_pend = NULL;
 }
 
 static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque)
@@ -1038,53 +1092,45 @@ static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque)
     BstVmsgState *s = opaque;
     gboolean more;
 
-    qemu_mutex_lock(&s->outq_lock);
+    assert(bql_locked());
     if (!s->input_open || (cond & G_IO_HUP)) {
-        g_string_truncate(s->outq, 0);
-        s->outq_pos = 0;
+        ost_out_clear(s);
     }
-    more = !ost_out_flush_locked(s);
+    more = !ost_out_flush(s);
     if (!more) {
         s->outq_tag = 0;
     }
-    qemu_mutex_unlock(&s->outq_lock);
     return more ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
-/* append "<a><b>\n" (b may be NULL). Clipboard lines (big) are dropped once the queue holds
- * VMSG_OUTQ_MAX; ordinary event lines have 1 MiB more room. */
-static void ost_out_line(BstVmsgState *s, const char *a, const char *b, bool big)
+/* append "<a><b>\n" (b may be NULL) to the control queue */
+static void ost_out_line(BstVmsgState *s, const char *a, const char *b)
 {
     size_t la = strlen(a), lb = b ? strlen(b) : 0;
 
-    qemu_mutex_lock(&s->outq_lock);
-    size_t pending = s->outq->len - s->outq_pos;
-    if (s->input_open && pending + la + lb + 1 <= VMSG_OUTQ_MAX + (big ? 0 : 0x100000)) {
-        if (s->outq_pos > 0x100000) {            /* compact what was already written */
-            g_string_erase(s->outq, 0, s->outq_pos);
-            s->outq_pos = 0;
-        }
-        g_string_append_len(s->outq, a, la);
-        if (b) {
-            g_string_append_len(s->outq, b, lb);
-        }
-        g_string_append_c(s->outq, '\n');
-        if (!ost_out_flush_locked(s) && !s->outq_tag) {
-            s->outq_tag = qemu_chr_fe_add_watch(&s->input, G_IO_OUT | G_IO_HUP,
-                                                ost_out_watch, s);
-        }
-    } else if (big && s->input_open) {
-        fprintf(stderr, "[bstvmsg] controls output queue full: line of %zu bytes dropped\n",
-                la + lb);
+    assert(bql_locked());
+    size_t inflight = s->clip_end > s->outq_pos ? s->clip_end - s->outq_pos : 0;
+    size_t pending = s->outq->len - s->outq_pos - inflight;     /* control bytes only */
+    if (!s->input_open || pending + la + lb + 1 > VMSG_OUTQ_MAX) {
+        return;
     }
-    qemu_mutex_unlock(&s->outq_lock);
+    if (s->outq_pos > 0x100000) {                /* compact what was already written */
+        g_string_erase(s->outq, 0, s->outq_pos);
+        s->clip_end = s->clip_end > s->outq_pos ? s->clip_end - s->outq_pos : 0;
+        s->outq_pos = 0;
+    }
+    g_string_append_len(s->outq, a, la);
+    if (b) {
+        g_string_append_len(s->outq, b, lb);
+    }
+    g_string_append_c(s->outq, '\n');
+    ost_out_kick(s);
 }
 
 static void ost_out_reset(BstVmsgState *s)
 {
-    qemu_mutex_lock(&s->outq_lock);
-    g_string_truncate(s->outq, 0);
-    s->outq_pos = 0;
+    assert(bql_locked());
+    ost_out_clear(s);
     if (s->outq_tag) {
         GSource *src = g_main_context_find_source_by_id(NULL, s->outq_tag);
         if (src) {
@@ -1092,7 +1138,6 @@ static void ost_out_reset(BstVmsgState *s)
         }
         s->outq_tag = 0;
     }
-    qemu_mutex_unlock(&s->outq_lock);
 }
 
 /* the guest copied text: "C <base64>" (raw modified UTF-8 bytes; the front-end decodes) */
@@ -1103,9 +1148,16 @@ static void ost_out_clip(BstVmsgState *s, const uint8_t *txt, size_t len)
                 len, VMSG_CLIP_HOST_MAX);
         return;
     }
+    assert(bql_locked());
+    if (!s->input_open) {
+        return;
+    }
     gchar *b64 = g_base64_encode(txt, len);
-    ost_out_line(s, "C ", b64, true);
+    g_free(s->clip_pend);                       /* the newest text replaces an unsent one */
+    s->clip_pend = g_strdup_printf("C %s\n", b64);
+    s->clip_pend_len = strlen(s->clip_pend);
     g_free(b64);
+    ost_out_kick(s);
 }
 
 void ost_input_printf(const char *fmt, ...)
@@ -1124,7 +1176,7 @@ void ost_input_printf(const char *fmt, ...)
         return;
     }
     line[MIN(n, (int)sizeof(line) - 2)] = 0;
-    ost_out_line(g_vmsg, line, NULL, false);
+    ost_out_line(g_vmsg, line, NULL);
 }
 
 void ost_input_send_line(const char *line)
@@ -1132,7 +1184,7 @@ void ost_input_send_line(const char *line)
     if (!ost_input_connected()) {
         return;
     }
-    ost_out_line(g_vmsg, line, NULL, false);
+    ost_out_line(g_vmsg, line, NULL);
 }
 
 static void ost_input_reset(BstVmsgState *s)
@@ -1202,7 +1254,8 @@ static void ost_input_line(BstVmsgState *s, char *l)
             w[n++] = (uint32_t)v;
             p = end;
         }
-        if (n >= 1 && w[0] >= 0x3e8 && w[0] <= 0x412) {     /* gcallDecode's range */
+        if (n >= 1 && w[0] >= 0x3e8 && w[0] <= 0x412 &&     /* gcallDecode's range */
+            w[0] != 0x3f9) {                    /* the clipboard text goes through "clip" only */
             bst_vmsg_gcal_queue(s, w, n);
             bst_vmsg_gcal_kick(s);
         }
@@ -1523,7 +1576,6 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     s->init_done.notify = bst_vmsg_init_done;
     qemu_add_machine_init_done_notifier(&s->init_done);
 
-    qemu_mutex_init(&s->outq_lock);
     s->outq = g_string_new(NULL);
     if (qemu_chr_fe_backend_connected(&s->input)) {
         g_vmsg = s;

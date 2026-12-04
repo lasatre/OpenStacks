@@ -60,6 +60,7 @@ class Engine(QObject):
         self.ch.line.connect(self._on_line)
         self.ch.connected.connect(self._on_connected)
         self.ch.disconnected.connect(self.release_all)
+        self.ch.disconnected.connect(lambda: setattr(self, "qemu_focus", False))
         self.pads = Gamepads()
         # gamepads as real Android controllers (padnative.py): routing is exclusive, the
         # pads drive either the game controls or a "BlueStacks Virtual Gamepad" in the guest
@@ -359,6 +360,7 @@ class Engine(QObject):
     def _on_connected(self) -> None:
         self._caps = None
         self._native_mouse = None
+        self.qemu_focus = False          # a (re)started QEMU says F 1 itself when it has focus
         self.status.emit("game controls: connected")
         self.send_images()
         self.refresh_enabled()

@@ -145,6 +145,10 @@ brackets). Move an item to NOTES when it lands.
   images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
   (BlueStacks too); the output queue's short-write path and the 8 KiB line drop were only
   reviewed, not stress-tested with a slow reader.
+- **Controls socket has no authentication** - the game-controls / clipboard channel
+  (127.0.0.1, monitor port + 2000) accepts any local process, which can inject input or push
+  clipboard text into the guest (and read the guest's copies). Pre-existing; a per-launch
+  token in the chardev handshake would fix it [10ae].
 - **Large hcalls crash system_server** - `getHostBoundBuffer` calls `xdbgBreak()` in the guest
   for a request above the in window (`VMSG_IN_SIZE` 0x40000, 262131 bytes of payload). Pre-existing
   and independent of the clipboard (its hook is capped at 16351 UTF-16 units, 49053 bytes, by

@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import re
 import sys
+import time
 from typing import Callable, Optional
 
 MODES = ("both", "to_android", "to_host", "off")
@@ -89,7 +90,7 @@ def excluded_by_source(formats: list[str], read: Callable[[str], bytes]) -> bool
     KDE x-kde-passwordManagerHint = secret, macOS ConcealedType)."""
     for f in formats:
         low = f.lower()
-        if "excludeclipboardcontentfrommonitorprocessing" in low:
+        if "excludeclipboardcontentfrommonitorprocessing" in low or "clipboard viewer ignore" in low:
             return True
         if "org.nspasteboard.concealedtype" in low:
             return True
@@ -117,9 +118,32 @@ class ClipState:
     does not bounce back (QClipboard::ownsClipboard() is unreliable on Wayland and some X11
     setups, so the text is compared too)."""
 
+    GRACE_S = 2.0                         # a copy still counts this long after the tab left the front
+    APPLY_EVERY_S = 0.2                   # the host clipboard is written at most this often
+
     def __init__(self, mode: str = "both"):
         self.mode = norm_mode(mode)
         self.synced: Optional[str] = None
+        self.ever = False                 # the host clipboard changed since the app started
+        self.dirty = False                # ... and this instance hasn't synced it since
+        self.last_active = float("-inf")  # monotonic time the instance was last in front
+
+    def host_changed(self) -> None:
+        """A dataChanged happened (whoever caused it)."""
+        self.ever = self.dirty = True
+
+    def connected(self) -> None:
+        """The channel (re)opened: a (re)started guest has nothing yet. Only text copied since
+        OpenStacks started is pushed to it, not whatever was on the clipboard before."""
+        self.synced = None
+        self.dirty = self.ever
+
+    def guest_allowed(self, active: bool, now: float) -> bool:
+        """Android -> host text is taken only while the instance is in front or just was: a
+        background app must not overwrite (or flood) the host clipboard."""
+        if active:
+            self.last_active = now
+        return self.to_host and now - self.last_active <= self.GRACE_S
 
     @property
     def to_android(self) -> bool:
@@ -135,12 +159,15 @@ class ClipState:
         came to the front or connected). The payload for `clip`, or None to send nothing."""
         if not (self.to_android and active and text) or excluded or text == self.synced:
             return None
+        if not changed and not self.dirty:    # nothing copied since the app started / last sync
+            return None
         if changed and owns:                  # we set it ourselves (text from an Android copy)
             return None
         payload = to_guest(text)
         if not payload:
             return None
         self.synced = text
+        self.dirty = False
         return payload
 
     def guest_text(self, raw: bytes) -> Optional[str]:
@@ -184,6 +211,10 @@ class ClipboardBridge(QObject):
         self._timer = QTimer(self, interval=250)       # focus-in: send what changed meanwhile
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+        self._pending: Optional[bytes] = None            # newest Android text not yet applied
+        self._last_apply = -1e9
+        self._apply_timer = QTimer(self, singleShot=True)
+        self._apply_timer.timeout.connect(self._apply_guest)
 
     def stop(self) -> None:
         self._timer.stop()
@@ -201,18 +232,21 @@ class ClipboardBridge(QObject):
 
     # -- host -> Android
     def _on_connected(self) -> None:
-        self.state.synced = None                # a (re)started guest has nothing yet
+        self.state.connected()
         self.ch.send(f"clipmode {mode_bits(self.state.mode)}")
         self.ch.flush()
         self._push(changed=False)
 
     def _tick(self) -> None:
         a = bool(self.is_active())
+        if a:
+            self.state.last_active = time.monotonic()    # start of the 2 s grace after leaving
         if a and not self._was_active:
             self._push(changed=False)
         self._was_active = a
 
     def _host_changed(self) -> None:
+        self.state.host_changed()
         self._push(changed=True)
 
     def _push(self, changed: bool) -> None:
@@ -248,6 +282,20 @@ class ClipboardBridge(QObject):
             raw = base64.b64decode(line[2:], validate=True)
         except ValueError:
             return
+        if not self.state.guest_allowed(bool(self.is_active()), time.monotonic()):
+            if self.state.to_host:                # a background app copied: not applied
+                _log(f"{self.inst.name}: Android -> host, {len(raw)} bytes ignored (not in front)")
+            return
+        self._pending = raw                       # only the newest text is kept
+        if not self._apply_timer.isActive():
+            wait = ClipState.APPLY_EVERY_S - (time.monotonic() - self._last_apply)
+            self._apply_timer.start(max(0, int(wait * 1000)))
+
+    def _apply_guest(self) -> None:
+        raw, self._pending = self._pending, None
+        if raw is None:
+            return
+        self._last_apply = time.monotonic()
         text = self.state.guest_text(raw)
         if text is None:
             return

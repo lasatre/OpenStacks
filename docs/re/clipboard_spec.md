@@ -496,3 +496,23 @@ Differences from the plan in 4 and what the live runs (Tiramisu64, Pie64) showed
 * Test helpers: the guest's `app_process` is killed when it calls `ActivityThread.systemMain()`,
   and a *root* caller of `IClipboard.setPrimaryClip` makes the service clear the clip. Calling
   `IClipboard` through `ServiceManager` as the shell user works (get / set, any label).
+* **Android -> host is stricter than BlueStacks (decision).** HD-Player applies every guest
+  text at once, whatever the user is doing. Here any background Android app could overwrite or
+  flood the host clipboard, so a `C` text is applied only while the instance is in front or was
+  in the last 2 s, only the newest one is kept, and the host clipboard is written at most every
+  200 ms. Host -> Android is in front-only as in 4.4.
+* **4.4 as built, host -> Android:** text is pushed on a host clipboard change while the
+  instance is in front, and on connect / focus-in **only if the host clipboard changed after
+  OpenStacks started** (and after this instance last synced). Text that was already on the
+  clipboard before the app started is never pushed (BlueStacks pushes it at boot).
+* **Output queue (4.3):** control lines and the clipboard are separate: at most one unsent
+  `C` line is kept (the newest replaces it), it enters the write queue only when the queue is
+  empty, control lines queue behind it and are never dropped because of clipboard data (their
+  own cap is 1 MiB). All callers hold the BQL; there is no mutex.
+* Only `clip` carries 0x3f9: the generic `g <opcode>` line refuses it. A gcal queue overflow
+  never drops a queued 0x3f9. The `processRequest` log line is skipped for method 18 (its
+  payload words are the first bytes of the copied text) and the hcall 18 line is limited to one
+  per second.
+* Also treated as a password-manager flag: Windows `Clipboard Viewer Ignore`.
+* Known, pre-existing: the controls socket (127.0.0.1) has no authentication, so any local
+  process can inject input or clipboard text (BACKLOG).

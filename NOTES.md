@@ -1530,6 +1530,21 @@ is active); a copy made meanwhile reaches the others when they come to the front
 copies reach the host whatever has focus. Setting `clipboard = both | to_android | to_host | off`
 (default both, like BlueStacks) in the instance settings, applied live (`clipmode` line).
 
+**Review round (same section).** (1) The generic `processRequest` log line printed payload words
+for every method, i.e. the first 8 bytes of each guest copy; it is skipped for hcall 18 and the
+hcall 18 line is rate-limited. (2) Android -> host is stricter than BlueStacks: only while the
+instance is in front or within 2 s after, newest text only, host written at most every 200 ms
+(any background app could otherwise overwrite or flood the host clipboard). (3) At most one
+unsent `C` line is kept in QEMU and control lines are never dropped for it (40 guest copies
+against a stalled reader coalesced to 12 `C` lines, the stream stayed intact, the newest text
+last); no mutex, all callers hold the BQL (asserted). (4) `qemu_focus` is reset on connect and
+disconnect (a restarted instance no longer counts as in front). (5) Host text already on the
+clipboard before OpenStacks started is not pushed on connect or first focus; a fresh copy is.
+(6) The generic `g` line refuses 0x3f9; a gcal queue overflow never drops the clipboard
+message; `Clipboard Viewer Ignore` counts as a password-manager flag; `OST_CONTROLS_DEBUG`
+output redacts `clip` lines. Raw-channel checks without a front-end (`work/qemuchan.py`: overlong
+line, 4001-byte and NUL `clip`, `clipmode` gating, stalled reader) in the evidence folder.
+
 **Verified (Android13 Tiramisu64 and Pie64, evidence `work/evidence/clipboard/`).** Windows
 `Set-Clipboard` -> guest, read with a small `app_process` helper through IClipboard (work/clipdex):
 ASCII, accents + CJK + emoji, CRLF multi-line, 5000 ASCII chars (4000 arrive), 2000 CJK (1333 chars =

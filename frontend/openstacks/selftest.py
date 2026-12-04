@@ -586,6 +586,7 @@ def check_camera_bridge_offline() -> None:
                 br._last = 0.0
                 br._busy = [0.0, 0.0]
                 br._on_frame(Frm(None))
+                pump(0.15)                     # the frame worker reports back (NOTES 10af.7)
             pump()
             bad_ok = not br.capturing and any("cannot read" in m for m in msgs)
             fatal_ok = fatal_ok and frame_ok and bad_ok
@@ -599,6 +600,82 @@ def check_camera_bridge_offline() -> None:
         br.stop()
         srv.close()
         cammod.find_device = orig_find
+
+
+def check_camera_worker() -> None:
+    """Camera frames are converted off the GUI thread (NOTES 10af.7): the conversion and the
+    shared-memory write run in the bridge's worker thread, the `f` line is sent from the GUI
+    thread only after the write, frames that arrive while the worker is busy are dropped
+    (not queued), and a result for a closed mapping is ignored."""
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtGui import QImage
+    except ImportError as e:
+        _record(SKIP, "camera frame worker", f"no Qt: {e}")
+        return
+    import threading
+    from . import camera as cammod
+    app = QCoreApplication.instance() or QCoreApplication([])
+    main = threading.get_ident()
+    events: list = []
+
+    class Map:
+        def write(self, k, data):
+            events.append(("write", k, len(data), threading.get_ident() != main))
+
+        def close(self):
+            pass
+
+    class SlowFrame:
+        def __init__(self, delay):
+            self.delay = delay
+
+        def toImage(self):
+            time.sleep(self.delay)
+            img = QImage(160, 120, QImage.Format.Format_RGB32)
+            img.fill(0x204060)
+            return img
+
+    br = cammod.CameraBridge(Instance(name="selftest_camw", camera=True))
+    br._send = lambda text: events.append(("send", text, threading.get_ident() == main))
+    br._map, br._want, br._cam = Map(), (64, 48), object()
+
+    def pump(sec):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.005)
+
+    try:
+        t0 = time.monotonic()
+        for _ in range(4):                       # a burst while the first one converts
+            br._last = 0.0
+            br._busy = [0.0, 0.0]
+            br._on_frame(SlowFrame(0.2))
+        gui_ms = 1000 * (time.monotonic() - t0)
+        pump(0.6)
+        writes = [e for e in events if e[0] == "write"]
+        sends = [e for e in events if e[0] == "send"]
+        order_ok = bool(writes) and events.index(writes[0]) < events.index(sends[0]) \
+            if sends else False
+        worker_ok = all(w[3] for w in writes) and all(s_[2] for s_ in sends)
+        drop_ok = len(writes) == 1 and len(sends) == 1 and br.busy_drops == 3
+        # a result for a mapping closed meanwhile: no `f` line
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.1))
+        br._close_map()
+        br._map = Map()
+        pump(0.4)
+        stale_ok = not [e for e in events if e[0] == "send"]
+    finally:
+        br._cam = None
+        br.stop()
+    ok = order_ok and worker_ok and drop_ok and stale_ok and gui_ms < 100
+    _record(PASS if ok else FAIL, "camera frames converted in a worker thread (drop when busy)",
+            f"write-before-f={order_ok} threads={worker_ok} drops={br.busy_drops}/3 "
+            f"one-converted={drop_ok} stale-ignored={stale_ok} burst on GUI {gui_ms:.1f} ms")
 
 
 def check_camera_qtest() -> None:
@@ -1495,6 +1572,7 @@ def main() -> int:
     check_channel_token()
     check_chan_auth_qtest()
     check_camera_bridge_offline()
+    check_camera_worker()
     check_shared_folder_argv()
     check_import_dest()
     check_transfer_host_side()

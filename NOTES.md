@@ -1861,6 +1861,36 @@ Windows): soft 256 at launch -> soft = hard in /proc; no cap line with a high ha
 (shfl host C test still 88/88). Not checked: a guest actually opening 500+ files against the cap
 (needs a Linux host instance; the cap check itself is the existing one with a variable bound).
 
+### 10af.7 Camera frames converted in a worker thread
+
+`CameraBridge` converted every camera frame on the GUI thread (`toImage()`, centre crop, smooth
+scale, RGB32, memcpy into the shared mapping): about 4 ms per 720p frame with the C920 (10ad), a
+problem with several instances streaming. Now each bridge has its own `QThread` with a
+`_FrameWorker` (made when a camera first opens, stopped in `stop()` and at `aboutToQuit`). Per frame
+the GUI thread only picks a free half, reserves it and queues the frame (`_job`, explicit
+QueuedConnection); the worker runs `convert_frame` + `_FrameMap.write` and reports back
+(`done`, queued to the GUI thread), which then sends `f <k> <w> <h>` (the write always precedes the
+line, as before; QTcpSocket stays on its own thread). One frame in flight: a frame arriving while
+the worker is busy is dropped (`busy_drops`), never queued; a conversion stuck for 2 s no longer
+blocks new ones (its result is ignored). A generation number drops results for a camera or mapping
+that was closed meanwhile, and `_FrameMap` takes a lock in `write`/`close`, so a write never touches
+an unmapped view when QEMU restarts mid-frame. `toImage()` runs in the worker too (Qt makes a
+per-thread QRhi for it; with AA_ForceRasterWidgets on Linux that stays the CPU path, 10ad). The
+close message now reads "... ms per frame in the converter thread, ... ms on the GUI thread".
+
+**Measured (synthetic, Windows):** the C920 was not connected to the box during this session
+(Qt and PnP list no camera; the device shows as not present), so the before/after comparison uses
+`work/evidence/backlog-a/cambench.py`: 1280x720 NV12 QVideoFrames (the C920's format) offered at
+~21 fps to a bridge against a fake QEMU that acknowledges each frame, GUI-thread time of every
+bridge handler. Before: 1.11 ms (720p out), 1.39 ms (640x480, crop + smooth scale), 0.80 ms
+(320x240) per frame on the GUI thread; after: 0.06-0.07 ms, same frame rate, nothing dropped
+(`camera_gui_thread.txt`). Real webcam frames cost more (Media Foundation hands over GPU frames:
+3.8-4.7 ms per frame in 10ad), which now lands in the worker. Selftest `check_camera_worker`: write
+in the worker thread, `f` line on the GUI thread after it, a burst of 4 frames during a slow
+conversion gives 1 converted + 3 dropped, a result for a closed mapping sends nothing; the existing
+fake-QEMU bridge check passes with the worker. Not verified: the C920 live on Android13 (re-measure
+when it is plugged in), Linux.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

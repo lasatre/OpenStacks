@@ -1361,7 +1361,8 @@ BlueStacks does without a webcam). Live, that wedges the camera3 HAL: its thread
 STREAMON is accepted whatever the setting and the guest gets black frames (10 fps) while the
 camera is off, the front-end is away, the camera is opening (500 ms) or has stalled (3 s after
 frames, so a camera at a few fps in dim light never flickers black). With the setting off the
-front-end is never asked to open the host camera; QEMU sends it `blocked` so the player says why
+front-end is never asked to open the host camera (and refuses to on its own, see the review
+fixes below); QEMU sends it `blocked` so the player says why
 the picture is black.
 
 **Channel.** Lines on a chardev socket (QEMU server, monitor port + 3000): `hello 1`,
@@ -1413,6 +1414,54 @@ no prompt):
 FFmpeg plugin links Qt6Quick/Qt6Qml, which the spec used to drop: the frozen app then had no
 backend at all ("No QtMultimedia backends found"); they are kept on Linux now (+41 MB
 unpacked, +16.6 MB gzipped), and the build machine's libpulse family is not bundled.
+
+**Review fixes (after 99f7db5).**
+- *Guest-ejectable devices (pre-existing, all of them).* `-machine pc` exposes PIIX4 ACPI PCI
+  hotplug, and a PCI device class is hot-pluggable by default, so guest root writing `1 << slot`
+  to port 0xae08 ejected and freed any OpenStacks device with its timers, BHs and threads still
+  live (bstcamera's black-frame timer then ran on freed memory: QEMU 0xC0000005 in the
+  reviewer's run). Every device in `qemu/hw/misc` (bstvmsg, bstpgaipc, bstaudio, hvmem,
+  vbox-vmmdev, bstcamera) now sets `dc->hotpluggable = false`; the eject is ignored (also
+  `device_del`). bstcamera has a real `exit` too (timers, chardev, watch, mapping, exit
+  notifier, /dev/shm file). Evidence `eject_before.txt` (99f7db5 build: every device's config
+  space reads ffffffff after the eject) / `eject_after.txt`, `eject_after_linux.txt` (ids stay;
+  the stock `pci-testdev` control is still ejected), `eject_poc_camera.txt`.
+- *A lost `stop` left the webcam on.* `cam_send` dropped lines when the socket was full and stop
+  was sent once (reviewer's PoC: 20000 STREAMON/OFF toggles ended on `start 320 240`). The wanted
+  state is now sent coalesced (20 ms: a toggle burst sends only the end state), again when the
+  socket becomes writable (G_IO_OUT watch), every 2 s while connected, and at once when a frame
+  arrives that is not wanted; the front-end ignores a repeated `start` of the same size and
+  reuses a half whose `a <k>` was lost after 1 s. PoC now: 115 lines instead of 7115, ends on
+  `stop` (`stoploss_poc.txt`).
+- *Log/front-end flood.* bstcamera's log lines are rate-limited (40 per 10 s, then a
+  "suppressed" count), `blocked` goes out at most every 5 s, front-end `e` text is printed with
+  control characters replaced. The PoC run leaves 40 `[bstcamera]` lines (was 6.1 MB of log).
+- *Frame mapping (Windows).* Created with an owner-only DACL (this user + SYSTEM) and a medium
+  mandatory label with no-read-up/no-write-up; an existing mapping of that name is a failure,
+  not reused. `lowil_probe.txt`: a low-integrity child of the same user could open the 99f7db5
+  mapping, now gets error 5. The front-end opens it with OpenFileMappingW (Python's
+  `mmap(tagname=)` would silently create a private one).
+- *Migration, stopped VM.* bstcamera is unmigratable (vmsd) and writes no guest memory and
+  raises no IRQ while the VM is stopped (qtest: `stop`, frame, nothing; `cont`, delivered).
+- *IRQ.* On the live guests slot 0x0d's INTx is IRQ 11 together with bstvmsg and bstpgaipc;
+  bstaudio sits on IRQ 10 with virtio-net and vboxguest (`irq_a13.txt`, /sys/bus/pci irq
+  files; Pie64 the same). Streaming raised IRQ 11 from 5686 to 13009 in 15 s with no new dmesg
+  lines from the bstvmsg/bstpgaipc ISRs; the `bstaudio_isr Unknown cmd = 0` lines in dmesg come
+  from IRQ 10 traffic (the old BACKLOG item), not from the camera.
+- *Front-end enforces Off too.* A `start` is honoured only after `hello 1` and only while the
+  setting is on; switching it off closes the webcam in the front-end at once (click at
+  09:22:52.03, "closed" logged 09:22:52, before QEMU's stop), the bridge connects only while the
+  instance runs, a reopen releases the old QCamera synchronously (shiboken6.delete), and the
+  indicator also shows while the webcam is open locally. "Setting not applied" is not shown for
+  Off on a QEMU without the device.
+- *Packaging checks.* `--smoke` now proves a backend loads (`QMediaFormat` decodable formats:
+  10 on Windows, 11 on frozen Linux; 0 without a backend); `build_linux.sh` fails when the FFmpeg
+  plugin has a dependency that is neither bundled nor on the system (`linux_plugin_ldd_check.txt`:
+  passes, and fails on a bundle without libQt6Quick).
+- selftest: a fake-QEMU test of the bridge (no camera before `hello` or with the setting off,
+  stop/disconnect/Off close it, the same `start` does not reopen), the mapping is never
+  created by the front-end; the C converter test SKIPs on a compile error. camera_qtest has 47
+  checks on Windows (48 on Linux): plus eject, coalescing, resend, VM stopped, error-line flood.
 
 **Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
 frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a

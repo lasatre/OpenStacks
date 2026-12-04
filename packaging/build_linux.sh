@@ -85,6 +85,13 @@ fi
 "$VENV/bin/python" -m pip install -q -r frontend/requirements.txt pyinstaller
 "$VENV/bin/python" -m PyInstaller --noconfirm --log-level WARN --distpath "$WORK/dist" \
   --workpath "$WORK/build-pyi" packaging/openstacks.spec
+# camera (NOTES 10ad): the Qt Multimedia FFmpeg plugin must find every library it links in the
+# bundle or on every desktop; the spec once dropped Qt6Quick/Qml and the backend did not load
+PLUGIN="$WORK/dist/OpenStacks/_internal/PySide6/Qt/plugins/multimedia/libffmpegmediaplugin.so"
+[ -f "$PLUGIN" ] || { echo "Qt Multimedia FFmpeg plugin missing from the bundle"; exit 1; }
+missing=$(LD_LIBRARY_PATH="$WORK/dist/OpenStacks/_internal:$WORK/dist/OpenStacks/_internal/PySide6/Qt/lib" \
+  ldd "$PLUGIN" | grep "not found" || true)
+[ -z "$missing" ] || { echo "FFmpeg media plugin dependencies missing: $missing"; exit 1; }
 
 mkdir -p "$DL"
 fetch "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$DL/appimagetool-x86_64.AppImage"

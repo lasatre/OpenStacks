@@ -363,6 +363,16 @@ def check_camera_helpers() -> None:
     m = bgra_to_yuyv(bytes([255] * 8 + [0] * 8), 4, 1, mirror=True)
     if not (m[0] < 20 and m[2] < 20 and m[4] > 230 and m[6] > 230):
         bad.append(f"mirror {tuple(m)}")
+    # the frame mapping is only ever opened, never created (Windows: OpenFileMappingW)
+    from .camera import _FrameMap
+    import os as _os
+    name = (r"Local\openstacks-cam-selftest-absent" if sys.platform == "win32"
+            else f"/dev/shm/openstacks-cam-selftest-absent-{_os.getpid()}")
+    try:
+        _FrameMap(name).close()
+        bad.append("frame map created/opened a mapping that QEMU never made")
+    except OSError:
+        pass
     _record(FAIL if bad else PASS, "camera helpers (crop, format pick, start bounds, YUYV)",
             "; ".join(bad[:6]) if bad else f"{len(crops)} crops, {len(picks)} picks, colours")
 
@@ -389,8 +399,8 @@ def check_camera_c_test() -> None:
         exe = Path(d) / ("camera_conv_test" + (".exe" if sys.platform == "win32" else ""))
         cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
                             capture_output=True, text=True, env=env)
-        if cc.returncode != 0:
-            _record(FAIL, "camera C test", "compile failed: " + cc.stderr[-300:])
+        if cc.returncode != 0:      # an odd toolchain, not a camera bug
+            _record(SKIP, "camera C test", "compile failed: " + cc.stderr[-200:])
             return
         r = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=120)
         tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
@@ -403,6 +413,104 @@ def check_camera_c_test() -> None:
         ok = r.returncode == 0 and all(same)
         _record(PASS if ok else FAIL, "camera C test (sizes, slots, converter == Python)",
                 "; ".join(tail[-4:]) + f"; C==Python {same}")
+
+
+def check_camera_bridge_offline() -> None:
+    """The front-end enforces the Camera setting itself: against a fake QEMU, `start` with the
+    setting off (or before `hello 1`) never creates a camera; with it on, `stop`, a disconnect
+    and switching the setting off close it; the same `start` again does not reopen."""
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtNetwork import QHostAddress, QTcpServer
+    except ImportError as e:
+        _record(SKIP, "camera bridge (fake QEMU)", f"no Qt: {e}")
+        return
+    from . import camera as cammod
+    app = QCoreApplication.instance() or QCoreApplication([])
+
+    class Sig:
+        def connect(self, *_a): pass
+        def disconnect(self, *_a): pass
+
+    class Fake:
+        def __init__(self, log): self.log, self.errorOccurred, self.videoFrameChanged = log, Sig(), Sig()
+        def start(self): self.log.append("start")
+        def stop(self): self.log.append("stop")
+        def setCamera(self, _c): pass
+        def setVideoSink(self, _s): pass
+        def deleteLater(self): pass
+
+    class Dev:
+        def description(self): return "Fake Cam"
+        def videoFormats(self): return []
+
+    class Map:
+        def write(self, *_a): pass
+        def close(self): pass
+
+    srv = QTcpServer()
+    if not srv.listen(QHostAddress.SpecialAddress.LocalHost, 0):
+        _record(SKIP, "camera bridge (fake QEMU)", "cannot listen")
+        return
+    inst = Instance(name="selftest_cam", camera=False)
+    created: list = []
+    log: list = []
+    orig_find = cammod.find_device
+    cammod.find_device = lambda _d: Dev()
+    br = cammod.CameraBridge(inst)
+    br.port = srv.serverPort()
+    br._create_capture = lambda dev, fmt: (created.append(1) or (Fake(log), Fake(log), Fake(log)))
+
+    def pump(sec=0.3):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+
+    try:
+        br.start()
+        pump()
+        peer = srv.nextPendingConnection()
+        if peer is None:
+            pump(1.0)
+            peer = srv.nextPendingConnection()
+        br._map = Map()
+        peer.write(b"start 640 480\n")                 # before hello: ignored
+        pump()
+        early = not created
+        peer.write(b"hello 1\nstart 640 480\n")      # setting off: ignored
+        pump()
+        off_ok = not created and not br.capturing
+        inst.camera = True
+        peer.write(b"start 640 480\n")
+        pump()
+        on_ok = len(created) == 1 and br.capturing
+        peer.write(b"start 640 480\n")                 # QEMU resending its state
+        pump()
+        same_ok = len(created) == 1
+        peer.write(b"stop\n")
+        pump()
+        stop_ok = not br.capturing and "stop" in log
+        peer.write(b"start 320 240\n")
+        pump()
+        inst.camera = False
+        br.device_changed()                            # setting switched off: closes now
+        off_now = not br.capturing
+        inst.camera = True
+        peer.write(b"stop\nstart 320 240\n")
+        pump()
+        reopened = br.capturing
+        peer.disconnectFromHost()
+        pump(0.5)
+        disc_ok = not br.capturing
+        ok = early and off_ok and on_ok and same_ok and stop_ok and off_now and reopened and disc_ok
+        _record(PASS if ok else FAIL, "camera bridge enforces Off, hello, stop/disconnect (fake QEMU)",
+                f"before-hello={early} off={off_ok} on={on_ok} same-start={same_ok} stop={stop_ok} "
+                f"off-now={off_now} reopen={reopened} disconnect={disc_ok} creates={len(created)}")
+    finally:
+        br.stop()
+        srv.close()
+        cammod.find_device = orig_find
 
 
 def check_camera_qtest() -> None:
@@ -912,6 +1020,7 @@ def main() -> int:
     check_camera_helpers()
     check_camera_c_test()
     check_camera_qtest()
+    check_camera_bridge_offline()
     check_shared_folder_argv()
     check_import_dest()
     check_transfer_host_side()

@@ -24,6 +24,9 @@
  * pagefile-backed mapping name; elsewhere: a file path, normally in /dev/shm):
  *     QEMU -> front-end   hello 1 | start <w> <h> | stop | a <k> (half k consumed) | blocked
  *     front-end -> QEMU   f <k> <w> <h>   (BGRA w*h, stride 4w, in half k) | e <text>
+ * The wanted state (start w h / stop) is sent coalesced (20 ms), again whenever the socket
+ * was full, every 2 s while connected, and at once when a frame arrives that is not wanted,
+ * so a lost line never leaves the webcam on.
  * With `camera` off the front-end is never asked to open the host camera; STREAMON still
  * succeeds and the guest gets black frames (refusing it wedges the camera3 HAL until its
  * provider restarts, see cam_write_ctrl), and the front-end gets "blocked" to tell the user.
@@ -32,7 +35,8 @@
  *
  * Everything the guest writes (sizes, slots) is validated; the guest panics only on V4L2
  * ioctls the shipped HALs never issue (read, poll, S_STD, inputs, QUERYCTRL, G_CTRL),
- * nothing the host can cause.
+ * nothing the host can cause. Not hot-pluggable (a guest-side ACPI eject is ignored),
+ * not migratable, quiet while the VM is stopped, log lines rate-limited.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -45,6 +49,8 @@
 #include "qemu/timer.h"
 #include "qemu/atomic.h"
 #include "system/system.h"
+#include "system/runstate.h"
+#include "migration/vmstate.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
@@ -53,7 +59,9 @@
 #include "qom/object.h"
 #include "system/memory.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <sddl.h>
+#else
 #include <sys/mman.h>
 #endif
 
@@ -80,12 +88,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(BstCameraState, BST_CAMERA)
 #define CTRL_IRQ        1u
 #define CTRL_STREAM     2u
 
-#define BLACK_PERIOD_NS (100 * 1000 * 1000)     /* synthetic frames: 10 fps */
-#define BLACK_AFTER_NS  (500 * 1000 * 1000)     /* ... when no host frame came this long */
-#define BLACK_STALL_NS  (3000 * 1000 * 1000LL)  /* ... or, after host frames, a stall: a slow
+#define MS              (1000 * 1000LL)
+#define BLACK_PERIOD_NS (100 * MS)              /* synthetic frames: 10 fps */
+#define BLACK_AFTER_NS  (500 * MS)              /* ... when no host frame came this long */
+#define BLACK_STALL_NS  (3000 * MS)             /* ... or, after host frames, a stall: a slow
                                                    camera (dim light) never flickers black */
+#define SYNC_DELAY_NS   (20 * MS)               /* start/stop coalescing */
+#define SYNC_PERIOD_NS  (2000 * MS)             /* resend the wanted state while connected */
+#define BLOCKED_GAP_NS  (5000 * MS)             /* "blocked" at most this often */
+#define LOG_WINDOW_NS   (10000 * MS)            /* log lines: LOG_BURST per window */
+#define LOG_BURST       40
 
 static const uint16_t cam_sizes[][2] = { {1280, 720}, {640, 480}, {320, 240} };
+
+enum { SENT_UNKNOWN, SENT_STOP, SENT_START };
 
 struct BstCameraState {
     PCIDevice parent_obj;
@@ -101,13 +117,24 @@ struct BstCameraState {
     unsigned nq;
     bool streaming;             /* the guest streams (accepted STREAMON) */
     bool camera;                /* host camera allowed (qom-set ... camera on|off) */
-    bool host_started;          /* "start" sent to the front-end */
+    bool host_started;          /* the host camera is wanted (the state the front-end gets) */
     uint32_t sessions;          /* streams that asked for the host camera */
     uint32_t frames_host, frames_black;
     int64_t last_host_ns;
     bool host_seen;             /* a host frame arrived since the host camera was started */
     QEMUTimer *black_timer;
-    unsigned warn_queue, warn_frame;
+
+    /* front-end state sync (a dropped line must not leave the webcam on) */
+    QEMUTimer *sync_timer;
+    int sent;                   /* SENT_* the front-end was last told completely */
+    uint32_t sent_w, sent_h;
+    int64_t sent_ns;
+    guint watch;                /* G_IO_OUT watch while the socket was full */
+    int64_t blocked_ns;
+
+    /* log rate limit */
+    int64_t log_t0;
+    unsigned log_n, log_dropped;
 
     CharFrontend chr;
     bool fe_open;
@@ -117,32 +144,126 @@ struct BstCameraState {
 
     char *shm_name;
     const uint8_t *shm;         /* read-only view of the front-end's frames */
+#ifdef _WIN32
+    HANDLE shm_handle;
+#endif
     char *shm_path;             /* POSIX: file to unlink at exit */
     Notifier exit_notifier;
+    bool exit_notifier_added;
 };
+
+/* ------------------------------------------------------------------- logging */
+
+static void cam_log(BstCameraState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+
+/* At most LOG_BURST lines per 10 s: a guest toggling CTRL/MIRROR in a loop (or a chatty
+ * front-end) must not flood the qemu log. */
+static void cam_log(BstCameraState *s, const char *fmt, ...)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    va_list ap;
+
+    if (now - s->log_t0 >= LOG_WINDOW_NS) {
+        if (s->log_dropped) {
+            fprintf(stderr, "[bstcamera] (%u log lines suppressed)\n", s->log_dropped);
+        }
+        s->log_t0 = now;
+        s->log_n = s->log_dropped = 0;
+    }
+    if (s->log_n >= LOG_BURST) {
+        s->log_dropped++;
+        return;
+    }
+    s->log_n++;
+    fputs("[bstcamera] ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
 
 /* ------------------------------------------------------------- front-end channel */
 
-static void cam_send(BstCameraState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+static void cam_sync(BstCameraState *s, bool force);
 
-static void cam_send(BstCameraState *s, const char *fmt, ...)
+static gboolean cam_writable(void *do_not_use, GIOCondition cond, void *opaque)
+{
+    BstCameraState *s = opaque;
+
+    s->watch = 0;
+    cam_sync(s, true);
+    return G_SOURCE_REMOVE;
+}
+
+/* One whole line, or false (socket full or closed: the caller resyncs). */
+static bool cam_send(BstCameraState *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+
+static bool cam_send(BstCameraState *s, const char *fmt, ...)
 {
     char buf[96];
     va_list ap;
     int n;
 
     if (!s->fe_open) {
-        return;
+        return false;
     }
     va_start(ap, fmt);
     n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
     va_end(ap);
     if (n < 0) {
-        return;
+        return false;
     }
     n = MIN(n, (int)sizeof(buf) - 2);
     buf[n++] = '\n';
-    qemu_chr_fe_write(&s->chr, (const uint8_t *)buf, n);   /* non-blocking */
+    /* non-blocking; a partial line is garbage the front-end ignores */
+    if (qemu_chr_fe_write(&s->chr, (const uint8_t *)buf, n) == n) {
+        return true;
+    }
+    if (!s->watch) {
+        s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP, cam_writable, s);
+    }
+    return false;
+}
+
+/* Tell the front-end the wanted state if it may not know it (force: also when it should). */
+static void cam_sync(BstCameraState *s, bool force)
+{
+    int want = s->host_started ? SENT_START : SENT_STOP;
+    bool ok;
+
+    if (!s->fe_open) {
+        return;
+    }
+    if (!force && s->sent == want &&
+        (want == SENT_STOP || (s->sent_w == s->sw && s->sent_h == s->sh))) {
+        return;
+    }
+    ok = want == SENT_START ? cam_send(s, "start %u %u", s->sw, s->sh)
+                            : cam_send(s, "stop");
+    s->sent = ok ? want : SENT_UNKNOWN;
+    s->sent_w = s->sw;
+    s->sent_h = s->sh;
+    s->sent_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
+
+static void cam_sync_soon(BstCameraState *s)
+{
+    int64_t at = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SYNC_DELAY_NS;
+
+    if (!timer_pending(s->sync_timer) || timer_expire_time_ns(s->sync_timer) > at) {
+        timer_mod(s->sync_timer, at);
+    }
+}
+
+static void cam_sync_tick(void *opaque)
+{
+    BstCameraState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    cam_sync(s, now - s->sent_ns >= SYNC_PERIOD_NS);
+    if (s->fe_open) {
+        timer_mod(s->sync_timer, now + SYNC_PERIOD_NS);
+    }
 }
 
 /* The host camera is wanted while the guest streams and the setting allows it. */
@@ -154,14 +275,15 @@ static void cam_host_update(BstCameraState *s)
         s->host_started = true;
         s->host_seen = false;
         s->last_host_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        cam_send(s, "start %u %u", s->sw, s->sh);
-        fprintf(stderr, "[bstcamera] host camera requested %ux%u (front-end %s)\n",
-                s->sw, s->sh, s->fe_open ? "connected" : "not connected");
+        cam_log(s, "host camera requested %ux%u (front-end %s)", s->sw, s->sh,
+                s->fe_open ? "connected" : "not connected");
     } else if (!want && s->host_started) {
         s->host_started = false;
-        cam_send(s, "stop");
-        fprintf(stderr, "[bstcamera] host camera released\n");
+        cam_log(s, "host camera released");
+    } else {
+        return;
     }
+    cam_sync_soon(s);       /* coalesced: a burst of toggles sends only the final state */
 }
 
 /* ------------------------------------------------------------------ frames */
@@ -171,10 +293,11 @@ static void cam_update_irq(BstCameraState *s)
     pci_set_irq(PCI_DEVICE(s), (s->ctrl & CTRL_IRQ) && (s->status & 1));
 }
 
-/* Oldest queued slot's YUYV buffer, or NULL when the guest has none queued. */
+/* Oldest queued slot's YUYV buffer, or NULL when the guest has none queued (or the VM is
+ * stopped: guest memory and the IRQ line are left alone then). */
 static uint8_t *cam_next_slot(BstCameraState *s, unsigned *slot)
 {
-    if (!s->streaming || !s->nq) {
+    if (!s->streaming || !s->nq || !runstate_is_running()) {
         return NULL;
     }
     *slot = s->fifo[0];
@@ -198,14 +321,19 @@ static void cam_host_frame(BstCameraState *s, unsigned k, uint32_t w, uint32_t h
     unsigned slot;
     uint8_t *dst;
 
+    if (!s->host_started) {
+        /* the front-end streams although it should not (it missed a stop): say it again */
+        s->sent = SENT_UNKNOWN;
+        cam_sync_soon(s);
+        return;
+    }
     if (!s->shm || !s->streaming || !s->camera) {
         return;
     }
     if (w != s->sw || h != s->sh) {         /* from before a size change: drop */
-        if (s->warn_frame++ < 5) {
-            fprintf(stderr, "[bstcamera] frame %ux%u dropped (stream is %ux%u)\n",
-                    w, h, s->sw, s->sh);
-        }
+        cam_log(s, "frame %ux%u dropped (stream is %ux%u)", w, h, s->sw, s->sh);
+        s->sent = SENT_UNKNOWN;
+        cam_sync_soon(s);
         return;
     }
     s->last_host_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
@@ -218,8 +346,7 @@ static void cam_host_frame(BstCameraState *s, unsigned k, uint32_t w, uint32_t h
     bstcam_bgra_to_yuyv(s->shm + BSTCAM_SHM_HDR + (size_t)k * BSTCAM_SHM_HALF,
                         (size_t)w * 4u, dst, w, h, s->mirror != 0);
     if (s->frames_host++ == 0) {
-        fprintf(stderr, "[bstcamera] first host frame %ux%u%s\n", w, h,
-                s->mirror ? " (mirrored)" : "");
+        cam_log(s, "first host frame %ux%u%s", w, h, s->mirror ? " (mirrored)" : "");
     }
     cam_complete(s);
 }
@@ -240,7 +367,7 @@ static void cam_black_tick(void *opaque)
         if (dst) {
             bstcam_fill_black(dst, s->sw, s->sh);
             if (s->frames_black++ == 0) {
-                fprintf(stderr, "[bstcamera] no host frames: black frames\n");
+                cam_log(s, "no host frames: black frames");
             }
             cam_complete(s);
         }
@@ -261,6 +388,7 @@ static void cam_stream_stop(BstCameraState *s)
 static void cam_write_ctrl(BstCameraState *s, uint32_t val)
 {
     bool was = s->ctrl & CTRL_STREAM, want = val & CTRL_STREAM;
+    int64_t now;
 
     if (want && !was) {
         /* Decided here: the guest reads CTRL back right after this write. A refusal is
@@ -270,27 +398,27 @@ static void cam_write_ctrl(BstCameraState *s, uint32_t val)
          * So with the camera off the stream is accepted and gets black frames. */
         if (!bstcam_size_ok(s->w, s->h)) {
             val &= ~CTRL_STREAM;
-            fprintf(stderr, "[bstcamera] streaming refused: bad size %ux%u\n", s->w, s->h);
+            cam_log(s, "streaming refused: bad size %ux%u", s->w, s->h);
         } else {
+            now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             s->sw = s->w;
             s->sh = s->h;
             s->nq = 0;
             s->streaming = true;
             if (s->camera) {
                 s->sessions++;
-            } else {
+            } else if (!s->blocked_ns || now - s->blocked_ns >= BLOCKED_GAP_NS) {
+                s->blocked_ns = now;
                 cam_send(s, "blocked");     /* the front-end tells the user why it is black */
             }
-            s->warn_queue = s->warn_frame = 0;
-            fprintf(stderr, "[bstcamera] stream on %ux%u mirror=%u%s\n", s->sw, s->sh,
-                    s->mirror, s->camera ? "" : " (camera off: black frames)");
+            cam_log(s, "stream on %ux%u mirror=%u%s", s->sw, s->sh, s->mirror,
+                    s->camera ? "" : " (camera off: black frames)");
             cam_host_update(s);
-            timer_mod(s->black_timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + BLACK_PERIOD_NS);
+            timer_mod(s->black_timer, now + BLACK_PERIOD_NS);
         }
     } else if (!want && was) {
-        fprintf(stderr, "[bstcamera] stream off (%u host / %u black frames so far)\n",
-                s->frames_host, s->frames_black);
+        cam_log(s, "stream off (%u host / %u black frames so far)", s->frames_host,
+                s->frames_black);
         cam_stream_stop(s);
     }
     s->ctrl = val;
@@ -300,10 +428,8 @@ static void cam_write_ctrl(BstCameraState *s, uint32_t val)
 static void cam_write_queue(BstCameraState *s, uint32_t slot)
 {
     if (!s->streaming || slot > 1 || s->nq >= 2 || (s->nq == 1 && s->fifo[0] == slot)) {
-        if (s->warn_queue++ < 5) {
-            fprintf(stderr, "[bstcamera] invalid capture buffer slot %u (streaming=%d, "
-                    "queued=%u)\n", slot, s->streaming, s->nq);
-        }
+        cam_log(s, "invalid capture buffer slot %u (streaming=%d, queued=%u)", slot,
+                s->streaming, s->nq);
         return;
     }
     stl_le_p(s->flags + 4 * slot, 0);
@@ -355,7 +481,7 @@ static void cam_bar0_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
         break;
     case REG_MIRROR:
         if ((v != 0) != (s->mirror != 0)) {
-            fprintf(stderr, "[bstcamera] mirror %s\n", v ? "on" : "off");
+            cam_log(s, "mirror %s", v ? "on" : "off");
         }
         s->mirror = v != 0;
         break;
@@ -379,19 +505,46 @@ static const MemoryRegionOps cam_bar0_ops = {
 
 /* ------------------------------------------------------------- channel input */
 
+/* Unsigned decimal field: digits only, below `max`; advances *p past one space. */
+static bool cam_field(const char **p, unsigned long max, unsigned *out)
+{
+    const char *q = *p;
+    char *end;
+    unsigned long v;
+
+    if (!g_ascii_isdigit(*q)) {
+        return false;
+    }
+    errno = 0;
+    v = strtoul(q, &end, 10);
+    if (errno || v > max || end - q > 6) {
+        return false;
+    }
+    *out = (unsigned)v;
+    *p = *end == ' ' ? end + 1 : end;
+    return true;
+}
+
 static void cam_line(BstCameraState *s, const char *l)
 {
     unsigned k, w, h;
+    const char *p = l + 2;
+    char text[104];
+    size_t i;
 
-    if (l[0] == 'f' && sscanf(l + 1, "%u %u %u", &k, &w, &h) == 3) {
-        if (k < 2) {
-            if (w <= BSTCAM_MAX_W && h <= BSTCAM_MAX_H) {
-                cam_host_frame(s, k, w, h);
-            }
+    if (l[0] == 'f' && l[1] == ' ') {
+        if (cam_field(&p, 1, &k) && cam_field(&p, BSTCAM_MAX_W, &w) &&
+            cam_field(&p, BSTCAM_MAX_H, &h) && *p == 0) {
+            cam_host_frame(s, k, w, h);
             cam_send(s, "a %u", k);         /* the front-end may reuse half k */
         }
     } else if (l[0] == 'e' && l[1] == ' ') {
-        fprintf(stderr, "[bstcamera] front-end: %.100s\n", l + 2);
+        for (i = 0; l[2 + i] && i < sizeof(text) - 1; i++) {   /* printable ASCII only */
+            unsigned char c = l[2 + i];
+            text[i] = c >= 0x20 && c < 0x7f ? c : '?';
+        }
+        text[i] = 0;
+        cam_log(s, "front-end: %s", text);
     }
 }
 
@@ -431,20 +584,26 @@ static void cam_event(void *opaque, QEMUChrEvent ev)
         s->fe_open = true;
         s->linelen = 0;
         s->line_drop = false;
-        fprintf(stderr, "[bstcamera] front-end connected\n");
+        s->sent = SENT_UNKNOWN;
+        cam_log(s, "front-end connected");
         cam_send(s, "hello 1");
-        if (s->host_started) {              /* it missed the start while away */
-            cam_send(s, "start %u %u", s->sw, s->sh);
-        }
+        cam_sync(s, true);                  /* start (it missed it while away) or stop */
+        timer_mod(s->sync_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SYNC_PERIOD_NS);
     } else if (ev == CHR_EVENT_CLOSED) {
         s->fe_open = false;
-        fprintf(stderr, "[bstcamera] front-end disconnected\n");
+        s->sent = SENT_UNKNOWN;
+        if (s->watch) {
+            g_source_remove(s->watch);
+            s->watch = 0;
+        }
+        cam_log(s, "front-end disconnected");
     }
 }
 
 /* ------------------------------------------------------------ frame mapping */
 
-static void G_GNUC_UNUSED cam_exit_notify(Notifier *n, void *data)
+#ifndef _WIN32
+static void cam_exit_notify(Notifier *n, void *data)
 {
     BstCameraState *s = container_of(n, BstCameraState, exit_notifier);
 
@@ -452,26 +611,72 @@ static void G_GNUC_UNUSED cam_exit_notify(Notifier *n, void *data)
         unlink(s->shm_path);
     }
 }
+#endif
+
+#ifdef _WIN32
+/* Owner-only DACL (this user + SYSTEM) and a medium mandatory label with no-read-up and
+ * no-write-up: a low-integrity process of the same user can neither read nor write frames. */
+static bool cam_win_sa(SECURITY_ATTRIBUTES *sa)
+{
+    HANDLE tok = NULL;
+    union { TOKEN_USER tu; char buf[256]; } u;
+    DWORD len = 0;
+    char *sid = NULL;
+    char sddl[256];
+    PSECURITY_DESCRIPTOR sd = NULL;
+    bool ok = false;
+
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) &&
+        GetTokenInformation(tok, TokenUser, &u, sizeof(u), &len) &&
+        ConvertSidToStringSidA(u.tu.User.Sid, &sid)) {
+        snprintf(sddl, sizeof(sddl), "D:P(A;;GA;;;%s)(A;;GA;;;SY)S:(ML;;NWNR;;;ME)", sid);
+        ok = ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl, SDDL_REVISION_1,
+                                                                   &sd, NULL);
+    }
+    if (sid) {
+        LocalFree(sid);
+    }
+    if (tok) {
+        CloseHandle(tok);
+    }
+    sa->nLength = sizeof(*sa);
+    sa->lpSecurityDescriptor = ok ? sd : NULL;
+    sa->bInheritHandle = FALSE;
+    return ok;
+}
+#endif
 
 static bool cam_map_shm(BstCameraState *s)
 {
 #ifdef _WIN32
-    HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
-                                  BSTCAM_SHM_SIZE, s->shm_name);
-    if (!h) {
-        fprintf(stderr, "[bstcamera] CreateFileMapping(%s) failed: %lu\n", s->shm_name,
+    SECURITY_ATTRIBUTES sa;
+    HANDLE h;
+
+    if (!cam_win_sa(&sa)) {
+        cam_log(s, "no security descriptor for the frame mapping (%lu): no host frames",
                 GetLastError());
         return false;
     }
-    /* an existing mapping smaller than this fails here */
-    s->shm = MapViewOfFile(h, FILE_MAP_READ, 0, 0, BSTCAM_SHM_SIZE);
-    if (!s->shm) {
-        fprintf(stderr, "[bstcamera] MapViewOfFile(%s) failed: %lu\n", s->shm_name,
-                GetLastError());
+    h = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, BSTCAM_SHM_SIZE,
+                           s->shm_name);
+    LocalFree(sa.lpSecurityDescriptor);
+    if (!h) {
+        cam_log(s, "CreateFileMapping(%s) failed: %lu", s->shm_name, GetLastError());
+        return false;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        /* someone else made it (with their own security): not ours to use */
+        cam_log(s, "frame mapping %s already exists: no host frames", s->shm_name);
         CloseHandle(h);
         return false;
     }
-    /* the handle stays open for QEMU's lifetime: it keeps the mapping alive */
+    s->shm = MapViewOfFile(h, FILE_MAP_READ, 0, 0, BSTCAM_SHM_SIZE);
+    if (!s->shm) {
+        cam_log(s, "MapViewOfFile(%s) failed: %lu", s->shm_name, GetLastError());
+        CloseHandle(h);
+        return false;
+    }
+    s->shm_handle = h;
     return true;
 #else
     struct stat st;
@@ -480,19 +685,18 @@ static bool cam_map_shm(BstCameraState *s)
 
     if (lstat(s->shm_name, &st) == 0) {     /* left by a QEMU that was killed */
         if (!S_ISREG(st.st_mode) || st.st_uid != getuid()) {
-            fprintf(stderr, "[bstcamera] %s exists and is not ours: no host frames\n",
-                    s->shm_name);
+            cam_log(s, "%s exists and is not ours: no host frames", s->shm_name);
             return false;
         }
         unlink(s->shm_name);
     }
     fd = open(s->shm_name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
-        fprintf(stderr, "[bstcamera] cannot create %s: %s\n", s->shm_name, strerror(errno));
+        cam_log(s, "cannot create %s: %s", s->shm_name, strerror(errno));
         return false;
     }
     if (ftruncate(fd, BSTCAM_SHM_SIZE) != 0) {
-        fprintf(stderr, "[bstcamera] ftruncate %s: %s\n", s->shm_name, strerror(errno));
+        cam_log(s, "ftruncate %s: %s", s->shm_name, strerror(errno));
         close(fd);
         unlink(s->shm_name);
         return false;
@@ -500,7 +704,7 @@ static bool cam_map_shm(BstCameraState *s)
     p = mmap(NULL, BSTCAM_SHM_SIZE, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (p == MAP_FAILED) {
-        fprintf(stderr, "[bstcamera] mmap %s: %s\n", s->shm_name, strerror(errno));
+        cam_log(s, "mmap %s: %s", s->shm_name, strerror(errno));
         unlink(s->shm_name);
         return false;
     }
@@ -508,8 +712,36 @@ static bool cam_map_shm(BstCameraState *s)
     s->shm_path = g_strdup(s->shm_name);
     s->exit_notifier.notify = cam_exit_notify;
     qemu_add_exit_notifier(&s->exit_notifier);
+    s->exit_notifier_added = true;
     return true;
 #endif
+}
+
+static void cam_unmap_shm(BstCameraState *s)
+{
+#ifdef _WIN32
+    if (s->shm) {
+        UnmapViewOfFile(s->shm);
+    }
+    if (s->shm_handle) {
+        CloseHandle(s->shm_handle);
+        s->shm_handle = NULL;
+    }
+#else
+    if (s->shm) {
+        munmap((void *)s->shm, BSTCAM_SHM_SIZE);
+    }
+#endif
+    s->shm = NULL;
+    if (s->exit_notifier_added) {
+        qemu_remove_exit_notifier(&s->exit_notifier);
+        s->exit_notifier_added = false;
+    }
+    if (s->shm_path) {
+        unlink(s->shm_path);
+        g_free(s->shm_path);
+        s->shm_path = NULL;
+    }
 }
 
 /* ------------------------------------------------------------- properties */
@@ -525,7 +757,7 @@ static void cam_set_camera(Object *obj, bool val, Error **errp)
 
     if (s->camera != val) {
         s->camera = val;
-        fprintf(stderr, "[bstcamera] camera %s\n", val ? "enabled" : "disabled");
+        cam_log(s, "camera %s", val ? "enabled" : "disabled");
         if (val && s->streaming) {
             s->sessions++;                  /* the host camera opens for this stream now */
         }
@@ -595,6 +827,7 @@ static void cam_realize(PCIDevice *pdev, Error **errp)
     memset(s->frames, 0, BSTCAM_BAR2_SIZE);
 
     s->black_timer = timer_new_ns(QEMU_CLOCK_REALTIME, cam_black_tick, s);
+    s->sync_timer = timer_new_ns(QEMU_CLOCK_REALTIME, cam_sync_tick, s);
 
     if (s->shm_name && *s->shm_name) {
         cam_map_shm(s);
@@ -603,11 +836,37 @@ static void cam_realize(PCIDevice *pdev, Error **errp)
         qemu_chr_fe_set_handlers(&s->chr, cam_can_read, cam_read, cam_event, NULL, s,
                                  NULL, true);
     }
-    fprintf(stderr, "[bstcamera] realized (camera %s, front-end channel %s, frames %s)\n",
-            s->camera ? "on" : "off",
-            qemu_chr_fe_backend_connected(&s->chr) ? "yes" : "no",
+    cam_log(s, "realized (camera %s, front-end channel %s, frames %s)",
+            s->camera ? "on" : "off", qemu_chr_fe_backend_connected(&s->chr) ? "yes" : "no",
             s->shm ? "mapped" : "none");
 }
+
+/* Only reached if the device is ever removed (it is not hot-pluggable): nothing may run
+ * on freed state afterwards. */
+static void cam_exit(PCIDevice *pdev)
+{
+    BstCameraState *s = BST_CAMERA(pdev);
+
+    if (s->watch) {
+        g_source_remove(s->watch);
+        s->watch = 0;
+    }
+    qemu_chr_fe_deinit(&s->chr, false);
+    if (s->black_timer) {
+        timer_free(s->black_timer);
+        s->black_timer = NULL;
+    }
+    if (s->sync_timer) {
+        timer_free(s->sync_timer);
+        s->sync_timer = NULL;
+    }
+    cam_unmap_shm(s);
+}
+
+static const VMStateDescription vmstate_bst_camera = {
+    .name = TYPE_BST_CAMERA,
+    .unmigratable = 1,          /* host camera state and a shared mapping: no migration */
+};
 
 static const Property cam_props[] = {
     DEFINE_PROP_CHR("chardev", BstCameraState, chr),
@@ -621,6 +880,7 @@ static void cam_class_init(ObjectClass *klass, const void *data)
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
 
     k->realize = cam_realize;
+    k->exit = cam_exit;
     device_class_set_legacy_reset(dc, cam_reset);
     object_class_property_add_bool(klass, "camera", cam_get_camera, cam_set_camera);
     object_class_property_add_bool(klass, "streaming", cam_get_streaming, NULL);
@@ -635,6 +895,8 @@ static void cam_class_init(ObjectClass *klass, const void *data)
     k->revision = 0;
     k->class_id = 0x0000;
     dc->desc = "BlueStacks bstcamera PCI camera";
+    dc->hotpluggable = false;   /* a guest ACPI eject (port 0xae08) must not free it */
+    dc->vmsd = &vmstate_bst_camera;
     device_class_set_props(dc, cam_props);
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
 }

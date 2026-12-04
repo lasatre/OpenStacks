@@ -301,6 +301,46 @@ def main() -> int:
         check("hello 1" in got and f"start {W} {H}" in got, f"reconnect: hello + start ({got})")
         q.writel(BAR0, 1)
         check("stop" in fe.lines(0.5), "STREAMOFF: stop")
+        # a front-end that keeps streaming after a lost stop is told again
+        fe.send(f"f 0 {W} {H}")
+        check("stop" in fe.lines(1, until="stop"), "frame while stopped: QEMU repeats stop")
+        # a burst of STREAMON/OFF toggles is coalesced and converges on the final state
+        fe.lines(0.3)
+        for _ in range(300):
+            q.writel(BAR0, 3)
+            q.writel(BAR0, 1)
+        got = fe.lines(1.0)
+        # (it was told "stop" already, so it may get nothing at all; never a final start)
+        check(len(got) < 20 and got[-1:] in ([], ["stop"]),
+              f"300 toggles coalesced: {len(got)} lines, last {got[-1:]}")
+        q.writel(BAR0, 3)
+        got = fe.lines(1.0, until=f"start {W} {H}")
+        check(got[-1:] == [f"start {W} {H}"], "then STREAMON: start")
+        # the wanted state is resent while connected (a lost line heals within 2 s)
+        got = fe.lines(2.5, until=f"start {W} {H}")
+        check(f"start {W} {H}" in got, "wanted state resent periodically")
+        # VM stopped: nothing is written to guest memory, no IRQ
+        q.writel(BAR0 + 0x20, 0)
+        q.writel(BAR1, 0)
+        hmp("stop")
+        fe.send(f"f 0 {W} {H}")
+        fe.lines(0.5)
+        time.sleep(0.5)
+        check(q.readl(BAR1) == 0, "VM stopped: no frame delivered")
+        hmp("cont")
+        fe.send(f"f 0 {W} {H}")
+        fe.lines(0.5, until="a 0")
+        check(q.readl(BAR1) == 1, "VM running again: frame delivered")
+        # front-end error text with control characters is logged escaped, rate-limited
+        for _ in range(200):
+            fe.send(b"e bad \x1b[31mtext\x07\n")
+        fe.lines(0.3)
+        check(proc.poll() is None, "QEMU alive after 200 error lines")
+        # guest-side ACPI eject (PIIX4 pcihp) is ignored: the device stays
+        q.outl(0xae08, 1 << SLOT)
+        time.sleep(0.3)
+        check(q.cfg_r(0) == 0xb5741002, "ACPI eject ignored (not hot-pluggable)")
+        q.writel(BAR0, 1)
         # device reset (system_reset) clears the state
         hmp("system_reset")
         time.sleep(0.3)

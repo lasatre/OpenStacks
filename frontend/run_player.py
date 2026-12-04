@@ -83,6 +83,13 @@ def smoke(report: str = "") -> int:
                      f"{found or 'missing in ' + str(plug)}")
         from PySide6.QtCore import QCoreApplication
         _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841
+        # the plugin file alone proves nothing (Linux: a missing dependency gave "No
+        # QtMultimedia backends found"); a loaded backend reports the formats it can decode
+        from PySide6.QtMultimedia import QMediaFormat
+        n = len(QMediaFormat().supportedFileFormats(QMediaFormat.ConversionMode.Decode))
+        ok &= n > 0
+        lines.append(f"{'ok  ' if n else 'FAIL'} Qt Multimedia backend loads "
+                     f"({n} decodable formats)")
         from openstacks.camera import list_cameras
         lines.append(f"info cameras seen: {list_cameras() or 'none'}")   # CI runners have none
     except Exception as e:

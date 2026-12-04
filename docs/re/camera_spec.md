@@ -238,6 +238,13 @@ Behaviour notes:
   `stream-sessions` (read-only, streams that asked for the host camera; short sessions still
   show), `host-frames` / `black-frames` (read-only counters), `chardev`, `shm`, `bar2-64`.
 - Reset (`system_reset`): stream stopped, `stop` to the front-end, registers and BAR1 cleared.
+- Hardening [built, after review]: not hot-pluggable (`dc->hotpluggable = false`; a guest
+  write to the PIIX4 eject port 0xae08 freed the device with its timer live; the same applied
+  to every OpenStacks device and was fixed for all), a real `exit`, unmigratable vmsd, no guest
+  memory writes or IRQ while the VM is stopped, front-end lines parsed with strict decimal
+  fields, log lines rate-limited (40 per 10 s), `blocked` at most every 5 s.
+- IRQ, observed: slot 0x0d's INTx is IRQ 11 on the guests (shared with bstvmsg and bstpgaipc,
+  whose ISRs stay quiet); bstaudio is on IRQ 10 with virtio-net and vboxguest.
 
 ### 5.2 Host channel
 - Lines over the `chardev` (a localhost socket, QEMU the server, port = monitor port + 3000):
@@ -246,9 +253,14 @@ Behaviour notes:
     `blocked` (an app streams but the camera is off: the player says why it is black).
   - front-end -> QEMU: `f <k> <w> <h>` (a BGRA frame in half k), `e <text>` (logged).
   Lines over 127 bytes are dropped whole; `k` must be 0/1 and `w x h` the latched size.
+  The wanted state (`start w h` / `stop`) is sent coalesced (20 ms), again when the socket was
+  full (a G_IO_OUT watch), every 2 s while connected, and at once when an unwanted frame
+  arrives: a dropped line can not leave the webcam on [built, after review].
 - Frames go through a shared mapping (`shm` property; header page + two 1280x720x4 halves,
   7.4 MB): Windows a pagefile-backed mapping `Local\openstacks-cam-<instance>` (no disk
-  writes), Linux a file `/dev/shm/openstacks-cam-<uid>-<instance>` (RAM; created by QEMU with
+  writes; owner-only DACL plus a medium no-read-up label, so low-integrity processes of the
+  same user can't read frames; an existing mapping of that name is refused; the front-end
+  opens it with OpenFileMappingW and never creates one), Linux a file `/dev/shm/openstacks-cam-<uid>-<instance>` (RAM; created by QEMU with
   O_EXCL|O_NOFOLLOW 0600 after removing a stale one it owns, mapped read-only by QEMU, removed
   at exit; the front-end checks owner, type and size before mapping it). The front-end never
   takes a path from the socket. A half is rewritten only after its `a <k>`, so QEMU never reads
@@ -258,9 +270,11 @@ Behaviour notes:
   converts.
 
 ### 5.3 Front-end (`frontend/openstacks/camera.py`, player, manager)
-- `CameraBridge` per player tab: connects to the channel (QTcpSocket, retries every 2 s), opens
-  the host camera on `start` and closes it on `stop` or disconnect (the camera LED follows the
-  guest's use). Qt Multimedia: `QCamera` + `QMediaCaptureSession` + `QVideoSink` (a video
+- `CameraBridge` per player tab: connected only while the instance runs (QTcpSocket, retries
+  every 2 s), opens the host camera on `start` and closes it on `stop` or disconnect (the camera
+  LED follows the guest's use). It enforces the setting itself: `start` counts only after
+  `hello 1` and only while the setting is on, switching it off closes the webcam at once, the
+  same `start` again is ignored, a reopen releases the old QCamera synchronously. Qt Multimedia: `QCamera` + `QMediaCaptureSession` + `QVideoSink` (a video
   stream, not HD-Player's 33 ms still-capture polling). Backend: Media Foundation on Windows
   (`QT_MEDIA_BACKEND=windows`), FFmpeg/V4L2 on Linux.
 - Format choice (`pick_format`): the smallest camera format covering the requested size at
@@ -280,7 +294,8 @@ Behaviour notes:
   settings dialog (with or without a player window) and the player's rail button (slashed
   camera = off, camera = on, camera + red dot = in use). The player polls `camera` /
   `streaming` / `stream-sessions` with the microphone poll every 1.5 s, re-sends a setting the
-  device disagrees with, shows the dot for at least 2 s per session and adds `● cam` to the tab.
+  device disagrees with, shows the dot for at least 2 s per session and adds `● cam` to the tab;
+  the dot also shows whenever the webcam is open in the front-end.
 - Errors reach the activity log / status bar: the camera reports an error (Windows privacy hint,
   Linux `video` group hint), no picture 6 s after opening (in use elsewhere: Media Foundation
   just delivers nothing), device not connected, frame mapping unavailable.
@@ -296,7 +311,9 @@ Behaviour notes:
   Qt6Quick/Qt6Qml (+QmlModels, QmlMeta, QmlWorkerScript), which the spec used to drop (without
   them: "No QtMultimedia backends found"); the GStreamer plugin and the build machine's
   libpulse family stay out (the desktop's libpulse is used, as for QEMU): +41 MB unpacked,
-  +16.6 MB gzipped. `--smoke` checks the backend plugin and lists the cameras it sees.
+  +16.6 MB gzipped. `--smoke` checks the backend plugin, that a backend
+  really loads (decodable formats > 0) and lists the cameras it sees; `build_linux.sh` fails
+  when the FFmpeg plugin has an unresolved dependency.
 
 ## 6. Verification [L]
 
@@ -328,6 +345,11 @@ prompt appeared), app from source unless noted.
   front-end): register model, protocol, YUYV bytes against the Python reference with and
   without mirror, black frames, hostile slots/sizes/lines; passes on the Windows build and the
   Linux build (WSL), where it also checks the `/dev/shm` file is removed at exit.
+
+- Review round: the guest-side eject, lost-stop, flood, low-integrity and stopped-VM cases are
+  covered by `qemu/tests/camera_qtest.py` and small PoCs (NOTES 10ad); after the fixes the
+  webcam preview on Android 13 and Pie64 and the indicator were re-checked live, and turning
+  the setting off mid-stream closed the webcam within the same second.
 
 ## 7. Open points
 - Linux capture is built (FFmpeg backend, `/dev/shm` mapping covered by the qtest) but not

@@ -77,7 +77,9 @@ brackets). Move an item to NOTES when it lands.
 - **kvm-clock instead of the VMware TSC leaf** - BlueStacks uses the KVM paravirt clock. The
   VMware-leaf TSC works; kvm-clock would need MSR handling in the WHPX backend [10n].
 - **bstaudio ISR spam** - its ISR logs `Unknown cmd = 0` for every interrupt on its shared
-  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n].
+  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n]. On Android 13 it shares IRQ 10
+  with virtio-net and vboxguest (about 300 lines in 15 s of camera use, from network traffic;
+  bstcamera is on IRQ 11) [10ad].
 
 ## Peripherals
 - **Gamepad: physical controllers** - the passthrough (NOTES 10ac) was only checked with SDL's

@@ -343,7 +343,9 @@ class PlayerPane(QWidget):
         from .camera import CameraBridge
         self.camera = CameraBridge(inst, parent=self)
         self.camera.message.connect(self.flash)
-        self.camera.start()
+        # the dot follows the webcam really being open too, not only the device's report
+        self.camera.captureChanged.connect(lambda _on: self.camChanged.emit())
+        # connected only while the instance runs (_on_boot_state)
         self._mic_timer = QTimer(self)
         self._mic_timer.setInterval(1500)
         self._mic_timer.timeout.connect(self._poll_mic)
@@ -407,7 +409,10 @@ class PlayerPane(QWidget):
     # -- boot-state ----------------------------------------------------------------
     def _on_boot_state(self, state: str, detail: str) -> None:
         port = self.inst.adb_port
-        if state != "stopped":
+        if state == "stopped":
+            self.camera.stop()
+        else:
+            self.camera.start()
             pid = qemu_engine.pid(self.inst) or 0
             if pid and pid != self._vol_pid:
                 self._vol_pid = pid
@@ -565,7 +570,7 @@ class PlayerPane(QWidget):
     # -- camera (NOTES 10ad) ------------------------------------------------------------------
     def apply_camera(self) -> None:
         """Push the camera setting to the running bstcamera (qom-set, no restart); a device
-        change while an app streams reopens the host camera."""
+        change while an app streams reopens the host camera, Off closes it here at once."""
         self._cam_gen += 1
         self.camChanged.emit()
         qemu_engine.set_camera(
@@ -574,8 +579,10 @@ class PlayerPane(QWidget):
         self.camera.device_changed()
 
     def cam_shown(self) -> bool:
-        """Red dot: an app streams from the host camera (or a stream ended < 2 s ago)."""
-        return self._cam_active or time.monotonic() < self._cam_hold_until
+        """Red dot: the webcam is open here, or the device reports an app streaming from it
+        (or a stream ended < 2 s ago)."""
+        return (self.camera.capturing or self._cam_active
+                or time.monotonic() < self._cam_hold_until)
 
     def _cam_done(self, res) -> None:
         gen, r = res

@@ -132,13 +132,36 @@ def find_device(description: str):
 
 
 class _FrameMap:
-    """The shared frame mapping (QEMU created it; see qemu_engine.camera_shm_name)."""
+    """The shared frame mapping QEMU created (qemu_engine.camera_shm_name). Never creates one:
+    on Windows OpenFileMappingW fails when QEMU has not made it (mmap's tagname would quietly
+    create a private mapping instead); on Linux the file must be this user's regular file of
+    the right size."""
 
     def __init__(self, name: str):
-        self.mm = None
+        self._mm = None
+        self._view = None
+        self._base = None
         if sys.platform == "win32":
-            # opens QEMU's pagefile-backed mapping by name
-            self.mm = mmap.mmap(-1, SHM_SIZE, tagname=name)
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenFileMappingW.restype = wintypes.HANDLE
+            k32.OpenFileMappingW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+            k32.MapViewOfFile.restype = ctypes.c_void_p
+            k32.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.DWORD, ctypes.c_size_t)
+            k32.UnmapViewOfFile.argtypes = (ctypes.c_void_p,)
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            FILE_MAP_WRITE = 0x0002
+            h = k32.OpenFileMappingW(FILE_MAP_WRITE, False, name)
+            if not h:
+                raise OSError(f"{name}: no such frame mapping (error {ctypes.get_last_error()})")
+            base = k32.MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, SHM_SIZE)
+            k32.CloseHandle(h)                 # the view keeps the section alive
+            if not base:
+                raise OSError(f"{name}: MapViewOfFile failed (error {ctypes.get_last_error()})")
+            self._k32, self._base = k32, base
+            self._view = memoryview((ctypes.c_char * SHM_SIZE).from_address(base)).cast("B")
             return
         fd = os.open(name, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
@@ -146,29 +169,43 @@ class _FrameMap:
             import stat
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != SHM_SIZE:
                 raise OSError(f"{name}: not this user's {SHM_SIZE}-byte frame file")
-            self.mm = mmap.mmap(fd, SHM_SIZE)
+            self._mm = mmap.mmap(fd, SHM_SIZE)
         finally:
             os.close(fd)
+        self._view = memoryview(self._mm)
 
     def write(self, half: int, data) -> None:
         off = SHM_HDR + half * SHM_HALF
-        self.mm[off:off + len(data)] = data
+        self._view[off:off + len(data)] = data
 
     def close(self) -> None:
-        if self.mm is not None:
+        view, self._view = self._view, None
+        if view is not None:
+            view.release()
+        if self._base is not None:
+            self._k32.UnmapViewOfFile(self._base)
+            self._base = None
+        if self._mm is not None:
             try:
-                self.mm.close()
+                self._mm.close()
             except (BufferError, OSError):
                 pass
-            self.mm = None
+            self._mm = None
 
 
 from PySide6.QtCore import QObject, QTimer, Qt, Signal          # noqa: E402
 from PySide6.QtNetwork import QAbstractSocket, QTcpSocket       # noqa: E402
 
+BUSY_TIMEOUT_S = 1.0           # a half whose `a <k>` never came is reused after this
+
 
 class CameraBridge(QObject):
-    """One instance's camera channel. Lives in the player pane, in the GUI thread."""
+    """One instance's camera channel. Lives in the player pane, in the GUI thread, connected
+    only while the instance runs (start()/stop()).
+
+    The Camera setting is enforced here too, not only in QEMU: a `start` is honoured only
+    after QEMU's `hello 1` and only while inst.camera is on, and turning the setting off
+    closes the webcam at once (device_changed), whatever QEMU says."""
 
     message = Signal(str)            # for the activity log / status bar
     captureChanged = Signal(bool)    # the host camera is open (and delivering or trying)
@@ -190,8 +227,9 @@ class CameraBridge(QObject):
         self._watch.timeout.connect(self._no_frames)
         self._buf = b""
         self._running = False
+        self._hello = False          # QEMU's "hello 1" seen on this connection
         self._map: _FrameMap | None = None
-        self._busy = [False, False]
+        self._busy = [0.0, 0.0]      # monotonic time a half was handed to QEMU (0 = free)
         self._next = 0
         self._want: tuple[int, int] | None = None
         self._cam = self._session = self._sink = None
@@ -207,25 +245,38 @@ class CameraBridge(QObject):
     def capturing(self) -> bool:
         return self._cam is not None
 
+    @property
+    def running(self) -> bool:
+        return self._running
+
     def start(self) -> None:
-        self._running = True
-        self._connect()
+        if not self._running:
+            self._running = True
+            self._connect()
 
     def stop(self) -> None:
         self._running = False
         self._retry.stop()
+        self._want = None
         self._close_camera()
         self._sock.abort()
+        self._hello = False
         self._close_map()
 
     def device_changed(self) -> None:
-        """The Camera setting changed: an open camera that is no longer the chosen one is
-        reopened (turning the setting off is QEMU's `stop`)."""
-        if self._cam is None or self._want is None or not getattr(self.inst, "camera", False):
+        """The Camera setting changed. Off: the webcam closes now (QEMU's stop follows).
+        Another camera chosen while one is open: reopen with it."""
+        if not getattr(self.inst, "camera", False):
+            self._want = None
+            self._close_camera()
+            return
+        if self._cam is None or self._want is None:
             return
         dev = find_device(getattr(self.inst, "camera_device", "") or "")
         if dev is None or dev.description() != self._device_name:
-            self._open_camera(*self._want)
+            w, h = self._want
+            self._want = None              # force the reopen
+            self._open_camera(w, h)
 
     def _retry_later(self) -> None:
         if self._running and not self._retry.isActive():
@@ -238,9 +289,12 @@ class CameraBridge(QObject):
     def _on_connected(self) -> None:
         self._sock.setSocketOption(QAbstractSocket.SocketOption.LowDelayOption, 1)
         self._buf = b""
-        self._busy = [False, False]
+        self._hello = False
+        self._busy = [0.0, 0.0]
 
     def _on_disconnected(self) -> None:
+        self._hello = False
+        self._want = None
         self._close_camera()
         self._close_map()              # a new QEMU makes a new mapping
         self._retry_later()
@@ -258,18 +312,23 @@ class CameraBridge(QObject):
             self._line(raw.decode("ascii", "replace").strip())
 
     def _line(self, line: str) -> None:
-        if line.startswith("a "):
+        if line == "hello 1":
+            self._hello = True
+        elif not self._hello:
+            return                     # nothing counts before QEMU's greeting
+        elif line.startswith("a "):
             try:
                 k = int(line[2:])
             except ValueError:
                 return
             if k in (0, 1):
-                self._busy[k] = False
+                self._busy[k] = 0.0
         elif line.startswith("start"):
             size = parse_start(line)
             if size is not None:
                 self._open_camera(*size)
         elif line == "stop":
+            self._want = None
             self._close_camera()
         elif line == "blocked":
             self.message.emit("camera: an Android app opened the camera, but Camera is off for "
@@ -277,7 +336,23 @@ class CameraBridge(QObject):
                               "camera button)")
 
     # -- camera ------------------------------------------------------------------------------
+    def _create_capture(self, dev, fmt):
+        """QCamera + session + sink for a device (selftest replaces this)."""
+        from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QVideoSink
+        cam = QCamera(dev, self)
+        if fmt is not None:
+            cam.setCameraFormat(fmt)
+        session = QMediaCaptureSession(self)
+        session.setCamera(cam)
+        sink = QVideoSink(self)
+        session.setVideoSink(sink)
+        return cam, session, sink
+
     def _open_camera(self, w: int, h: int) -> None:
+        if not getattr(self.inst, "camera", False):
+            return                     # Off: never open the host camera, whatever QEMU says
+        if self._want == (w, h):
+            return                     # the same stream again (QEMU resends its state)
         self._close_camera()
         self._want = (w, h)
         if self._map is None:
@@ -288,36 +363,29 @@ class CameraBridge(QObject):
                 return
         want = getattr(self.inst, "camera_device", "") or ""
         try:
-            from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QVideoSink
             dev = find_device(want)
         except Exception as e:          # Qt Multimedia missing or its backend failed to load
             self._fail(f"camera: Qt Multimedia unavailable ({e}); Android gets a black picture")
             return
         if dev is None:
-            self._fail(f"camera: {want or 'no camera'} not connected; Android gets a black picture"
+            self._fail(f"camera: {want} not connected; Android gets a black picture"
                        if want else "camera: no camera found on this computer; Android gets a "
                        "black picture")
             return
         fmts = list(dev.videoFormats())
         i = pick_format([(f.resolution().width(), f.resolution().height(), f.maxFrameRate(),
                           f.pixelFormat().name.endswith("Jpeg")) for f in fmts], w, h)
-        self._cam = QCamera(dev, self)
-        if i >= 0:
-            self._cam.setCameraFormat(fmts[i])
+        f = fmts[i] if i >= 0 else None
+        self._cam, self._session, self._sink = self._create_capture(dev, f)
         self._cam.errorOccurred.connect(self._on_cam_error)
-        self._session = QMediaCaptureSession(self)
-        self._session.setCamera(self._cam)
-        self._sink = QVideoSink(self)
-        self._session.setVideoSink(self._sink)
         self._sink.videoFrameChanged.connect(self._on_frame)
         self._device_name = dev.description()
         self.frames = self.dropped = 0
         self._t_work = 0.0
         self._t_open = time.monotonic()
-        self._busy = [False, False]
+        self._busy = [0.0, 0.0]
         self._cam.start()
         self._watch.start()
-        f = fmts[i] if i >= 0 else None
         self.message.emit(f"camera: {self._device_name} opened for Android ({w}x{h}"
                           + (f" from {f.resolution().width()}x{f.resolution().height()}"
                              f" {f.pixelFormat().name.replace('Format_', '')}" if f else "")
@@ -337,8 +405,16 @@ class CameraBridge(QObject):
         cam.stop()
         sess.setCamera(None)
         sess.setVideoSink(None)
-        for o in (cam, sess, sink):
-            o.deleteLater()
+        # released now, not at the next event loop turn: a camera about to be reopened (or
+        # V4L2 on Linux) must not still be held by the old QCamera
+        try:
+            import shiboken6
+            for o in (sink, sess, cam):
+                if shiboken6.isValid(o):
+                    shiboken6.delete(o)
+        except Exception:
+            for o in (cam, sess, sink):
+                o.deleteLater()
         secs = max(time.monotonic() - self._t_open, 0.001)
         self.message.emit(f"camera: {self._device_name} closed ({self.frames} frames in "
                           f"{secs:.0f} s, {self.frames / secs:.1f} fps; {self.dropped} skipped "
@@ -369,14 +445,20 @@ class CameraBridge(QObject):
             self._fail(f"camera: {self._device_name} delivers no picture (in use by another "
                        "program, or blocked?); Android gets a black picture")
 
+    def _free_half(self, now: float) -> int:
+        for k in (self._next, 1 - self._next):
+            if not self._busy[k] or now - self._busy[k] > BUSY_TIMEOUT_S:   # lost ack
+                return k
+        return -1
+
     def _on_frame(self, frame) -> None:
         if self._want is None or self._map is None or self._cam is None:
             return
         now = time.monotonic()
         if now - self._last < 1.0 / (FPS_CAP + 2):
             return
-        k = self._next if not self._busy[self._next] else 1 - self._next
-        if self._busy[k]:
+        k = self._free_half(now)
+        if k < 0:
             self.dropped += 1          # QEMU still converting both halves
             return
         img = frame.toImage()
@@ -399,7 +481,7 @@ class CameraBridge(QObject):
             return
         self._last = now
         self._t_work += time.monotonic() - now
-        self._busy[k] = True
+        self._busy[k] = now
         self._next = 1 - k
         self.frames += 1
         self._send(f"f {k} {tw} {th}")

@@ -828,8 +828,9 @@ class QemuEngine:
                         ok, err = True, ""
                         break
                     err = "the device did not take the setting"
-                    if "not found" in o[1]:          # a QEMU build without the device
-                        ok, err = False, "this QEMU build has no such device"
+                    if "not found" in o[1]:          # a QEMU build without the device:
+                        # "off" is what it does anyway, only "on" is worth a message
+                        ok, err = (not want), "this QEMU build has no such device"
                         break
                 except Exception as e:               # OSError: monitor not up / busy; others: log it
                     err = f"monitor: {e!r}"

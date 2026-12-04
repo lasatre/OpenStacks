@@ -27,6 +27,7 @@ selftest exercises the host-side parts headlessly.
 from __future__ import annotations
 
 import errno
+import json
 import mimetypes
 import os
 import posixpath
@@ -347,10 +348,63 @@ def media_scan(adb: Adb, files: list[str]) -> None:
             pass
 
 
+AGENT_IMPORT = 0x419            # gcall opcodes of Android 13's BstCommandProcessor agent
+AGENT_EXPORT = 0x41a
+AGENT_JSON_MAX = 3000           # a gcall message is at most 4 KiB, base64 not counted here
+AgentCall = Callable[[int, dict], Optional[dict]]   # (opcode, request) -> result JSON or None
+
+
+def _agent_import_one(adb: Adb, agent: AgentCall, stage_name: str, idx: int, p: Path,
+                      dest: str, log) -> Optional[str]:
+    """Android 13: the guest's own agent copies the staged item out of the share (gcall 0x419,
+    as system, no adb copy). The agent overwrites an existing file, so the free name is
+    chosen first, exactly as the adb route does (one small adb call), and the agent is told that
+    name. Returns the guest path, or None to let the caller use the adb copy. No media scan
+    happens in the guest; the caller scans."""
+    mark = _marker()
+    out = adb.shell("sh", "-c", _guest_unique_script(dest, p.name, p.is_dir(), "true", mark),
+                    timeout=60)
+    target = _parse_marker(out, mark)
+    if not target:
+        return None
+    req = {"sharedDir": stage_name, "guestDest": posixpath.dirname(target),
+           "files": [{"src": f"{idx}/{p.name}", "dst": posixpath.basename(target)}]}
+    if len(json.dumps(req)) > AGENT_JSON_MAX:
+        return None
+    res = agent(AGENT_IMPORT, req)
+    if not (isinstance(res, dict) and res.get("status") == "success"):
+        log(f"{p.name}: the guest's agent did not copy it "
+            f"({res.get('status') if isinstance(res, dict) else 'no answer'}); using adb")
+        if not p.is_dir():
+            try:     # a half-written copy under the name this call reserved (files only)
+                adb.shell("sh", "-c", f"[ -f {_q(target)} ] && rm -f {_q(target)}", timeout=30)
+            except AdbError:
+                pass
+        return None
+    ok = mark in adb.shell("sh", "-c", f"test -e {_q(target)} && echo {mark}", timeout=30)
+    return target if ok else None
+
+
+def _agent_export_one(agent: AgentCall, hdir: Path, idx: int, remote: str,
+                      name: str) -> bool:
+    """Android 13: the guest's agent copies `remote` into <staging>/<idx>/<name> (gcall 0x41a).
+    The host creates the <idx> folder (the agent does not for a file). True on "success"."""
+    if not remote.startswith("/") or any(ord(c) < 32 for c in remote):
+        return False
+    req = {"sharedDir": hdir.name, "hostDest": "",
+           "files": [{"src": remote, "dst": f"{idx}/{name}"}]}
+    if len(json.dumps(req)) > AGENT_JSON_MAX:
+        return False
+    (hdir / str(idx)).mkdir()
+    res = agent(AGENT_EXPORT, req)
+    return isinstance(res, dict) and res.get("status") == "success"
+
+
 def _push_one(adb: Adb, share: Optional[tuple[Path, str]], idx: int, src: str, dest: str,
-              log) -> tuple[str, str]:
+              log, agent: Optional[AgentCall] = None) -> tuple[str, str]:
     """Copy one host item into guest folder `dest` under a free name; returns
-    (guest path, how). Through the share when staged, else (or on failure) adb."""
+    (guest path, how). Through the share when staged (the guest's own agent copies it on
+    Android 13 when `agent` is given, else an adb `cp`), else (or on failure) adb."""
     p = Path(src)
     if share is not None:
         hdir, gdir = share
@@ -358,6 +412,14 @@ def _push_one(adb: Adb, share: Optional[tuple[Path, str]], idx: int, src: str, d
             slot = hdir / str(idx)
             slot.mkdir()
             _copy_item(p, slot / p.name)
+            if agent is not None:
+                try:
+                    got = _agent_import_one(adb, agent, hdir.name, idx, p, dest, log)
+                except AdbError as e:
+                    got = None
+                    log(f"{p.name}: guest agent not used ({e})")
+                if got:
+                    return got, "guest agent"
             mark = _marker()
             staged = f"{gdir}/{idx}/{p.name}"
             out = adb.shell("sh", "-c", _guest_unique_script(
@@ -379,7 +441,8 @@ def _push_one(adb: Adb, share: Optional[tuple[Path, str]], idx: int, src: str, d
     return target, "adb"
 
 
-def _push_many(adb: Adb, host_folder: str, paths: list[str], dest_for, log) -> tuple[list, list]:
+def _push_many(adb: Adb, host_folder: str, paths: list[str], dest_for, log,
+               agent: Optional[AgentCall] = None) -> tuple[list, list]:
     """Per-item import/upload; returns ([(src, guest path, how)], [(src, error)])."""
     done, failed = [], []
     share = None
@@ -393,7 +456,7 @@ def _push_many(adb: Adb, host_folder: str, paths: list[str], dest_for, log) -> t
             if share is not None:
                 heartbeat(share[0])
             try:
-                target, how = _push_one(adb, share, i, p, dest_for(p), log)
+                target, how = _push_one(adb, share, i, p, dest_for(p), log, agent)
                 done.append((p, target, how))
             except (OSError, AdbError) as e:
                 failed.append((p, str(e)))
@@ -459,7 +522,8 @@ def remove_install_icon(host_folder: str, pkg: str, since: float) -> bool:
     return False
 
 
-def import_files(adb: Adb, host_folder: str, paths: list[str], log: Log = None) -> str:
+def import_files(adb: Adb, host_folder: str, paths: list[str], log: Log = None,
+                 agent: Optional[AgentCall] = None) -> str:
     """Import host files so gallery/file pickers see them (images -> Pictures/OpenStacks,
     videos -> Movies/OpenStacks, audio -> Music, the rest -> Download). Returns a summary."""
     log = log or (lambda s: None)
@@ -467,21 +531,22 @@ def import_files(adb: Adb, host_folder: str, paths: list[str], log: Log = None) 
     if not paths:
         return "nothing to import"
     t0 = time.monotonic()
-    done, failed = _push_many(adb, host_folder, paths, import_dest, log)
+    done, failed = _push_many(adb, host_folder, paths, import_dest, log, agent)
     for _src, target, _how in done:
         log(f"-> {target}")
     media_scan(adb, _guest_files(adb, [d[1] for d in done]))
     return _summary("imported", done, failed, f"in {time.monotonic() - t0:.1f}s")
 
 
-def upload(adb: Adb, host_folder: str, paths: list[str], dest: str, log: Log = None) -> str:
+def upload(adb: Adb, host_folder: str, paths: list[str], dest: str, log: Log = None,
+           agent: Optional[AgentCall] = None) -> str:
     """Files-window upload into one guest folder (free names, like Android): share first,
     adb as the fallback, per item."""
     log = log or (lambda s: None)
     paths = [p for p in paths if os.path.exists(p)]
     if not paths:
         return "nothing to upload"
-    done, failed = _push_many(adb, host_folder, paths, lambda _p: dest, log)
+    done, failed = _push_many(adb, host_folder, paths, lambda _p: dest, log, agent)
     media_scan(adb, _guest_files(adb, [d[1] for d in done]))
     return _summary("uploaded", done, failed, f"to {dest}")
 
@@ -862,7 +927,8 @@ def _export_tmp(dest: Path) -> Path:
 
 
 def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
-                 log: Log = None, read_only: bool = False) -> str:
+                 log: Log = None, read_only: bool = False,
+                 agent: Optional[AgentCall] = None) -> str:
     """Copy guest files/folders into a host folder, never overwriting (free names). Share
     first, adb pull per item as the fallback. read_only: the share was attached read-only
     (the guest still mounts it "rw": mountsf only falls back to ro when the rw mount
@@ -895,17 +961,28 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
                 hdir, gdir = share
                 heartbeat(hdir)
                 mark = _marker()
+                agent_tried = False
                 try:
-                    out = adb.shell("sh", "-c",
-                                    f"mkdir {_q(f'{gdir}/{i}')} && cp -r {_q(r)} "
-                                    f"{_q(f'{gdir}/{i}/')} && echo {mark}", timeout=3600)
-                    src = hdir / str(i) / name
-                    if mark in out and _child_of(src, hdir / str(i)):
-                        target = place(src, dest)
-                        how = "shared folder"
-                    else:
-                        log(f"{name}: copy through the shared folder failed "
-                            f"({out.strip()[-200:]}); using adb")
+                    if agent is not None:
+                        agent_tried = True
+                        if _agent_export_one(agent, hdir, i, r, name):
+                            src = hdir / str(i) / name
+                            if _child_of(src, hdir / str(i)) and src.exists() and not src.is_symlink():
+                                target = place(src, dest)
+                                how = "guest agent"
+                        if how is None:
+                            log(f"{name}: the guest's agent did not copy it; using adb")
+                    if how is None and not agent_tried:
+                        out = adb.shell("sh", "-c",
+                                        f"mkdir {_q(f'{gdir}/{i}')} && cp -r {_q(r)} "
+                                        f"{_q(f'{gdir}/{i}/')} && echo {mark}", timeout=3600)
+                        src = hdir / str(i) / name
+                        if mark in out and _child_of(src, hdir / str(i)):
+                            target = place(src, dest)
+                            how = "shared folder"
+                        else:
+                            log(f"{name}: copy through the shared folder failed "
+                                f"({out.strip()[-200:]}); using adb")
                 except (OSError, AdbError) as e:
                     log(f"{name}: shared folder not used ({e}); using adb")
             if how is None:

@@ -133,11 +133,12 @@ class _List(QTreeWidget):
 
 class FileTransferDialog(QDialog):
     def __init__(self, adb: Adb, title: str, parent=None, start: str = HOME,
-                 shared_folder: str = "", shared_folder_ro: bool = False):
+                 shared_folder: str = "", shared_folder_ro: bool = False, agent=None):
         super().__init__(parent)
         self.adb = adb
         self.shared_folder = shared_folder      # host side of /mnt/windows/BstSharedFolder
         self.shared_folder_ro = shared_folder_ro
+        self.agent = agent               # () -> blocking agent call or None (Android 13), GUI thread only
         self.cwd = start
         self.history: list[str] = []
         self._tmp = Path(tempfile.mkdtemp(prefix="openstacks_drag_"))
@@ -361,8 +362,10 @@ class FileTransferDialog(QDialog):
         if not paths:
             return
 
+        agent = self.agent() if self.agent and self.shared_folder else None
+
         def job():
-            return transfer.upload(self.adb, self.shared_folder, paths, dest)
+            return transfer.upload(self.adb, self.shared_folder, paths, dest, agent=agent)
 
         def done(msg):
             self.status.setText(msg[:1].upper() + msg[1:])
@@ -393,9 +396,12 @@ class FileTransferDialog(QDialog):
         if not d:
             return
 
+        agent = (self.agent() if self.agent and self.shared_folder
+                 and not self.shared_folder_ro else None)
+
         def job():
             return transfer.export_files(self.adb, self.shared_folder, remotes, d,
-                                         read_only=self.shared_folder_ro)
+                                         read_only=self.shared_folder_ro, agent=agent)
         self._submit(f"Downloading {len(remotes)} item(s)", job,
                      lambda msg: self.status.setText(msg))
 

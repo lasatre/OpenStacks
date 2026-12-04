@@ -907,6 +907,13 @@ class PlayerPane(QWidget):
         self._adb_threads.append(th)
 
     # -- host -> guest commands through the guest's own agent (NOTES 10ah.3) ---------------
+    def _agent(self):
+        """The guest's own file agent (Android 13's BstCommandProcessor, gcall 0x419/0x41a) as a
+        blocking callable for transfer.py, or None (other images, no channel yet)."""
+        if str(getattr(self.inst, "image", "")).startswith("Tiramisu") and self._guest_ready():
+            return self.guestlink.agent_blocking
+        return None
+
     def _guest_ready(self) -> bool:
         gl = self.guestlink
         return gl is not None and gl.ch.is_open and qemu_engine.is_running(self.inst)
@@ -1092,7 +1099,8 @@ class PlayerPane(QWidget):
             return
         self._files_dlg = FileTransferDialog(self.adb, self.inst.name, self.window(),
                                              shared_folder=self._shared_folder(),
-                                             shared_folder_ro=bool(self.inst.shared_folder_ro))
+                                             shared_folder_ro=bool(self.inst.shared_folder_ro),
+                                             agent=self._agent)
         self._files_dlg.setAttribute(Qt.WA_DeleteOnClose)
         self._files_dlg.destroyed.connect(lambda *_: setattr(self, "_files_dlg", None))
         self._files_dlg.show()
@@ -1114,11 +1122,13 @@ class PlayerPane(QWidget):
         from . import activity, transfer
         share = self._shared_folder()
         name = self.inst.name
+        agent = self._agent() if share else None          # decided here, on the GUI thread
         self.flash(f"importing {len(paths)} item(s)...")
 
         def job():
             return transfer.import_files(self.adb, share, paths,
-                                         log=lambda t: activity.append(name, "import: " + t))
+                                         log=lambda t: activity.append(name, "import: " + t),
+                                         agent=agent)
         th = _CallThread(job, self)
         th.done.connect(lambda s: self.flash(s))
         th.failed.connect(lambda e: self.flash(f"import failed: {e}"))

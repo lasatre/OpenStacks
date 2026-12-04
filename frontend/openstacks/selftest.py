@@ -1032,6 +1032,115 @@ def check_export_hostile_names() -> None:
             f"share leftovers={leftovers}; {r1[:70]}")
 
 
+def check_agent_transfer() -> None:
+    """Import/export through the guest's own agent (Android 13, gcall 0x419/0x41a, NOTES 10ah.4)
+    with a fake adb and a fake agent: the request carries the staging folder, a free guest name
+    chosen first (the agent would overwrite), only validated names; failure or no answer falls
+    back to adb; staging folders are removed; export never overwrites on the host and never
+    sends a hostile name to the agent."""
+    import re as _re
+    from . import transfer
+
+    class FakeAdb:
+        def __init__(self):
+            self.pushed, self.shells = [], []
+
+        def shell(self, *cmd, timeout=0):
+            text = " ".join(cmd)
+            self.shells.append(text)
+            if cmd[:2] == ("cat", "/proc/mounts"):
+                return f"BstSharedFolder {transfer.GUEST_SHARE} vboxsf rw,nosuid 0 0\n"
+            m = _re.findall(r"(OST_[0-9a-f]+:)", text)
+            if "while [ -e" in text and m:            # the free-name script (no such file yet)
+                t = _re.search(r"t=\"\$d\"/(\S+); i=1", text)
+                d = _re.search(r"d='?(/[^';]*)'?;", text)
+                return f"{m[0]}{d.group(1)}/{t.group(1).strip(chr(39))}\n"
+            if "test -e" in text and m:
+                return m[-1] + "\n"
+            if "test -d" in text and m:               # the staging check
+                return m[-1] + "\n"
+            return ""
+
+        def push(self, local, remote):
+            self.pushed.append(remote)
+
+        def exec_out(self, *cmd, timeout=0):
+            return b""
+
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(b"OST_NO_TAR")
+
+    with tempfile.TemporaryDirectory(prefix="ostag_") as d:
+        root = Path(d)
+        share = root / "share"
+        share.mkdir()
+        photo = root / "photo.jpg"
+        photo.write_bytes(b"JPEG")
+        calls = []
+
+        def agent_ok(op, req):
+            calls.append((op, req))
+            return {"status": "success"}
+
+        a = FakeAdb()
+        r1 = transfer.import_files(a, str(share), [str(photo)], agent=agent_ok)
+        req = calls[0][1] if calls else {}
+        f0 = (req.get("files") or [{}])[0]
+        imp = (r1.startswith("imported 1 of 1") and "guest agent" in r1 and calls[0][0] == 0x419
+               and transfer.STAGE_RE.match(req.get("sharedDir", "")) is not None
+               and req.get("guestDest") == "/sdcard/Pictures/OpenStacks"
+               and f0 == {"src": "0/photo.jpg", "dst": "photo.jpg"} and not a.pushed
+               and not any(share.iterdir()))
+        calls.clear()
+        b = FakeAdb()
+        r2 = transfer.import_files(b, str(share), [str(photo)],
+                                   agent=lambda op, req: {"status": "failure"})
+        r3 = transfer.import_files(b, str(share), [str(photo)], agent=lambda op, req: None)
+        fall = r2.startswith("imported 1 of 1") and r3.startswith("imported 1 of 1") \
+            and "guest agent" not in r2 + r3 and not any(share.iterdir())
+
+        # export: the fake agent plays the guest and writes into the staging folder
+        dest = root / "dest"
+        dest.mkdir()
+        (dest / "report.txt").write_text("keep")
+        seen = []
+
+        def guest(op, req):
+            seen.append(req)
+            f = req["files"][0]
+            p = share / req["sharedDir"] / f["dst"]
+            if p.parent.is_dir():
+                p.write_text("from guest")
+                return {"status": "success"}
+            return {"status": "failure", "failed_files": [f["src"]]}
+
+        e1 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/report.txt"],
+                                   str(dest), agent=guest)
+        sent = seen[0] if seen else {}
+        exp = (e1.startswith("exported 1 of 1") and "guest agent" in e1
+               and (dest / "report.txt").read_text() == "keep"
+               and (dest / "report (2).txt").read_text() == "from guest"
+               and sent.get("hostDest") == "" and sent["files"][0]["src"] == "/sdcard/Download/report.txt"
+               and sent["files"][0]["dst"] == "0/report.txt" and not any(share.iterdir()))
+        seen.clear()
+        evil = "CON" if sys.platform == "win32" else ".."
+        e2 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/" + evil],
+                                   str(dest), agent=guest)
+        hostile = e2.startswith("exported 0 of 1") and not seen
+        e3 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/x.bin"], str(dest),
+                                   agent=lambda op, req: None)
+        noans = e3.startswith("exported 0 of 1") or "adb" in e3     # falls back; the fake pull has no file
+        big = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 7,
+                                         "/sdcard/" + "x" * 3500, "n")
+        rel = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 8,
+                                         "relative/path", "n")
+        cap = not big and not rel and not any(share.iterdir())
+    ok = imp and fall and exp and hostile and noans and cap
+    _record(PASS if ok else FAIL, "agent transfer: import/export requests, fallbacks, no overwrite",
+            f"import={imp} fallback={fall} export={exp} hostile={hostile} noanswer={noans} "
+            f"limits={cap}; {r1[:60]}; {e1[:60]}")
+
+
 def check_export_adb_tree() -> None:
     """Export of a guest *folder* over adb (NOTES 10af.3): every name inside is checked
     before it touches the host. The fake adb models a guest tree and a naive `adb pull`
@@ -2316,6 +2425,7 @@ def main() -> int:
     check_import_dest()
     check_transfer_host_side()
     check_export_hostile_names()
+    check_agent_transfer()
     check_export_adb_tree()
     check_export_tar_stream()
     check_export_tar_bounds()

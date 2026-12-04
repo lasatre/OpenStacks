@@ -2422,6 +2422,44 @@ Selftest `check_guestlink_commands` (the `gm` encoding against the spec's exampl
 activity parsing, completion blobs). Not checked: Android 11 and 7, the drag-and-drop of a URL
 and the tab menu by hand (the code paths they call are the ones above).
 
+### 10ah.4 Import/Export through Android 13's own agent
+
+Android 13's BstCommandProcessor has `agentImportFilesClbk` / `agentExportFilesClbk`
+(gcall 0x419 / 0x41a, JSON, `docs/re/storage_spec.md` 5.2); the answer is hcall 70
+`[s requestId][s resultJson]`, which `GuestLink` matches by request id (`agent_transfer`;
+`agent_blocking` lets the transfer worker threads wait for it, the channel itself is only touched on
+the GUI thread). `transfer.py` takes an optional `agent` callable (Tiramisu pane, controls channel
+open, share staged; `PlayerPane._agent()`), used by Import (rail, drop), the Files window upload
+and download:
+
+* **Import**: the item is staged as before (a real copy in `Bst-<ms>-<hex>/<n>/`). The agent
+  *overwrites* (`copyFile` opens the target for writing), so the free guest name ("x (1).jpg") is
+  chosen first with the existing adb helper and the agent is told that exact name:
+  `{"sharedDir": <staging>, "guestDest": <dir>, "files": [{"src": "<n>/<name>", "dst": <free name>}]}`.
+  One item per request (two items with the same name would otherwise both pick the same free
+  name). After "success" the file's existence is checked; the media scan is still ours (the agent
+  does none). A failure, no answer or a request over 3000 bytes of JSON falls back to the old
+  `adb cp` from the share for that item (a half-written file under the reserved name is removed,
+  files only), and from there to adb push.
+* **Export**: the host creates `<staging>/<n>/`, the agent copies `{"sharedDir": <staging>,
+  "hostDest": "", "files": [{"src": <absolute guest path>, "dst": "<n>/<name>"}]}`, the host then
+  moves it out with `place()` (O_EXCL names, never overwriting) exactly as before. Names are
+  checked with `host_name_ok` *before* anything is sent (a hostile name never reaches the agent);
+  an agent failure goes to the adb pull.
+* The existing rules hold: copies not links, staging folders removed in every case and swept
+  when stale, names validated, every guest answer treated as data (`read_strings`, JSON that is
+  not an object counts as no answer). Other images keep the share + adb route unchanged.
+
+**Verified** on Android13 (`work/evidence/backlog-c/`): importing a PNG, a text file and a folder
+reports "imported 3 of 3 item(s) via guest agent", the PNG is in MediaStore under
+`Pictures/OpenStacks/` and shows in the Gallery album OpenStacks (`import_agent_gallery_Android13.png`);
+importing the same PNG again gave `ost_agent_test (1).png` next to the first (nothing overwritten);
+exporting the PNG and the folder twice gave `x.png`, `x (2).png`, `folder_a`, `folder_a (2)`
+with byte-identical content and an empty share afterwards. The adb route was untouched on Pie64.
+Selftest `check_agent_transfer` (fake adb and agent: request contents, fallbacks, hostile names,
+size limits, no overwrite). Not checked: a failing agent on a live guest (covered by the fake),
+very large files (agent timeout 15 min per item), the Files window's buttons by hand.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

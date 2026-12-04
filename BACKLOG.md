@@ -114,9 +114,10 @@ brackets). Move an item to NOTES when it lands.
 - **Shared folder: untested corners** - OneDrive/cloud placeholder files are opened with `FILE_OPEN_REPARSE_POINT`
   (they are not name surrogates, so they count as files); whether that opens the placeholder
   instead of hydrating it is untested.
-- **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
-  which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
-  files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
+- **Agent import: no media scan, one item per call** - Android 13's agent copies (10ah.4) but
+  neither scans nor picks free names, so the front-end still makes two small adb calls per item
+  (name, scan) and one gcall per item; BlueStacks' own 0x3f5/0x3f6 need Media Manager, which our
+  images lack. Other images use the share + adb `cp`.
 - **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
   10ad; Linux live-tested on Fedora 45 after the GLX-abort fix), upright in portrait too
   (10ag.2). Open: rotations 2/3 and camera apps other than AOSP Camera were not checked.

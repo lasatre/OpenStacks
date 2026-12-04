@@ -15,13 +15,15 @@ from __future__ import annotations
 import base64
 import re
 import struct
+import json
 import sys
+import threading
 import time
 import uuid
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,63}$")
 URL_MAX = 2048
@@ -178,6 +180,9 @@ class GuestLink(QObject):
     """One per player pane, on its controls channel."""
 
     ASK_GAP_S = 5.0           # at most one "open this URL?" box per this long
+    AGENT_TIMEOUT_S = 900.0   # one agent copy (a big file through the share)
+
+    _agentRequest = Signal(int, str, object, float)        # worker thread -> GUI thread
 
     def __init__(self, inst, ch, parent=None, flash: Callable[[str], None] = None,
                  widget: Callable[[], object] = None):
@@ -200,6 +205,7 @@ class GuestLink(QObject):
             HC_INSTALL_DONE: self._on_install_done,
             HC_AGENT_DONE: self._on_agent_done,
         }
+        self._agentRequest.connect(self._agent_slot)
         ch.connected.connect(self._on_connected)
         ch.line.connect(self._on_line)
         self._timer = QTimer(self, interval=60_000)      # the host zone changed (travel, DST rule)
@@ -407,9 +413,25 @@ class GuestLink(QObject):
         cb = self._agent.pop(rid, None) if ATTEMPT_RE.match(rid) else None
         if cb is None:
             return
-        import json
         try:
             d = json.loads(res)
         except ValueError:
             d = None
         cb(d if isinstance(d, dict) else None)
+
+    def agent_blocking(self, op: int, request: dict) -> Optional[dict]:
+        """For worker threads (transfer.py): send one agent request (gcall 0x419 / 0x41a) and
+        wait for its result; None when the channel is closed, nothing came back in time, or the
+        answer was not JSON. The channel itself is only touched on the GUI thread."""
+        holder = {"ev": threading.Event(), "res": None}
+        self._agentRequest.emit(op, json.dumps(request), holder, self.AGENT_TIMEOUT_S)
+        holder["ev"].wait(self.AGENT_TIMEOUT_S + 15)
+        return holder["res"]
+
+    @Slot(int, str, object, float)
+    def _agent_slot(self, op: int, text: str, holder: dict, timeout_s: float) -> None:
+        def cb(d) -> None:
+            holder["res"] = d
+            holder["ev"].set()
+        if not self.agent_transfer(op, uuid.uuid4().hex, text, cb, timeout_s):
+            holder["ev"].set()

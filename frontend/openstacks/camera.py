@@ -216,7 +216,9 @@ from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot   # noqa: 
 from PySide6.QtNetwork import QAbstractSocket, QTcpSocket       # noqa: E402
 
 BUSY_TIMEOUT_S = 1.0           # a half whose `a <k>` never came is reused after this
-WORKER_STUCK_S = 2.0           # a conversion still running after this: stop waiting for it
+WORKER_STUCK_S = 2.0           # a conversion still running after this: the camera is given up
+NULL_FALLBACK = 10             # null pictures in a row from the worker: convert on the GUI thread
+_ORPHANED_THREADS: list = []   # worker threads that did not stop in time: never destroyed running
 FRAME_ERRORS_MAX = 5           # this many failed conversions in a row: give up on the camera
 
 
@@ -227,7 +229,7 @@ def convert_frame(frame, tw: int, th: int):
     from PySide6.QtGui import QImage
     img = frame.toImage()
     if img.isNull():
-        return None
+        raise _NullPicture()
     x, y, cw, ch = crop_rect(img.width(), img.height(), tw, th)
     if (x, y, cw, ch) != (0, 0, img.width(), img.height()):
         img = img.copy(x, y, cw, ch)
@@ -238,6 +240,10 @@ def convert_frame(frame, tw: int, th: int):
     if img.bytesPerLine() != tw * 4 or tw * th * 4 > SHM_HALF:
         return None
     return img
+
+
+class _NullPicture(Exception):
+    """toImage() gave a null image (reported as "null": counted, see NULL_FALLBACK)."""
 
 
 class _FrameWorker(QObject):
@@ -256,6 +262,8 @@ class _FrameWorker(QObject):
             if img is not None:
                 fmap.write(k, img.constBits()[:tw * th * 4])
                 ok = True
+        except _NullPicture:
+            err = "null"
         except Exception as e:          # noqa: BLE001 - reported to the GUI thread
             err = f"{type(e).__name__}: {e}"
         self.done.emit(gen, k, ok, err, time.monotonic() - t0)
@@ -327,6 +335,8 @@ class CameraBridge(QObject):
         self._worker: _FrameWorker | None = None
         self._inflight = 0.0         # monotonic start of the newest frame given to the worker
         self._pending = 0            # frames given to the worker and not reported back
+        self._nulls = 0              # null pictures in a row
+        self._convert_here = False   # fallback: convert on the GUI thread (NULL_FALLBACK)
         self._gen = 0                # bumped when the camera or the mapping changes
         self._t_open = 0.0
         self._failed = False         # the last open failed (or the camera died): retry on
@@ -369,11 +379,15 @@ class CameraBridge(QObject):
             app.aboutToQuit.connect(self._stop_worker)
         self._thread.start()
 
-    def _stop_worker(self) -> None:
+    def _stop_worker(self, wait: bool = True) -> None:
         if self._thread is None:
             return
         self._thread.quit()
-        self._thread.wait(3000)
+        if not wait or not self._thread.wait(3000):
+            # a conversion is stuck in the backend: destroying a running QThread aborts the
+            # process, so it leaves the bridge's ownership and stays referenced (NOTES 10af.9)
+            self._thread.setParent(None)
+            _ORPHANED_THREADS.append((self._thread, self._worker))
         self._thread = self._worker = None
         self._inflight = 0.0
         self._pending = 0
@@ -545,7 +559,7 @@ class CameraBridge(QObject):
         self._cam.errorOccurred.connect(self._on_cam_error)
         self._sink.videoFrameChanged.connect(self._on_frame)
         self._device_name = dev.description()
-        self.frames = self.dropped = self._frame_errors = self.busy_drops = 0
+        self.frames = self.dropped = self._frame_errors = self.busy_drops = self._nulls = 0
         self._t_work = self._t_gui = 0.0
         self._gen += 1
         self._ensure_worker()
@@ -659,13 +673,37 @@ class CameraBridge(QObject):
         if now - self._last < 1.0 / (FPS_CAP + 2):
             return
         if self._pending:
-            if self._pending > 1 or now - self._inflight < WORKER_STUCK_S:
+            if now - self._inflight < WORKER_STUCK_S:
                 self.busy_drops += 1   # never queue: the newest frame next time
                 return
-            self._gen += 1             # a stuck conversion: its result is ignored
+            # the worker is serial: a conversion stuck in the camera backend would block
+            # every later frame, so give the camera up (QEMU sends black, the user is told;
+            # reopened on a device or setting change) rather than drop frames forever
+            self._pending = 0
+            self._give_up("camera: the camera's pictures could not be converted (stuck for "
+                          f"{WORKER_STUCK_S:.0f} s); Android gets a black picture")
+            self._stop_worker(wait=False)   # orphaned, not waited for: a new one next open
+            return
         k = self._free_half(now)
         if k < 0:
             self.dropped += 1          # QEMU still converting both halves
+            return
+        if self._convert_here:
+            self._busy[k] = now
+            self._last = now
+            tw, th = self._want
+            t0 = time.monotonic()
+            ok, err = False, ""
+            try:
+                img = convert_frame(frame, tw, th)
+                if img is not None:
+                    self._map.write(k, img.constBits()[:tw * th * 4])
+                    ok = True
+            except _NullPicture:
+                err = "null"
+            except Exception as e:     # noqa: BLE001
+                err = f"{type(e).__name__}: {e}"
+            self._finish(k, ok, err, time.monotonic() - t0)
             return
         self._ensure_worker()
         self._inflight = now
@@ -683,21 +721,39 @@ class CameraBridge(QObject):
             self._pending = max(0, self._pending - 1)
             if gen != self._gen or self._want is None or self._cam is None:
                 return                 # for a closed camera or an old mapping
-            if not ok:
-                self._busy[k] = 0.0    # nothing was announced in it
-                if not err:
-                    return             # a null or unusable picture: skip it
-                # nothing from a backend or a bad frame may escape into Qt's dispatch: on
-                # repeated failures the camera closes and QEMU's black frames take over
-                self._frame_errors += 1
-                if self._frame_errors >= FRAME_ERRORS_MAX:
-                    self._give_up(f"camera: cannot read the camera's pictures ({err}); "
-                                  "Android gets a black picture")
-                return
-            self._frame_errors = 0
-            self._t_work += secs
-            self._next = 1 - k
-            self.frames += 1
-            self._send(f"f {k} {self._want[0]} {self._want[1]}")
+            self._finish(k, ok, err, secs)
         finally:
             self._t_gui += time.monotonic() - t0
+
+    def _finish(self, k: int, ok: bool, err: str, secs: float) -> None:
+        """A frame converted (by the worker, or here after the fallback): announce it."""
+        if not ok:
+            self._busy[k] = 0.0    # nothing was announced in it
+            if err == "null":
+                # GPU-backed frames (Media Foundation) may not convert off the GUI
+                # thread: after NULL_FALLBACK null pictures in a row, convert here
+                self._nulls += 1
+                if self._nulls >= NULL_FALLBACK and not self._convert_here:
+                    self._convert_here = True
+                    self._nulls = 0
+                    self.message.emit("camera: pictures could not be read in the "
+                                      "converter thread; converting on the GUI thread")
+                elif self._nulls >= NULL_FALLBACK:
+                    self._give_up("camera: the camera delivers empty pictures; Android "
+                                  "gets a black picture")
+                return
+            if not err:
+                return             # an unusable picture (size): skip it
+            # nothing from a backend or a bad frame may escape into Qt's dispatch: on
+            # repeated failures the camera closes and QEMU's black frames take over
+            self._frame_errors += 1
+            if self._frame_errors >= FRAME_ERRORS_MAX:
+                self._give_up(f"camera: cannot read the camera's pictures ({err}); "
+                              "Android gets a black picture")
+            return
+        self._frame_errors = 0
+        self._nulls = 0
+        self._t_work += secs
+        self._next = 1 - k
+        self.frames += 1
+        self._send(f"f {k} {self._want[0]} {self._want[1]}")

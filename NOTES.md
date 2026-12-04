@@ -1959,6 +1959,35 @@ nothing outside the destination; a 3 MB random file from Android 7 has the same 
 second top folder, symlink/hard link out, a device and a member under a skipped folder creates
 nothing outside and passes the good files and the unreadable count.
 
+### 10af.10 Review round: camera worker with the real webcam
+
+**Fixes.** (1) A null picture from `toImage()` (feared for GPU-backed Media Foundation frames off
+the GUI thread) was skipped silently. The worker now reports it as "null"; after `NULL_FALLBACK` (10)
+in a row the bridge converts on the GUI thread instead and says so once ("converting on the GUI
+thread"), and if those are null too it gives the camera up with a message. (2) The stuck-conversion
+recovery could not recover: the worker is serial, so after the 2 s timeout every later frame queued
+behind the stuck one. Now a conversion running past `WORKER_STUCK_S` gives the camera up (QEMU sends
+black, the user gets a message, a device or setting change reopens it) and its thread is orphaned
+without waiting (`quit()` requested, kept referenced in `_ORPHANED_THREADS` and unparented, since
+destroying a running QThread aborts the process); the next open makes a new thread. The same applies
+when `_stop_worker()`'s 3 s wait fails.
+
+**Real webcam (C920 plugged in again), Windows, Android13, Camera app:**
+
+| | GUI thread per frame | converter thread per frame | fps |
+|---|---|---|---|
+| before (65faf31 camera.py) | 4.4 ms (22.9 fps run), 4.4 ms (14.4 fps run) | - | 22.9 / 14.4 |
+| after | 0.06 ms (21.1 fps run), 0.06 ms (14.5 fps run) | 4.5 / 4.4 ms | 21.1 / 14.5 |
+
+(the C920 picks its frame rate from the light, hence the two pairs). No null pictures and no fallback
+in any run, the preview shows the picture (screenshot kept in `work/evidence/backlog-a/`), at most 3
+frames dropped for "converter busy" per 25 s. A 251 s stream ended by closing the player with Shut
+down: camera closed, worker stopped, no QThread abort, `guest sync done`. In-process with the real
+camera and a fake QEMU (`camera_real_worker.txt`): 0.050 ms GUI / 4.3 ms converter per frame, no
+nulls; one conversion made to hang 3 s -> "could not be converted (stuck for 2 s)", camera closed,
+the thread orphaned and finished afterwards, `stop()` returned at once. Selftest
+`check_camera_worker` covers the null fallback and the stuck path with fake frames.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

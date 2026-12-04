@@ -123,8 +123,7 @@ brackets). Move an item to NOTES when it lands.
   portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0; confirmed with
   GrapheneOS Camera: the picture is 90 degrees off in portrait; needs the display rotation in
   CameraBridge and the right direction per facing, since QEMU mirrors the back camera after
-  the front-end's transform). The frame worker (NOTES 10af.7) was measured with synthetic
-  frames only (the C920 was unplugged): re-measure with a real webcam.
+  the front-end's transform).
 - **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
   a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
   a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's

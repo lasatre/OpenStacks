@@ -669,13 +669,51 @@ def check_camera_worker() -> None:
         br._map = Map()
         pump(0.4)
         stale_ok = not [e for e in events if e[0] == "send"]
+
+        # null pictures from the worker (GPU frames off the GUI thread): after NULL_FALLBACK
+        # in a row the bridge converts on the GUI thread (NOTES 10af.9)
+        class NullFrame:
+            def toImage(self):
+                return QImage()
+        msgs: list = []
+        br.message.connect(msgs.append)
+        for _ in range(cammod.NULL_FALLBACK):
+            br._last = 0.0
+            br._busy = [0.0, 0.0]
+            br._on_frame(NullFrame())
+            pump(0.05)
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.0))
+        pump(0.1)
+        fb_writes = [e for e in events if e[0] == "write"]
+        fallback_ok = br._convert_here and any("GUI thread" in m for m in msgs) and \
+            len(fb_writes) == 1 and not fb_writes[0][3]
+        # a conversion stuck past WORKER_STUCK_S gives the camera up instead of dropping
+        # every later frame
+        br._convert_here = False
+        gave_up: list = []
+        br._give_up = lambda text: gave_up.append(text)
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(cammod.WORKER_STUCK_S + 0.6))
+        pump(cammod.WORKER_STUCK_S + 0.1)
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.0))
+        stuck_ok = bool(gave_up) and "stuck" in gave_up[0] and br._pending == 0
+        pump(0.8)
     finally:
         br._cam = None
         br.stop()
-    ok = order_ok and worker_ok and drop_ok and stale_ok and gui_ms < 100
-    _record(PASS if ok else FAIL, "camera frames converted in a worker thread (drop when busy)",
-            f"write-before-f={order_ok} threads={worker_ok} drops={br.busy_drops}/3 "
-            f"one-converted={drop_ok} stale-ignored={stale_ok} burst on GUI {gui_ms:.1f} ms")
+    ok = (order_ok and worker_ok and drop_ok and stale_ok and gui_ms < 100 and fallback_ok
+          and stuck_ok)
+    _record(PASS if ok else FAIL, "camera frames converted in a worker thread (drop when busy, "
+            "null fallback, stuck)",
+            f"write-before-f={order_ok} threads={worker_ok} drops=3/3:{drop_ok} "
+            f"stale-ignored={stale_ok} null-fallback={fallback_ok} stuck={stuck_ok} "
+            f"burst on GUI {gui_ms:.1f} ms")
 
 
 def check_camera_qtest() -> None:

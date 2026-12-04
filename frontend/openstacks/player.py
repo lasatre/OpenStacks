@@ -325,12 +325,34 @@ class PlayerPane(QWidget):
             self.controls.home_requested.connect(self.nav_home)
             self.controls.engine.routing.connect(lambda _t: self.gamepadChanged.emit())
 
-        # shared clipboard (NOTES 10ae): rides the controls channel, so native display only
-        self.clipboard = None
+        # VNC display: no game controls, but the same authenticated controls channel for the
+        # clipboard, the rotation ("O" lines, gcall 0x3ed) and the home rotation (NOTES 10ag.6)
+        self.chan = None
+        self.home_watch = None
+        self._home_rotation = None
         if self.controls is not None:
+            self._home_rotation = self.controls.home_rotation
+        else:
+            from .controls.channel import InputChannel
+            from .controls.session import PackageWatch
+            from .qemu_engine import controls_port
+            from .rotation import HomeRotation
+            self.chan = InputChannel(controls_port(inst), self,
+                                     token=lambda: qemu_engine.channel_token(inst.name))
+            self.chan.line.connect(self._on_chan_line)
+            self._home_rotation = HomeRotation(
+                self._chan_send, enabled=not str(getattr(inst, "image", "")).startswith("Nougat"))
+            self.home_watch = PackageWatch(self.adb, lambda: qemu_engine.is_running(inst), self)
+            self.home_watch.polled.connect(self._home_rotation.on_poll)
+            self.home_watch.home.connect(self._home_rotation.on_home_package)
+
+        # shared clipboard (NOTES 10ae): rides the controls channel (the VNC display opens
+        # it for this too, 10ag.6)
+        self.clipboard = None
+        ch = self.controls.engine.ch if self.controls is not None else self.chan
+        if ch is not None:
             from .clipboard import ClipboardBridge
-            self.clipboard = ClipboardBridge(
-                inst, self.controls.engine.ch, self._clip_active, parent=self)
+            self.clipboard = ClipboardBridge(inst, ch, self._clip_active, parent=self)
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
@@ -385,6 +407,9 @@ class PlayerPane(QWidget):
                 self._controls_started = True
                 self.controls.start()
         elif self.vnc_thread is None:
+            if self.chan is not None:
+                self.chan.start()
+                self.home_watch.start()
             self.input_worker.start()
             self.vnc_thread = VncClientThread("127.0.0.1", self.inst.vnc_port,
                                               on_send_error=self._on_send_error)
@@ -393,6 +418,19 @@ class PlayerPane(QWidget):
             self.vnc_thread.failed.connect(self._on_vnc_failed)
             self.vnc_thread.start()
         self._emit_status()
+
+    def _chan_send(self, line: str) -> bool:
+        """VNC display: one controls-channel line, written at once (False = channel closed)."""
+        if self.chan is None or not self.chan.is_open:
+            return False
+        self.chan.send(line)
+        self.chan.flush()
+        return True
+
+    def _on_chan_line(self, line: str) -> None:
+        """VNC display: QEMU's lines on the controls channel (C lines go to the clipboard)."""
+        if line.startswith("O ") and line[2:].strip() in ("0", "1", "2", "3"):
+            self.display.set_rotation_hint(int(line[2:].strip()))
 
     def _clip_active(self) -> bool:
         """This instance is the one the user is working in: its tab is in front of the active
@@ -426,6 +464,12 @@ class PlayerPane(QWidget):
         if self.controls is not None:
             self.controls.stop()
             self.controls = None
+        if self.home_watch is not None:
+            self.home_watch.stop()
+            self.home_watch = None
+        if self.chan is not None:
+            self.chan.stop()
+            self.chan = None
         if self.native:
             self.display.stop()      # stop polling + hand the renderer window back first
         if self.screen_window is not None:
@@ -744,7 +788,7 @@ class PlayerPane(QWidget):
         target = 0 if cur & 1 else 1
         # HD-Player's own command, gcall 0x3ed over the controls channel (no adb needed);
         # pressed on the home screen it also sets the home rotation (rotation.py)
-        if self.controls is not None and self.controls.home_rotation.rotate_pressed(target):
+        if self._home_rotation is not None and self._home_rotation.rotate_pressed(target):
             self.flash(f"rotate: {('landscape', 'portrait')[target]} (gcall 0x3ed)"
                        if self.inst.res_wh()[0] >= self.inst.res_wh()[1] else
                        f"rotate: rotation {target} (gcall 0x3ed)")

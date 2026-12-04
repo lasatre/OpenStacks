@@ -124,9 +124,8 @@ brackets). Move an item to NOTES when it lands.
   needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
   e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: no host input device choice / input volume (Linux `pa`/PipeWire capture confirmed, NOTES 10af).
-- **Shared clipboard gaps** - text works both ways on the native display (NOTES 10ae). Open:
-  the VNC display mode has no clipboard (the bridge rides the controls channel, which only the
-  native display opens; vnc.py already parses ServerCutText); no images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
+- **Shared clipboard gaps** - text works both ways on the native and the VNC display (NOTES 10ae,
+  10ag.6). Open: no images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
   (BlueStacks too); the output queue's short-write path and the 8 KiB line drop were only
   reviewed, not stress-tested with a slow reader.
 - **Local adb is open to every local process** - the adb port (127.0.0.1, hostfwd to the

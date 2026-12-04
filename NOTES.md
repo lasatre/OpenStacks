@@ -2200,6 +2200,34 @@ grab (`work/vncgrab.py`) gives 900x1600 upright (`vnc_a13_*.png`). Selftest `che
 (DesktopSize through a socket pair, the display's rotation logic). Linux: the QEMU change is
 platform-independent and compiles in OpenStacksDev; not run there.
 
+### 10ag.6 Clipboard (and gcall 0x3ed) in VNC display mode
+
+The clipboard bridge (10ae) rides the controls channel, which only the native display's controls
+session opened, so `display=vnc` had no clipboard. **Decision: open the same controls channel in VNC
+mode** rather than use VNC's ServerCutText/ClientCutText. The VNC port takes any local client without
+a password (QEMU's `-vnc` has no auth here), so a clipboard on it would hand the guest's copies to
+every local process; the controls channel needs the per-launch token (10af.4), and the bridge keeps
+every 10ae rule unchanged: host text only to the instance in front (VNC: the player window/tab is
+active), Android text applied only while in front or 2 s after, newest text only, password-manager
+flags honoured, lengths only in the logs. QEMU already listens on the channel whatever the display.
+
+`PlayerPane` in VNC mode now makes an `InputChannel` (token from the instance's tokenfile) and gives it
+to `ClipboardBridge`; no game controls engine. The same channel carries the rest that does not need
+the native window: QEMU's `O` lines tell the VNC display rotation 1 from 3 (10ag.5), the Rotate
+button sends gcall 0x3ed instead of adb, and a `PackageWatch` + `HomeRotation` bring the home screen
+back to its rotation (10ag.1) in VNC mode too.
+
+**Verified** on Android13 with `display=vnc` (in memory for the test, never saved;
+`work/evidence/backlog-b/vnc_clipboard_android13.txt`; the user's Windows clipboard text was saved
+to a file beforehand and put back afterwards, never printed): QEMU logged `game controls connected
+(authenticated)` and `clipboard mode 3`; host -> Android while the player was active (ASCII, accents,
+CJK, emoji): arrived; copied while the manager window was active: not sent, sent when the player came
+back to the front; Android -> host (`usercopy` label, accents + emoji): arrived; a copy with the
+Windows exclude flag stayed on the host. The qemu log has `clipboard to guest len=...` / `hcal 18
+SetClipboardText len=...` lines only; no test string in any log. Rotate in VNC mode: `rotate: portrait
+(gcall 0x3ed)`; home portrait by choice stayed portrait after Settings was turned landscape, landscape
+again after a second Rotate. Not verified: Linux (same Python code), Pie64 in VNC mode.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

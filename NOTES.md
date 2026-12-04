@@ -2304,6 +2304,26 @@ offered, Shift-heavy): three runs, each after a fresh click on the window: 450 p
 break = 2 bytes put, 1 translated byte read: 150 key presses x 2), all text typed and in order
 (`ps2_after_strip.png`), `dumpsys input`: no key down.
 
+## 10ah. Backlog batch C (host-call privacy and answers, gcal commands, guest-agent import)
+
+Guest-integration BACKLOG items, one commit each on `backlog-c` (stacked on `backlog-b`). Specs
+from the static analysis behind this batch are `docs/re/hcalls_spec.md` and
+`docs/re/gcal_commands_spec.md`. Evidence in `work/evidence/backlog-c/`.
+
+### 10ah.1 Host-call payloads are no longer logged
+
+`bst_vmsg.c` printed, for every hcall, the first two payload words (`d3=`, `tail=`) and, for the
+methods it rejected, a printable dump of the payload. On Android 13 hcall 20
+(`OnGoogleLoginCompleted`) and 23 (`GoogleAccountListUpdated`) carry the signed-in Google
+account's e-mail, hcall 28 the advertising id, hcall 6 the installed-app list, hcall 10 the app in
+front, so `logs/<name>.qemu.log` held them in clear. Now the log has the method id, its name
+(`bst_hcall_names`, from `docs/re/hcalls_spec.md`) and the lengths (`msglen`, `bufLen`), nothing
+else. `OST_HCALL_DEBUG_PAYLOADS=1` in QEMU's environment (not the front-end's) brings the old
+words and dump back for RE work; it is documented in the source as sensitive, and hcall 18
+(clipboard) and 28 (ad id) stay out of it. Not changed: the `notification` line of hcall 44, which
+the player reads from the log on purpose (`notify.py`) and which holds notification text.
+Existing logs were not scrubbed; the ones with account lines are listed in the batch report.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

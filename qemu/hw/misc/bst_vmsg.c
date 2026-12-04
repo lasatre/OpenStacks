@@ -241,6 +241,48 @@ static const char bst_vmsg_props_text[] =
     "bst.abi_list=x86,x64,arm,arm64\n"
     "bst.instance=Pie64\n";
 
+/* hcal method names (docs/re/hcalls_spec.md): logged instead of payloads */
+static const char *const bst_hcall_names[72] = {
+    [1] = "GetProps", "InitInputDebuggingStatus", "InitImeStatus", "InitVolume", "GetTimeInfo",
+    "SyncInstalledApps", "OnOrientationChanged", "OnImeChanged", "OnTextEditModeChanged",
+    "OnActivityDisplayed", "OnScreenshotSaved", "OnLocaleChanged", "OnAppInstalled",
+    "OnAppUninstalled", "ExportFiles", "StartImportFiles", "StartExportFiles", "SetClipboardText",
+    "OnVolumeChanged", "OnGoogleLoginCompleted", "OnBluestacksLoginCompleted",
+    "SetAppConfigDbParams", "GoogleAccountListUpdated", "IsAppLaunchAllowed",
+    "OnCursorLocationChanged", "OpenUrl", "CreateDesktopShortcut", "SetGoogleAdId", "LaunchBsx",
+    "OnVibrate", "AvailableNowggAccounts", "OnNowggAccountAdded", "OnNowggAccountRemoved",
+    "OnSetDeviceProfileCompleted", "OnSetLocaleCompleted", "OnRootDeviceCompleted",
+    "OnEnableInputDebuggingCompleted", "OnInstallApkCompleted", "OnUninstallAppCompleted",
+    "OnLaunchActivityCompleted", "OnEnableAdbCompleted", "OnClearAppDataCompleted",
+    "OnImportFilesCompleted", "OnAppNotificationReceived", "SetUsageStatsUpdateInterval",
+    "OnConsoleModeStateChanged", "CreatorsStudioEffectControl", "OnAffiliateTrackingCompleted",
+    "OnStopAppCompleted", "SetMouseAction", "UpdateQuestRules", "OnDifferentImagePkgClicked",
+    "OnWalletMessage", "OnCustomAppOrientationCompleted", "ScreenRecordingStarted",
+    "ConfigVDNoFlush", "OnAdsInfoClick", "HandleCustomIAP", "RemoveBootLoadingScreen",
+    "InterstitialAdCompleted", "OnNowbuxUpdated", "CommonCommand", "OnIAPCompleted", "UnzipFile",
+    "AllowInstallApkGameCenter", "OnNowggSigninClicked", "OnDataCheck", "GetDeveloperMode",
+    "OnUiDumpCompleted", "AgentFileTransferCompleted", "OnReLaunchActivityCompleted",
+};
+
+/* OST_HCALL_DEBUG_PAYLOADS=1 logs guest payload bytes (the first words of every hcall and a
+ * printable dump of the unhandled ones). SENSITIVE: payloads carry the signed-in Google
+ * account, installed apps, notification text... Off by default; never for hcall 18/28
+ * (clipboard, ad id). */
+static bool bst_hcall_debug_payloads(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("OST_HCALL_DEBUG_PAYLOADS");
+        on = v && v[0] && strcmp(v, "0") != 0;
+    }
+    return on;
+}
+
+static const char *bst_hcall_name(uint32_t m)
+{
+    return (m < ARRAY_SIZE(bst_hcall_names) && bst_hcall_names[m]) ? bst_hcall_names[m] : "?";
+}
+
 static BstVmsgConn *bst_vmsg_get_conn(BstVmsgState *s, uint32_t cid)
 {
     if (cid >= s->max_connections || !s->conn[cid].in_use) {
@@ -402,14 +444,20 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         return;
     }
 
-    /* method 18 carries the clipboard: its payload words (the first 8 bytes of whatever was
-     * copied) must never be logged, the generic line below prints in+0x0c / in+0x10 */
+    /* Privacy: only the method id, its name and the lengths are logged. The payload words
+     * (the generic line used to print in+0x0c / in+0x10) can carry an e-mail address, an ad
+     * id or the first bytes of the clipboard; they are printed only with
+     * OST_HCALL_DEBUG_PAYLOADS=1, and never for 18 (clipboard) and 28 (ad id). */
     if (method != 18 && (method != 0 || s->reqlog < 20)) {
         s->reqlog += (method == 0);
         fprintf(stderr, "[bstvmsg] processRequest cid=%u goff=0x%x hoff=0x%x "
-            "method=%u msglen=%u bufLen=%u d3=%u tail=%u\n", c - s->conn,
-            c->guest_off, c->host_off, method, ldl_le_p(in + 0x04),
-            buf_len, ldl_le_p(in + 0x0c), ldl_le_p(in + 0x10));
+            "method=%u (%s) msglen=%u bufLen=%u", c - s->conn,
+            c->guest_off, c->host_off, method, bst_hcall_name(method),
+            ldl_le_p(in + 0x04), buf_len);
+        if (bst_hcall_debug_payloads() && method != 28) {
+            fprintf(stderr, " d3=%u tail=%u", ldl_le_p(in + 0x0c), ldl_le_p(in + 0x10));
+        }
+        fputc(0x0a, stderr);
     }
 
     if (method == 24) {
@@ -564,7 +612,8 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         stl_le_p(out + buf_len, 0);
         stl_le_p(out + buf_len + 4, 0xffffffffu);
         fprintf(stderr, "[bstvmsg] rejected method=%u -> result=-1\n", method);
-        {   /* Phase-77: payload dump (printable) to identify host calls */
+        if (bst_hcall_debug_payloads() && method != 18 && method != 28) {
+            /* OST_HCALL_DEBUG_PAYLOADS: printable payload dump (sensitive) */
             char txt[161];
             uint32_t ml = ldl_le_p(in + 0x04), i, n = 0;
             for (i = 0x14; i < 0x14 + ml && i < VMSG_IN_SIZE && n < 160; i++, n++) {
@@ -572,7 +621,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
                 txt[n] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
             }
             txt[n] = 0;
-            fprintf(stderr, "[bstvmsg]   method=%u payload: %s\n", method, txt);
+            fprintf(stderr, "[bstvmsg]   method=%u payload: %s" "\n", method, txt);
         }
     }
     /* unblock the waiting guest ioctl */

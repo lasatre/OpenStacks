@@ -1,0 +1,101 @@
+diff --git a/host/gl/gles2_dec/gles2_dec.cpp b/host/gl/gles2_dec/gles2_dec.cpp
+--- a/host/gl/gles2_dec/gles2_dec.cpp
++++ b/host/gl/gles2_dec/gles2_dec.cpp
+@@ -123,13 +123,94 @@ size_t gles2_decoder_context_t::decode(void *buf, size_t len, IOStream *stream,
+ 			ptr += packetLen;
+ 			continue;
+ 		}
+-		if (opcode >= 2475 && opcode <= 2523) {
++		// OpenStacks: the rest of BlueStacks' renumbered range (2478-2523 except 2488, below).
++		// Its libGLESv2_enc encodes these by hand, without a checksum. The switch below does
++		// not know them and its default stops decoding this stream for good, so the guest
++		// thread hangs on its next reply: Minecraft's glObjectLabel (2498) left its render
++		// thread in bstpgaipc_wait_host and the screen black. Consume every one: forward it
++		// where the host has an equivalent, answer it with a zero reply of the size the guest
++		// reads back, otherwise drop it (logged once).
++		if (opcode >= 2478 && opcode <= 2523 && opcode != 2488) {
++			const unsigned char* arg = ptr + 8;
++			const uint32_t nArgs = (packetLen - 8) / 4;
++			auto u32 = [&](uint32_t i) -> uint32_t {
++				uint32_t v = 0;
++				if (i < nArgs) std::memcpy(&v, arg + 4 * i, 4);
++				return v;
++			};
++			uint32_t last = 0;
++			if (packetLen >= 12) std::memcpy(&last, ptr + packetLen - 4, 4);
++			auto reply = [&](const void* data, size_t n) {
++				if (n > (64u << 20)) n = 0;
++				unsigned char* out = stream->alloc(n);
++				if (n) {
++					if (data) std::memcpy(out, data, n); else std::memset(out, 0, n);
++				}
++				stream->flush();
++			};
++			bool forwarded = true;
++			switch (opcode) {
++			case 2478: reply(nullptr, 8 + (size_t)u32(1)); forwarded = false; break;  // glGetUCTList: u32, buf, u32
++			case 2499:                                                // glGetObjectLabel: empty label
++			case 2501: reply(nullptr, last); forwarded = false; break;  // glGetObjectPtrLabel
++			case 2503: this->glEnableiEXT_dec(this, u32(0), u32(1)); break;
++			case 2504: this->glDisableiEXT_dec(this, u32(0), u32(1)); break;
++			case 2505: this->glBlendEquationiEXT_dec(this, u32(0), u32(1)); break;
++			case 2506: this->glBlendEquationSeparateiEXT_dec(this, u32(0), u32(1), u32(2)); break;
++			case 2507: this->glBlendFunciEXT_dec(this, u32(0), u32(1), u32(2)); break;
++			case 2508: this->glBlendFuncSeparateiEXT_dec(this, u32(0), u32(1), u32(2), u32(3), u32(4)); break;
++			case 2509: {                                              // glIsEnabledi
++				GLboolean r = this->glIsEnablediEXT_dec(this, u32(0), u32(1));
++				reply(&r, 1);
++				break;
++			}
++			case 2512: {                                              // glGetnUniformuiv(prog, loc, bufSize)
++				GLuint v[16] = {};
++				this->glGetUniformuiv_dec(this, u32(0), (GLint)u32(1), v);
++				std::vector<unsigned char> out(u32(2), 0);
++				std::memcpy(out.data(), v, std::min(out.size(), sizeof(v)));
++				reply(out.data(), out.size());
++				break;
++			}
++			// The I-variants differ from the plain integer ones only for GL_TEXTURE_BORDER_COLOR.
++			case 2515:                                                // glTexParameterI{i,ui}v(target, pname, size, data)
++			case 2516: {
++				GLint v[4] = {};
++				std::memcpy(v, arg + 12, std::min<size_t>(u32(2), sizeof(v)));
++				this->glTexParameteriv(u32(0), u32(1), v);
++				break;
++			}
++			case 2519:                                                // glSamplerParameterI{i,ui}v
++			case 2520: {
++				GLint v[4] = {};
++				std::memcpy(v, arg + 12, std::min<size_t>(u32(2), sizeof(v)));
++				this->glSamplerParameteriv(u32(0), u32(1), v);
++				break;
++			}
++			case 2517:                                                // glGetTexParameterI{i,ui}v(target, pname, size)
++			case 2518:
++			case 2521:                                                // glGetSamplerParameterI{i,ui}v
++			case 2522: {
++				GLint v[4] = {};
++				if (opcode <= 2518) this->glGetTexParameteriv(u32(0), u32(1), v);
++				else this->glGetSamplerParameteriv(u32(0), u32(1), v);
++				std::vector<unsigned char> out(u32(2), 0);
++				std::memcpy(out.data(), v, std::min(out.size(), sizeof(v)));
++				reply(out.data(), out.size());
++				break;
++			}
++			default:  // no reply: labels, glBlendBarrier, BaseVertex draws, GLES 3.2 state
++				forwarded = false;
++				break;
++			}
+ 			static bool s_seen[64];
+ 			if (!s_seen[opcode - 2475]) {
+ 				s_seen[opcode - 2475] = true;
+-				fprintf(stderr, "gles2: guest opcode %u (packet %u bytes) - BlueStacks-numbered range\n",
+-				        opcode, packetLen);
++				fprintf(stderr, "gles2: BlueStacks opcode %u (packet %u bytes) %s\n", opcode, packetLen,
++				        forwarded ? "forwarded" : "consumed");
+ 			}
++			ptr += packetLen;
++			continue;
+ 		}
+ 		switch(opcode) {
+ 		case OP_glActiveTexture: {

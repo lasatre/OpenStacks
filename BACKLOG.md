@@ -105,6 +105,16 @@ brackets). Move an item to NOTES when it lands.
   e.g. Standoff 2). Our copy is a static snapshot committed as data, so newly listed
   games need a re-extraction (or pinning that URL). Same for the lib: a newer served
   so_version is only picked up on `--repatch` (BlueStacks checks hourly).
+- **houdini crashes loading a Minecraft world from an ARM-only APK** (#26) - a modded APK
+  with only `lib/arm64-v8a` runs all of Minecraft through houdini (the official APK has
+  x86_64 and runs natively). Loading a world, houdini dereferences a bad guest pointer
+  (`0x8001`, libhoudini 11.0.1 +0x125d0e) on a worker thread, then faults again building the
+  signal frame on the thread's invalid guest sigaltstack (+0x315cd2, `0x1250(%r13)`, r13 from
+  ss_sp + ss_size - 0x1260), so the process dies with no tombstone or minidump. Same on
+  Android 13's houdini and on BlueStacks. Ideas: make houdini fall back to the thread stack
+  when the alt stack is unusable (gets the game's own crash report, ARM-side location), then
+  look for the mistranslated instruction. Found with a static ptrace tool (SIGSEGV regs and
+  code bytes) built in the OpenStacksDev distro; the guest's gdbserver64 ignores --attach.
 
 ## Images
 - **Android 7 beyond boot** - has not been tested much

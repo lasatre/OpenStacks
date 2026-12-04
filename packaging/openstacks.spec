@@ -39,10 +39,10 @@ a = Analysis(
               "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtPdf"],
     noarchive=False,
 )
-# Qt pieces the widgets UI never loads (software OpenGL, Quick/QML, PDF, translations):
+# Qt pieces the UI never loads (software OpenGL, Quick/QML, PDF, translations):
 # about 45 MB.
 _DROP = ("opengl32sw.dll", "qt6quick", "qt6qml", "qt6pdf", "qpdf.dll", "qt6virtualkeyboard",
-         "qt6opengl.dll", "qt6network.dll", "qt6svgwidgets")
+         "qt6opengl.dll", "qt6svgwidgets")   # not qt6network: controls/channel.py uses QtNetwork
 a.binaries = [b for b in a.binaries if not any(d in b[0].lower().replace("\\", "/").split("/")[-1]
                                                  for d in _DROP)]
 a.datas = [d for d in a.datas if "/translations/" not in d[0].replace("\\", "/").lower()]

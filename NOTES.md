@@ -866,6 +866,22 @@ User-reported problem games (2026-11-25):
   engine now ends a frame after each `touch_down` / `touch_up` too. Pan Tweaks 0x80
   (anti-stuck, in Fall Buddies' keymap) is implemented as well. Confirmed in Fall Buddies.
 
+## 10z. BlueStacks GLES opcodes 2478-2523 (Minecraft black screen, #26)
+
+BlueStacks' guest `libGLESv2_enc.so` matches our gfxstream opcode numbering up to 2476, then
+diverges: 2477 glCopyImageSubDataEXT, 2478 glGetUCTList, 2479/2480 glCompressedTex(Sub)Image2DCache,
+2488 glGetProgramStateInfoCustom, 2490-2495 *BaseVertex draws, 2497 glBlendBarrier, 2498-2501
+object labels, 2503-2509 indexed enable/blend, 2510-2523 GLES 3.2 calls. The encoders for these are
+hand-written (no checksum; stream vtable +0x50 alloc, +0x60 readback, +0x70 flush). An opcode the
+decoder switch does not know hits `default: return`, which stops that stream for good: the guest
+thread then sits in `bstpgaipc_wait_host` (D state) on its next reply. Minecraft 1.26 sends
+glObjectLabel (2498) at startup, so its render thread hung on a black screen.
+gfxstream-patches/0011 consumes the whole range: indexed enable/blend forwarded to the *iEXT
+entry points, I-variant tex/sampler parameters to the integer ones, replies of the exact size the
+guest reads for the getters (label getters and glGetUCTList answered with zeros), the rest dropped
+and logged once ("gles2: BlueStacks opcode N ... consumed"). Dropped draws (BaseVertex,
+Compressed*Cache) would show as missing geometry/textures; not seen yet.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

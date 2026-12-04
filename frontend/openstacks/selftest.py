@@ -703,7 +703,17 @@ def check_camera_worker() -> None:
         br._busy = [0.0, 0.0]
         br._on_frame(SlowFrame(0.0))
         stuck_ok = bool(gave_up) and "stuck" in gave_up[0] and br._pending == 0
-        pump(0.8)
+        # reopened: frames go to a new worker; the stuck one's late result (it ends 0.5 s
+        # from here) must not touch the new bookkeeping (NOTES 10af.11)
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(1.0))
+        pump(0.75)
+        isolated = br._pending == 1 and not [e for e in events if e[0] == "send"]
+        pump(0.6)
+        stuck_ok = stuck_ok and isolated and br._pending == 0 and \
+            len([e for e in events if e[0] == "send"]) == 1
     finally:
         br._cam = None
         br.stop()
@@ -1192,7 +1202,7 @@ def check_export_tar_stream() -> None:
                ("box/hard", "h", b"/etc/passwd"), ("box/dev", "c", b""),
                ("box/CON" if sys.platform == "win32" else "box/a/b", "d", b""),
                ("box/CON/inner.txt" if sys.platform == "win32" else "box/x", "f", b"x")]
-    stream = tar_bytes(members) + b"\nOST_TAR_END 2\n"
+    stream = tar_bytes(members) + b"\nOST_TAR_END 1 2\n"
 
     class TarAdb:
         def exec_out_stream(self, *cmd):
@@ -1220,6 +1230,212 @@ def check_export_tar_stream() -> None:
         "entries inside folders skipped" in res
     _record(PASS if ok else FAIL, "export over adb, tar stream: hostile members stay out",
             f"copied={got} escaped={escaped} content={content}; {res[-110:]}")
+
+
+def check_export_tar_bounds() -> None:
+    """Export over adb, tar route, bounds and completeness (NOTES 10af.11; the reviewers'
+    PoCs): a GNU sparse member announcing 300 MB is skipped (it would write its claimed size);
+    a stream cut at a header boundary, one without the guest's end marker, junk after the
+    archive and a non-zero tar status without unreadable entries fail instead of reporting
+    success; a non-zero status with unreadable entries counted succeeds; an endless stream
+    stops at the entry cap, a silent one at the stall watchdog, a big one at the free-space
+    bound; an announced 2 GB long-name header is refused before it is read; a mutation fuzz
+    never writes outside the temp folder."""
+    import io
+    import os
+    import random
+    import tarfile
+    import threading
+    from . import transfer
+
+    class Proc:
+        def __init__(self, stdout):
+            self.stdout, self.killed = stdout, threading.Event()
+
+        def kill(self):
+            self.killed.set()
+
+        def wait(self, timeout=None):
+            return 0
+
+    class Endless:
+        """Valid tar headers forever (a skipped name: nothing is written)."""
+        def __init__(self, proc_ref):
+            ti = tarfile.TarInfo("x/CON" if sys.platform == "win32" else "x/a:b")
+            ti.type = tarfile.SYMTYPE
+            self.block = ti.tobuf(tarfile.GNU_FORMAT)
+            self.buf = _tar(["x"], [])[:512]
+            self.sent = 0
+
+        def read(self, n=-1):
+            while len(self.buf) < max(n, 512):
+                self.buf += self.block
+            d, self.buf = self.buf[:n], self.buf[n:]
+            self.sent += len(d)
+            return d
+
+    class Silent:
+        def __init__(self):
+            self.proc = None
+
+        def read(self, n=-1):
+            while not self.proc.killed.wait(0.05):
+                pass
+            return b""
+
+    def run(stdout_or_bytes, name="x"):
+        tmp = Path(tempfile.mkdtemp(prefix="osttb_"))
+        sk: list = []
+        so = io.BufferedReader(io.BytesIO(stdout_or_bytes)) \
+            if isinstance(stdout_or_bytes, bytes) else stdout_or_bytes
+        proc = Proc(so)
+        if isinstance(so, Silent):
+            so.proc = proc
+
+        class A:
+            def exec_out_stream(self, *c):
+                return proc
+        err, files, total = "", [], 0
+        try:
+            transfer._pull_tree_tar(A(), "/sdcard/" + name, tmp, name, sk)
+        except OSError as e:
+            err = str(e)
+        for root, _ds, fs in os.walk(tmp):
+            for f in fs:
+                q = os.path.join(root, f)
+                files.append(os.path.relpath(q, tmp).replace(os.sep, "/"))
+                total += os.path.getsize(q)
+        transfer.rmtree(tmp)
+        return err, sorted(files), total, sk
+
+    def oct12(n):
+        return ("%011o" % n).encode() + b"\0"
+
+    def gnu_sparse(name, realsize, chunk=b"Z" * 512):
+        ti = tarfile.TarInfo(name)
+        ti.type, ti.size = tarfile.GNUTYPE_SPARSE, len(chunk)
+        buf = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+        buf[386:398], buf[398:410] = oct12(realsize - len(chunk)), oct12(len(chunk))
+        buf[482] = 0
+        buf[483:495] = oct12(realsize)
+        buf[148:156] = b"        "
+        buf[148:156] = ("%06o" % sum(buf[:512])).encode() + b"\0 "
+        return bytes(buf[:512]) + chunk
+
+    def long_name_header(size):
+        ti = tarfile.TarInfo("././@LongLink")
+        ti.type, ti.size = tarfile.GNUTYPE_LONGNAME, 0
+        buf = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+        buf[124:136] = oct12(size)
+        buf[148:156] = b"        "
+        buf[148:156] = ("%06o" % sum(buf[:512])).encode() + b"\0 "
+        return bytes(buf[:512])
+
+    end = b"\nOST_TAR_END 0 0\n"
+    bad = []
+    good = _tar(["x"], [("x/a.txt", b"hi")])
+    e, f, _t, _s = run(good + end)
+    if e or f != ["x/a.txt"]:
+        bad.append(f"baseline {e!r} {f}")
+    body = good[:1536]                                     # x/, x/a.txt + data, no end blocks
+    e, f, t, sk = run(body + gnu_sparse("x/bomb", 300 << 20) + b"\0" * 1024 + end)
+    if e or t > 4096 or not any("bomb" in x for x in sk):
+        bad.append(f"sparse bomb: err={e!r} bytes={t}")
+    full = _tar(["x"], [("x/a", b"A" * 1000), ("x/b", b"B" * 1000)])
+    e, f, _t, _s = run(full[:512 * 4])                     # cut at a header boundary
+    if not e:
+        bad.append(f"boundary cut reported success ({f})")
+    e, _f, _t, _s = run(good)                              # complete archive, no end marker
+    if "cut short" not in e:
+        bad.append(f"no end marker: {e!r}")
+    e, _f, _t, _s = run(good + b"\nOST_TAR_END 1 0\n")
+    if "exit status 1" not in e:
+        bad.append(f"tar status 1 without unreadable entries: {e!r}")
+    e, f, _t, sk = run(good + b"\nOST_TAR_END 1 2\n")
+    if e or not any("2 unreadable" in x for x in sk):
+        bad.append(f"tar status 1 with 2 unreadable: {e!r} {sk}")
+    garbage = io.BufferedReader(io.BytesIO(good + b"G" * (5 << 20)))
+    e, _f, _t, _s = run(garbage)
+    if "cut short" not in e or garbage.tell() > (1 << 20):
+        bad.append(f"junk after the archive: {e!r}, read {garbage.tell()} bytes")
+    e, _f, _t, _s = run(body + long_name_header(2 << 30) + b"\0" * 1024 + end)
+    if "long-name header" not in e:
+        bad.append(f"2 GB long name header: {e!r}")
+    old = transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN
+    try:
+        transfer.TAR_MAX_ENTRIES = 2000
+        endless = Endless(None)
+        t0 = time.monotonic()
+        e, _f, _t, _s = run(endless)
+        if "entries" not in e or time.monotonic() - t0 > 20:
+            bad.append(f"endless stream: {e!r}")
+        transfer.TAR_STALL_S = 1.0
+        t0 = time.monotonic()
+        e, _f, _t, _s = run(Silent())
+        took = time.monotonic() - t0
+        if "sent nothing" not in e or took > 5:
+            bad.append(f"silent stream: {e!r} after {took:.1f}s")
+        transfer.TAR_DISK_MARGIN = 1 << 62               # no room at all
+        e, _f, _t, _s = run(good + end)
+        if "free disk space" not in e:
+            bad.append(f"free-space bound: {e!r}")
+    finally:
+        transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN = old
+    # mutation fuzz: whatever the guest sends, nothing lands outside the temp folder
+    random.seed(1)
+    seeds = [_tar(["x", "x/" + "l" * 120], [("x/a", b"A" * 700), ("x/" + "l" * 120 + "/q", b"q")],
+                  fmt) + end for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT,
+                                         tarfile.USTAR_FORMAT)]
+    base = Path(tempfile.mkdtemp(prefix="ostfz_"))
+    outcomes = {"ok": 0, "OSError": 0, "other": 0}
+    try:
+        for _ in range(300):
+            d = bytearray(random.choice(seeds))
+            for _k in range(random.randint(1, 8)):
+                d[random.randrange(len(d))] = random.choice(
+                    [0, 0xff, 0x80, ord("7"), ord("-"), ord(" "), random.randrange(256)])
+            tmp = base / "a" / "b" / "t"
+            tmp.mkdir(parents=True)
+
+            class A:
+                def exec_out_stream(self, *c, _d=bytes(d)):
+                    return Proc(io.BufferedReader(io.BytesIO(_d)))
+            try:
+                transfer._pull_tree_tar(A(), "/sdcard/x", tmp, "x", [])
+                outcomes["ok"] += 1
+            except OSError:
+                outcomes["OSError"] += 1
+            except Exception as ex:                # noqa: BLE001 - a finding
+                outcomes["other"] += 1
+                bad.append(f"fuzz: {type(ex).__name__}: {ex}"[:120])
+            outside = [q for q in base.rglob("*") if not str(q).startswith(str(tmp))
+                       and q not in (base / "a", base / "a" / "b")]
+            if outside:
+                bad.append(f"fuzz wrote outside: {outside[:2]}")
+                break
+            transfer.rmtree(base / "a")
+    finally:
+        transfer.rmtree(base)
+    _record(FAIL if bad else PASS, "export tar stream bounds (sparse bomb, cut, marker, endless, "
+            "silent, free space, long header, fuzz)",
+            "; ".join(bad[:4]) if bad else f"fuzz {outcomes}")
+
+
+def _tar(dirs, files, fmt=None) -> bytes:
+    """A tar archive (selftest): folders, then (name, bytes) files."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=fmt or tarfile.GNU_FORMAT) as tf:
+        for d in dirs:
+            ti = tarfile.TarInfo(d)
+            ti.type = tarfile.DIRTYPE
+            tf.addfile(ti)
+        for name, data in files:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
 
 
 def check_shfl_host_c_test() -> None:
@@ -1730,6 +1946,7 @@ def main() -> int:
     check_export_hostile_names()
     check_export_adb_tree()
     check_export_tar_stream()
+    check_export_tar_bounds()
     check_shfl_host_c_test()
     check_nofile_qtest()
     check_gamepad_native()

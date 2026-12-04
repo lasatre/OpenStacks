@@ -26,6 +26,7 @@ selftest exercises the host-side parts headlessly.
 """
 from __future__ import annotations
 
+import errno
 import mimetypes
 import os
 import posixpath
@@ -474,49 +475,154 @@ def _guest_list(adb: Adb, remote: str) -> tuple[list[bytes], list[bytes], list[b
     return groups[0], groups[1], groups[2], bad
 
 
-class _TailReader:
-    """File-like wrapper keeping the last bytes read: the guest's trailer line after the tar
-    archive may already sit in tarfile's read-ahead."""
+# Bounds of a guest's tar stream (NOTES 10af.11). The guest controls every byte of it.
+TAR_STALL_S = 60.0             # no byte for this long: the adb process is killed
+TAR_MAX_ENTRIES = 500_000      # members per export
+TAR_MAX_HEADER = 1 << 20       # a GNU long name / pax header bigger than this: refused
+TAR_AFTER_MAX = 1 << 16        # bytes read after the archive while looking for the trailer
+TAR_DISK_MARGIN = 256 << 20    # stream bytes allowed = free space on the temp volume - this
+_TAR_END = b"OST_TAR_END "
 
-    def __init__(self, f):
-        self.f, self.tail = f, b""
 
-    def read(self, n=-1):
-        d = self.f.read(n)
+class _TarStream:
+    """The adb process's stdout for tarfile, with bounds: at most `limit` bytes in total
+    (the free space where they land), an inactivity watchdog that kills the process when no
+    byte came for TAR_STALL_S or `cancel` is set (a read then ends with EOF), and the last
+    64 KiB kept: the guest's trailer after the archive may sit in tarfile's read-ahead."""
+
+    def __init__(self, proc, limit: int, cancel=None):
+        import threading
+        self.proc, self.f, self.limit = proc, proc.stdout, limit
+        self.total = 0
+        self.tail = b""
+        self.head = b""                 # bytes read ahead by peek_head(), served first
+        self.why = ""                   # why the stream was cut ("" = it was not)
+        self.cancel = cancel or threading.Event()
+        self._last = time.monotonic()
+        self._done = threading.Event()
+        self._dog = threading.Thread(target=self._watch, daemon=True)
+        self._dog.start()
+
+    def _watch(self) -> None:
+        while not self._done.wait(0.25):
+            if self.cancel.is_set():
+                self.why = "cancelled"
+            elif time.monotonic() - self._last > TAR_STALL_S:
+                self.why = f"the guest sent nothing for {TAR_STALL_S:.0f} s"
+            else:
+                continue
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            return
+
+    def _raw(self, n: int) -> bytes:
+        d = self.f.read(n if n >= 0 else 1 << 16)
+        self._last = time.monotonic()
+        self.total += len(d)
+        if self.total > self.limit:
+            self.why = "more data than there is free disk space"
+            raise OSError(self.why)
         self.tail = (self.tail + d)[-65536:]
         return d
 
+    def peek_head(self, n: int) -> bytes:
+        """At least n bytes (or all there are, at EOF), kept to be read again."""
+        while len(self.head) < n:
+            d = self._raw(n - len(self.head))
+            if not d:
+                break
+            self.head += d
+        return self.head
+
+    def read(self, n: int = -1) -> bytes:
+        if self.head:
+            d, self.head = (self.head, b"") if n < 0 or n >= len(self.head) else \
+                (self.head[:n], self.head[n:])
+            return d
+        return self._raw(n)
+
+    def after_archive(self) -> bytes:
+        """What came after the archive (the trailer), TAR_AFTER_MAX bytes at most."""
+        got, extra = self.tail, 0
+        while True:
+            k = got.rfind(_TAR_END)
+            if k >= 0 and b"\n" in got[k:]:
+                return got                  # the whole trailer line is here
+            if extra >= TAR_AFTER_MAX:
+                return got                  # junk after the archive: stop reading
+            d = self._raw(4096)
+            if not d:
+                return got
+            got += d
+            extra += len(d)
+
+    def close(self) -> None:
+        self._done.set()
+
+
+def _tarinfo_class():
+    """TarInfo whose GNU long-name/long-link and pax headers are size-checked before tarfile
+    reads them into memory (a guest could announce gigabytes)."""
+    import tarfile
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        def _proc_gnulong(self, tf):
+            if self.size > TAR_MAX_HEADER:
+                raise tarfile.ReadError(f"long-name header of {self.size} bytes")
+            return super()._proc_gnulong(tf)
+
+        def _proc_pax(self, tf):
+            if self.size > TAR_MAX_HEADER:
+                raise tarfile.ReadError(f"pax header of {self.size} bytes")
+            return super()._proc_pax(tf)
+    return BoundedTarInfo
+
 
 def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
-                   skipped: list[str]) -> Optional[Path]:
+                   skipped: list[str], cancel=None) -> Optional[Path]:
     """Copy `remote` as one `tar -c` stream over `adb exec-out` and write it out here, member
     by member, never with tar's or adb's own extraction: every path component is checked with
-    host_name_ok, only folders and regular files are created (O_EXCL, inside `tmp`), links and
-    devices are skipped. One adb call for the whole tree, where per-file pulls cost about 30 ms
-    each (NOTES 10af.9). None when the guest has no tar (the caller pulls file by file).
-    Unreadable entries (tar's complaints, counted in a guest temp file) are reported in
-    `skipped` as a count line."""
+    host_name_ok, only folders and plain regular files are created (O_EXCL, inside `tmp`);
+    links, devices and sparse files are skipped. One adb call for the whole tree, where
+    per-file pulls cost about 30 ms each (NOTES 10af.9). None when the guest has no tar (the
+    caller pulls file by file). The guest's shell ends the stream with `OST_TAR_END <tar exit
+    status> <unreadable count>`: without that line the copy is incomplete and fails; a non-zero
+    status is accepted only with unreadable entries counted (tar's "had errors"), which are
+    reported in `skipped`. Bounded (NOTES 10af.11): bytes by the free space of tmp's volume,
+    TAR_MAX_ENTRIES members, TAR_MAX_HEADER per long-name/pax header, a TAR_STALL_S watchdog,
+    `cancel` (threading.Event) to stop it."""
     import shutil as _sh
     import tarfile
-    marker = b"OST_TAR_END "
     r = _q(remote)
     script = ("command -v tar >/dev/null 2>&1 || { printf 'OST_NO_TAR'; exit 0; }; "
               f"R=$(readlink -f {r}) || R={r}; T=/data/local/tmp/.ost_tar.$$; "
-              'cd "$(dirname "$R")" && tar -cf - "$(basename "$R")" 2>$T; '
-              "printf '\\n" + marker.decode() + "%s\\n' \"$(grep -v 'had errors' $T | grep -c .)\"; rm -f $T; true")
-    proc = adb.exec_out_stream("sh", "-c", script)
+              'cd "$(dirname "$R")" && tar -cf - "$(basename "$R")" 2>$T; rc=$?; '
+              "printf '\\n" + _TAR_END.decode() + "%s %s\\n' $rc "
+              "\"$(grep -v 'had errors' $T | grep -c .)\"; rm -f $T; true")
     try:
-        head = proc.stdout.peek(16)[:10] if hasattr(proc.stdout, "peek") else b""
-        if head.startswith(b"OST_NO_TAR"):
+        free = _sh.disk_usage(tmp).free
+    except OSError:
+        free = 0
+    proc = adb.exec_out_stream("sh", "-c", script)
+    st = _TarStream(proc, max(0, free - TAR_DISK_MARGIN), cancel)
+    root_abs = os.path.abspath(tmp)
+    top = tmp / name
+    current = None                      # a file being written (removed if it fails)
+    made_top = False
+    try:
+        if st.peek_head(10).startswith(b"OST_NO_TAR"):
             return None
-        root_abs = os.path.abspath(tmp)
-        top = tmp / name
         first = None
-        made_top = False
-        tail = _TailReader(proc.stdout)   # tarfile reads ahead past the archive's end
-        with tarfile.open(fileobj=tail, mode="r|", encoding="utf-8",
-                          errors="surrogateescape") as tf:
+        n = 0
+        with tarfile.open(fileobj=st, mode="r|", encoding="utf-8", errors="surrogateescape",
+                          tarinfo=_tarinfo_class()) as tf:
             for m in tf:
+                tf.members = []                      # stream mode keeps every header
+                n += 1
+                if n > TAR_MAX_ENTRIES:
+                    raise OSError(f"more than {TAR_MAX_ENTRIES} entries")
                 path = m.name.rstrip("/")
                 while path.startswith("./"):
                     path = path[2:]
@@ -537,46 +643,75 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
                 if not os.path.abspath(dst).startswith(root_abs + os.sep):
                     skipped.append(m.name)
                     continue
+                plain = m.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE) \
+                    and not m.issparse()             # a sparse member writes its claimed size
                 if not rel:                          # the exported entry itself
-                    if m.isdir():
+                    if made_top:
+                        skipped.append(m.name)       # a second root entry
+                    elif m.isdir():
                         os.mkdir(top)
                         made_top = True
-                    elif m.isreg():
+                    elif plain:
+                        current = top
                         with tf.extractfile(m) as src, open(top, "xb") as out:
                             _sh.copyfileobj(src, out, 1 << 20)
+                        current = None
                         made_top = True
-                    else:
+                    elif m.issym() or m.islnk():
                         return None                  # a link the guest's readlink could not
-                    continue                         # resolve (Android 7): find + pull it
+                    else:                            # resolve (Android 7): find + pull it
+                        raise OSError("not a regular file or folder")
+                    continue
                 if not made_top or not dst.parent.is_dir():
                     skipped.append(m.name)           # under a skipped folder
                     continue
                 try:
                     if m.isdir():
                         os.mkdir(dst)
-                    elif m.isreg():
+                    elif plain:
+                        current = dst
                         with tf.extractfile(m) as src, open(dst, "xb") as out:
                             _sh.copyfileobj(src, out, 1 << 20)
+                        current = None
                     else:
-                        skipped.append(m.name)       # link, device, fifo
-                except FileExistsError:              # "A" and "a": one host name
+                        skipped.append(m.name)       # link, device, fifo, sparse
+                except OSError as e:
+                    # one entry: "A" and "a" (FileExistsError, PermissionError on Windows),
+                    # a path Windows cannot hold (EINVAL/ENOENT), ... - not a full disk
+                    if current is not None:
+                        _unlink_quiet(current)
+                        current = None
+                    if st.why or getattr(e, "errno", None) == errno.ENOSPC:
+                        raise
                     skipped.append(m.name)
-        rest = tail.tail + proc.stdout.read()
-        i = rest.rfind(marker)
-        if i >= 0:
-            try:
-                bad = int(rest[i + len(marker):].split()[0])
-            except (ValueError, IndexError):
-                bad = 0
-            if bad:
-                skipped.append(f"{bad} unreadable entr{'y' if bad == 1 else 'ies'} "
-                               "(permission denied)")
+        after = st.after_archive()
+        k = after.rfind(_TAR_END)
+        fields = after[k + len(_TAR_END):].split(b"\n")[0].split() if k >= 0 else []
+        if len(fields) != 2 or not all(f.isdigit() for f in fields):
+            raise OSError(st.why or "the copy was cut short (the guest's end marker is missing)")
+        rc, bad = int(fields[0]), int(fields[1])
+        if bad:
+            skipped.append(f"{bad} unreadable entr{'y' if bad == 1 else 'ies'} "
+                           "(permission denied)")
         if not made_top:
-            raise OSError(f"{remote}: not found, not readable or not a regular file/folder")
+            raise OSError("not found, not readable or not a regular file/folder")
+        if rc != 0 and not bad:
+            raise OSError(f"the guest's tar failed (exit status {rc})")
         return top
     except tarfile.TarError as e:
-        raise OSError(f"{remote}: not found or not readable (tar: {e})") from e
+        if st.why:
+            why = st.why
+        elif _TAR_END in st.tail and not made_top:
+            why = "not found, not readable or not a regular file/folder"   # tar wrote nothing
+        else:
+            why = f"the copy was cut short or damaged (tar: {e})"
+        raise OSError(f"{remote}: {why}") from e
+    except OSError as e:
+        if current is not None:
+            _unlink_quiet(current)
+        raise OSError(f"{remote}: {st.why or e}") from e
     finally:
+        st.close()
         try:
             proc.kill()
         except OSError:
@@ -584,7 +719,15 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
         proc.wait()
 
 
-def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None) -> tuple[Path, list[str]]:
+def _unlink_quiet(path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None,
+              cancel=None) -> tuple[Path, list[str]]:
     """Copy a guest file or folder into `tmp` over adb without ever letting a guest name
     reach a host path unchecked (NOTES 10af.3, 10af.9). `adb pull <folder>` joins the
     guest's child names onto the host path itself: a child named `..\\x` would leave the
@@ -602,7 +745,7 @@ def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None) -> tuple[Path, 
     name = posixpath.basename(remote)
     top = tmp / name
     skipped: list[str] = []
-    got = _pull_tree_tar(adb, remote, tmp, name, skipped)
+    got = _pull_tree_tar(adb, remote, tmp, name, skipped, cancel)
     if got is not None:
         _log_skipped(log, name, skipped)
         return got, skipped
@@ -665,6 +808,17 @@ def _log_skipped(log, name: str, skipped: list[str]) -> None:
         log(f"{name}: ... and {len(skipped) - 20} more skipped")
 
 
+def _export_tmp(dest: Path) -> Path:
+    """A private temp folder for one export, on the destination's volume when possible: the
+    free-space bound of the tar stream then measures the drive the files end up on, and
+    place() is a rename (NOTES 10af.11). Hidden name; removed after each item."""
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=".openstacks-export-", dir=dest))
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix="ost_export_"))
+
+
 def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
                  log: Log = None, read_only: bool = False) -> str:
     """Copy guest files/folders into a host folder, never overwriting (free names). Share
@@ -713,7 +867,7 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
                 except (OSError, AdbError) as e:
                     log(f"{name}: shared folder not used ({e}); using adb")
             if how is None:
-                tmp = Path(tempfile.mkdtemp(prefix="ost_export_"))
+                tmp = _export_tmp(dest)
                 try:
                     src, skipped = pull_tree(adb, r, tmp, log)
                     if not _child_of(src, tmp):

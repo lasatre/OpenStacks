@@ -56,6 +56,10 @@ def human(n: int) -> str:
     return str(n)
 
 
+
+# a drag needs its files before it starts: the fetch is bounded (NOTES 10af.11)
+DRAG_FETCH_MAX_S = 120.0
+
 class _Worker(QThread):
     """Runs queued (label, fn, on_done) jobs one at a time."""
     started_job = Signal(str)
@@ -395,6 +399,14 @@ class FileTransferDialog(QDialog):
         self._submit(f"Downloading {len(remotes)} item(s)", job,
                      lambda msg: self.status.setText(msg))
 
+    def _esc_pressed(self) -> bool:
+        """Esc held while this window is active (the drag fetch's cancel; Windows only, the
+        time bound covers the rest)."""
+        if sys.platform != "win32" or not self.isActiveWindow():
+            return False
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+
     def pull_for_drag(self, remotes: list[str]) -> list[Path]:
         """Synchronous pull into a fresh temp folder (Explorer needs real files)."""
         out = Path(tempfile.mkdtemp(dir=self._tmp))
@@ -407,22 +419,29 @@ class FileTransferDialog(QDialog):
         # the fetch runs in a worker thread while this loop keeps the window painting (a
         # drag needs the files before it starts, so the call itself stays synchronous)
         res: dict = {"skipped": 0, "err": None}
+        import threading
+        cancel = threading.Event()
 
         def fetch():
             try:
                 for r in remotes:             # names inside folders checked (NOTES 10af.3)
-                    _top, skipped = transfer.pull_tree(self.adb, r, out)
+                    if cancel.is_set():
+                        raise OSError("cancelled")
+                    _top, skipped = transfer.pull_tree(self.adb, r, out, cancel=cancel)
                     res["skipped"] += len(skipped)
             except (AdbError, OSError) as e:
                 res["err"] = e
-        import threading
         th = threading.Thread(target=fetch, daemon=True)
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
+        self.status.setText(f"Fetching {len(remotes)} item(s) for drag (Esc cancels; "
+                            "bigger folders: use Download)...")
+        t_end = time.monotonic() + DRAG_FETCH_MAX_S
         try:
             th.start()
             while th.is_alive():
                 QApplication.processEvents()
+                if time.monotonic() > t_end or self._esc_pressed():
+                    cancel.set()          # the tar watchdog kills adb; the thread ends
                 th.join(0.03)
         finally:
             QApplication.restoreOverrideCursor()

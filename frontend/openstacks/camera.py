@@ -382,6 +382,14 @@ class CameraBridge(QObject):
     def _stop_worker(self, wait: bool = True) -> None:
         if self._thread is None:
             return
+        # cut the old worker off first: a reopened camera must not queue frames to it, and
+        # its late `done` must not touch the new worker's bookkeeping (NOTES 10af.11)
+        for sig, slot in ((self._job, self._worker.convert),
+                          (self._worker.done, self._on_converted)):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         self._thread.quit()
         if not wait or not self._thread.wait(3000):
             # a conversion is stuck in the backend: destroying a running QThread aborts the

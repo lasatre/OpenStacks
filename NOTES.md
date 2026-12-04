@@ -1988,6 +1988,45 @@ nulls; one conversion made to hang 3 s -> "could not be converted (stuck for 2 s
 the thread orphaned and finished afterwards, `stop()` returned at once. Selftest
 `check_camera_worker` covers the null fallback and the stuck path with fake frames.
 
+### 10af.11 Review round: bounds of the tar stream, worker cut-off, exit
+
+The extractor kept every path inside its folder; what the guest could still do was size and time:
+- **Sparse members** passed `isreg()` and `extractfile()` wrote their claimed size (a 2.5 KB
+  stream made a 300 MB file). Only REGTYPE/AREGTYPE/CONTTYPE that are not sparse are written now;
+  the rest is skipped.
+- **Completeness.** A stream cut at a header boundary looked like a finished archive and reported
+  success with files missing. The guest's shell now ends the stream with `OST_TAR_END <tar exit
+  status> <unreadable count>`; without that line the item fails ("the copy was cut short"); a
+  non-zero status is accepted only with unreadable entries counted (tar exits 1 after "Permission
+  denied"; checked live on Android13 and Android 7: `1 unreadable entry`).
+- **Bounds** (`_TarStream`): bytes up to the free space of the temp folder's volume minus 256 MiB;
+  the temp folder now sits on the destination's volume (`.openstacks-export-*` inside it, removed
+  after each item, place() is a rename); a watchdog kills the adb process after 60 s without a byte
+  or when `cancel` is set (the read then ends); at most 64 KiB read after the archive while looking
+  for the end marker; `tf.members` cleared per entry and at most 500000 entries; GNU long-name and
+  pax headers above 1 MiB are refused before tarfile reads them (TarInfo subclass); the OST_NO_TAR
+  check reads until 10 bytes or EOF. The drag-out fetch can be cancelled (Esc on Windows) and stops
+  after 120 s.
+- **Per-entry errors** (a case collision is PermissionError on Windows, a path Windows cannot hold
+  is EINVAL/ENOENT) skip that entry and delete a partial file; a full disk or a cut stream fails the
+  item.
+
+Also: before a stuck camera worker is orphaned, `_job` and its `done` are disconnected, so a
+reopened camera never queues frames to it and its late result cannot touch the new worker's count
+(the selftest fails without this). Closing the manager joins its parallel shutdowns for
+`SHUTDOWN_ALL_WAIT` (47 s, from the sync/quit/exit constants), then kills any QEMU it launched that
+is still there. `qemu_device_props` returns "" when the probe exits non-zero (an error text is not
+an answer).
+
+**Tests.** New selftest `check_export_tar_bounds` (from the reviewers' PoCs): sparse bomb skipped
+(2 bytes written), boundary cut and missing marker fail, junk after the archive fails after < 1 MiB
+read, status 1 fails without and succeeds with unreadable entries, an endless stream stops at the
+entry cap, a silent one at the watchdog (1 s in the test), the free-space bound, a 2 GB long-name
+header refused, a 300-case mutation fuzz with end markers (198 ok, 102 OSError, nothing else, nothing
+outside). The PoC scripts with the new marker: traversal, links, case collision, duplicate root,
+long paths all contained; truncations and the sparse bomb as above. Live: 500 files from Android13
+in 0.3 s, identical; hostile folder on Android13 and Android 7 as in 10af.9.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

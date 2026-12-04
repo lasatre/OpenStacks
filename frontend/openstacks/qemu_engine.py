@@ -282,8 +282,9 @@ def qemu_device_props(qemu_path: str, dev: str, timeout: float = 30.0) -> str:
         out = (proc.stdout or "") + (proc.stderr or "")
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    if proc.returncode == 0 and out.strip():
-        _DEVICE_PROPS[key] = out
+    if proc.returncode != 0 or not out.strip():
+        return ""        # an error text is not an answer ("no tokenfile" etc., NOTES 10af.11)
+    _DEVICE_PROPS[key] = out
     return out
 
 
@@ -320,6 +321,10 @@ SHUTDOWN_EXIT_WAIT = 5.0
 SYNC_REACH_TIMEOUT = 4.0     # adb connect + get-state: an unreachable guest is skipped fast
 SYNC_FLUSH_TIMEOUT = 20.0    # `shell sync` of a reachable guest (its flush must finish)
 QUIT_TRIES = 3               # `quit` attempts, 1 s apart, before waiting for the exit
+# worst case of one shutdown(): reach + flush, the monitor lock, the quit tries, the exit
+# wait, the kill (the manager's exit joins its parallel shutdowns for this long)
+SHUTDOWN_ALL_WAIT = (SYNC_REACH_TIMEOUT + SYNC_FLUSH_TIMEOUT + 6.0 + QUIT_TRIES * 3.0
+                     + SHUTDOWN_EXIT_WAIT + 3.0)
 
 
 def hmp_many(port: int, commands: list[str], timeout: float = 3.0) -> list[str]:

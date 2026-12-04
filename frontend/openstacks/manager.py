@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -889,8 +890,18 @@ def _shutdown_all(store: Store) -> None:
     threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in store.instances()]
     for t in threads:
         t.start()
+    from .qemu_engine import SHUTDOWN_ALL_WAIT
+    t_end = time.monotonic() + SHUTDOWN_ALL_WAIT        # all in parallel: one budget
     for t in threads:
-        t.join(40)                             # sync bound + quit + kill wait, with margin
+        t.join(max(0.0, t_end - time.monotonic()))
+    # still there (a hung adb or monitor): QEMUs this process launched are killed rather
+    # than left running without a front-end (NOTES 10af.11)
+    for obj in list(qemu_engine.instances.values()):
+        try:
+            if obj.is_running():
+                obj.proc.kill()
+        except OSError:
+            pass
 
 
 def main() -> None:

@@ -600,25 +600,45 @@ static void pga_con_tick(void *opaque)
         }
         uint8_t *dst = surface_data(ds);
         int stride = surface_stride(ds);
-        for (int y = 0; y < ch; y++) {
-            uint8_t *dp = dst + (size_t)y * stride;
-            for (int x = 0; x < cw; x++, dp += 4) {
-                /* console pixel (x, y) -> panel pixel (px, py): the inverse of the turn,
-                 * the same map gr_view_to_panel applies to pointer coordinates */
-                int px, py;
-                switch (o) {
-                case 1:  px = w - 1 - y; py = x;         break;
-                case 2:  px = w - 1 - x; py = h - 1 - y; break;
-                case 3:  px = y;         py = h - 1 - x; break;
-                default: px = x;         py = y;         break;
+        /* console pixel (x, y) -> panel pixel (px, py): the inverse of the turn, the same map
+         * gr_view_to_panel applies to pointer coordinates. The rotation is chosen once, outside
+         * the pixel loops; 1 and 3 read the panel column-wise, so they go in tiles. */
+        #define PGA_PX(dp, sp) do { (dp)[0] = (sp)[2]; (dp)[1] = (sp)[1]; \
+                                    (dp)[2] = (sp)[0]; (dp)[3] = 0xff; } while (0)
+        if (o == 0 || o == 2) {
+            for (int y = 0; y < ch; y++) {
+                uint8_t *dp = dst + (size_t)y * stride;
+                if (o == 0) {
+                    const uint8_t *sp = src + (size_t)y * w * 4;
+                    for (int x = 0; x < cw; x++, dp += 4, sp += 4) {
+                        PGA_PX(dp, sp);
+                    }
+                } else {
+                    const uint8_t *sp = src + ((size_t)(h - 1 - y) * w + (w - 1)) * 4;
+                    for (int x = 0; x < cw; x++, dp += 4, sp -= 4) {
+                        PGA_PX(dp, sp);
+                    }
                 }
-                const uint8_t *sp = src + ((size_t)py * w + px) * 4;
-                dp[0] = sp[2];
-                dp[1] = sp[1];
-                dp[2] = sp[0];
-                dp[3] = 0xff;
+            }
+        } else {
+            const int T = 32;
+            for (int ty = 0; ty < ch; ty += T) {
+                int ye = ty + T < ch ? ty + T : ch;
+                for (int tx = 0; tx < cw; tx += T) {
+                    int xe = tx + T < cw ? tx + T : cw;
+                    for (int y = ty; y < ye; y++) {
+                        uint8_t *dp = dst + (size_t)y * stride + (size_t)tx * 4;
+                        for (int x = tx; x < xe; x++, dp += 4) {
+                            int px = (o == 1) ? w - 1 - y : y;
+                            int py = (o == 1) ? x : h - 1 - x;
+                            const uint8_t *sp = src + ((size_t)py * w + px) * 4;
+                            PGA_PX(dp, sp);
+                        }
+                    }
+                }
             }
         }
+        #undef PGA_PX
         s->con_seq = seq;
         s->con_orient = o;
         qemu_console_update_full(s->con);

@@ -47,6 +47,9 @@
 #include "qemu/main-loop.h"
 #include "qemu/aio.h"
 #include "ui/input.h"
+#include "hw/input/ps2.h"
+#include "qom/object.h"
+#include "qemu/timer.h"
 #ifdef _WIN32
 #include <ole2.h>          /* IDropTarget: files dragged onto the native screen */
 /* windows.h comes in via qemu/osdep.h on win32 */
@@ -2806,12 +2809,16 @@ typedef struct GrInputEv {
                                         4 = wheel (qnum = delta, 120 a notch, + = up;
                                             down = OST_WHEEL_* modifiers),
                                         5 = relative motion while locked (x, y),
-                                        6 = focus (down), 7 = orientation (down) */
+                                        6 = focus (down), 7 = orientation (down),
+                                        8 = a controls line to send (line, g_free'd) */
     int x, y, down;                  /* pointer: 0..0x7fff panel, button 1/0,
                                         -1 = move while held, -2 = hover move */
     int vx, vy;                      /* the same point in view coordinates (0..0x7fff) */
     int qnum;                        /* key: QEMU key number / Linux evdev code */
+    char *line;                      /* kind 8 */
 } GrInputEv;
+
+static void gx_imgd_bh(void *opaque);
 
 /* Game controls routing (docs/keymapping_plan.md): a key or button whose press went
  * to the front-end's key mapping engine sends its release there too, whatever the
@@ -2960,6 +2967,9 @@ static void gr_input_handle(GrInputEv *e)
     case 7:
         ost_input_printf("O %d", e->down);
         break;
+    case 8:
+        gx_imgd_bh(e->line);               /* sends it and frees it */
+        break;
     }
     g_free(e);
 }
@@ -2974,17 +2984,55 @@ static GMutex g_inMutex;
 static GQueue g_inQueue = G_QUEUE_INIT;
 static bool g_inScheduled;
 
+/* The guest's PS/2 keyboard has a 16 byte output queue (hw/input/ps2.c PS2_QUEUE_SIZE) and
+ * ps2_queue() drops silently when it is full. A pass of this drain runs under the BQL, so
+ * the vCPU cannot read port 0x60 meanwhile: more than 16 key bytes in one pass lost the tail
+ * of a fast burst (typed text cut short, and a lost key-up left the key auto-repeating). Key
+ * events therefore wait, in order with everything else, while the queue holds more than
+ * GR_PS2_HIGH bytes, and the drain goes on from a 1 ms timer. */
+#define GR_PS2_HIGH 8
+static QEMUTimer *g_inTimer;
+static PS2KbdState *g_ps2kbd;
+
+static bool gr_ps2_busy(void)
+{
+    if (!g_ps2kbd) {
+        g_ps2kbd = (PS2KbdState *)object_resolve_path_type("", TYPE_PS2_KBD_DEVICE, NULL);
+    }
+    return g_ps2kbd && PS2_DEVICE(g_ps2kbd)->queue.count > GR_PS2_HIGH;
+}
+
 static void gr_input_drain(void *opaque)
 {
+    /* one pass handles at most what was queued when it began (the main loop gets a turn) */
+    g_mutex_lock(&g_inMutex);
+    guint budget = g_queue_get_length(&g_inQueue);
+    g_mutex_unlock(&g_inMutex);
+
     for (;;) {
         g_mutex_lock(&g_inMutex);
-        GrInputEv *e = g_queue_pop_head(&g_inQueue);
+        GrInputEv *e = g_queue_peek_head(&g_inQueue);
         if (!e) {
             g_inScheduled = false;
             g_mutex_unlock(&g_inMutex);
             return;
         }
+        if (!budget) {                           /* more arrived meanwhile: next pass */
+            g_mutex_unlock(&g_inMutex);
+            aio_bh_schedule_oneshot(qemu_get_aio_context(), gr_input_drain, NULL);
+            return;
+        }
+        if ((e->kind == 1 || e->kind == 2) && gr_ps2_busy()) {
+            g_mutex_unlock(&g_inMutex);          /* the guest has not read its keys yet */
+            if (!g_inTimer) {
+                g_inTimer = timer_new_ms(QEMU_CLOCK_REALTIME, gr_input_drain, NULL);
+            }
+            timer_mod(g_inTimer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+            return;
+        }
+        g_queue_pop_head(&g_inQueue);
         g_mutex_unlock(&g_inMutex);
+        budget--;
         gr_input_handle(e);
     }
 }
@@ -3799,7 +3847,8 @@ static void gx_imgd_report(void *user, uint32_t gen, const int32_t *idx, int n)
     for (int i = 0; i < n; i++) {
         g_string_append_printf(l, " %d", idx[i]);
     }
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), gx_imgd_bh, g_string_free(l, false));
+    GrInputEv ev = { .kind = 8, .line = g_string_free(l, false) };
+    gr_input_post(ev);                   /* in order with the input events */
 }
 
 /* The controls front-end's image list (bst_vmsg "I" lines, after the "I"):
@@ -4124,7 +4173,7 @@ static bool gx_init_host(void)
     if (g_readback) gx.set_frame_cb(gx_frame, NULL);
     g.ready = true;
     if (gx.imgd_begin) {                 /* image lists sent before now were refused */
-        aio_bh_schedule_oneshot(qemu_get_aio_context(), gx_imgd_bh, g_strdup("I r"));
+        gr_input_post((GrInputEv){ .kind = 8, .line = g_strdup("I r") });
     }
     grd_kick_layout();
     gr_log("READY: gfxstream backend (%s, %dx%d, guest API %d, readback %s)", path,

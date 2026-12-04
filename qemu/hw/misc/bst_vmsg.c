@@ -1062,7 +1062,8 @@ unsigned ost_input_buttons(void)
  * queue is empty; once in flight it is written like the rest, control lines queue behind it
  * and its bytes don't count against VMSG_OUTQ_MAX. A stalled front-end loses control lines
  * past VMSG_OUTQ_MAX rather than stalling QEMU. Every caller holds the BQL (MMIO handlers,
- * chardev callbacks, gr_render posts its input events with aio_bh_schedule_oneshot). */
+ * chardev callbacks; gr_render's input events and image-detection lines arrive through its
+ * ordered queue, drained by one main-loop bottom half or timer). */
 static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque);
 
 static bool ost_out_flush(BstVmsgState *s)

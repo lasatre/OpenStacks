@@ -53,7 +53,7 @@ class HomeRotation:
         return pkg in self.launchers
 
     def on_home_package(self, pkg: str) -> None:
-        if pkg and pkg != "ch.deletescape.lawnchair":
+        if pkg and pkg not in ("ch.deletescape.lawnchair", "android"):   # "android" = ResolverActivity
             self.launchers.add(pkg)
 
     def on_poll(self, pkg: str, rot: int) -> None:

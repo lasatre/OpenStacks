@@ -191,6 +191,45 @@ def qemu_device_map(qemu_path: str, timeout: float = 30.0) -> dict[str, str]:
 
 MIC_DEV = "/machine/peripheral/bstaudio0"
 
+# Shared folder (vmmdev VBoxSharedFolders service, NOTES 10ab): one share, under the name
+# BlueStacks uses, so the image's own mountsf mounts it at /mnt/windows/BstSharedFolder.
+SHARE_NAME = "BstSharedFolder"
+GUEST_SHARE_PATH = "/mnt/windows/" + SHARE_NAME
+
+
+def shared_folder_for(inst: Instance) -> str | None:
+    """The host folder to attach for this instance: the setting, if it is an existing
+    directory right now (a removable drive may be unplugged); else None."""
+    p = (getattr(inst, "shared_folder", "") or "").strip()
+    if not p:
+        return None
+    try:
+        return os.path.abspath(p) if Path(p).is_dir() else None
+    except OSError:
+        return None
+
+
+def qemu_opt_escape(value: str) -> str:
+    """A value inside a QEMU -device option list: commas are doubled."""
+    return value.replace(",", ",,")
+
+
+_DEVICE_PROPS: dict[tuple[str, str], str] = {}
+
+
+def qemu_device_props(qemu_path: str, dev: str, timeout: float = 30.0) -> str:
+    """`qemu -device <dev>,help` output (cached); "" on failure."""
+    key = (qemu_path, dev)
+    if key not in _DEVICE_PROPS:
+        try:
+            proc = subprocess.run([qemu_path, "-device", f"{dev},help"], capture_output=True,
+                                  text=True, errors="replace", timeout=timeout,
+                                  creationflags=NO_WINDOW)
+            _DEVICE_PROPS[key] = (proc.stdout or "") + (proc.stderr or "")
+        except (OSError, subprocess.TimeoutExpired):
+            _DEVICE_PROPS[key] = ""
+    return _DEVICE_PROPS[key]
+
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -304,6 +343,12 @@ class QemuEngine:
         argv += ["-nic", f"user,model=virtio-net-pci,mac={guest_mac(inst.name)},"
                          f"hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555"]
 
+        # shared folder: attached only when the folder exists now (NOTES 10ab)
+        share = shared_folder_for(inst)
+        if (getattr(inst, "shared_folder", "") or "").strip() and share is None:
+            warnings.append(f"shared folder {inst.shared_folder!r} not found (drive unplugged?): "
+                            "not attached this time")
+
         # bst* paravirt devices, with stock-QEMU fallback. Device options match
         # the proven shapes: bstpgaipc gets gr=on when inst.pgaipc_gr, and
         # hvmem pins ram_size_mib (boot_bst_grbridge.cmd: 512).
@@ -361,6 +406,13 @@ class QemuEngine:
                 # (backend none = no sound server: nothing to record from, mic stays off so
                 # the indicator never claims the host microphone is in use)
                 opts += ",mic=on" if self.mic_effective(inst) else ",mic=off"
+            if dev == "vbox-vmmdev" and share:
+                if "sf0-path" in qemu_device_props(qemu, dev) or not supported:
+                    opts += (f",sf0-name={SHARE_NAME},sf0-path={qemu_opt_escape(share)}"
+                             f",sf0-ro={'on' if inst.shared_folder_ro else 'off'}")
+                else:
+                    warnings.append("this QEMU build has no shared-folder support "
+                                    "(vbox-vmmdev sf0-path): shared folder not attached")
             argv += ["-device", f"{dev}{opts}"]
 
         # Debug-boot behaviour of the proven shells: freeze the console at a
@@ -392,6 +444,10 @@ class QemuEngine:
         if inst.magisk:
             # Magisk root: BlueStacks' own setuid su must not hand out silent root
             ov["enable_root_access"] = "0"
+        # the guest's mountsf mounts exactly the shares listed here: only ours, and none
+        # when no folder is attached (a value forwarded from bluestacks.conf would make it
+        # try Documents/Pictures/InputMapper, which this host does not serve)
+        ov["shared_folders"] = SHARE_NAME if shared_folder_for(inst) else ""
         path = self.serial_log_path(inst).with_name(f"{inst.name}.bst.props")
         path.parent.mkdir(parents=True, exist_ok=True)
         ov.setdefault("instance", inst.image)

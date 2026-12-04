@@ -60,6 +60,12 @@ brackets). Move an item to NOTES when it lands.
   retry and the 400 MB download. The exports and struct layout must stay ABI-compatible with
   the header. Low priority while the workaround holds.
 
+- **Linux: renderer crash on a first boot** - in WSL (Mesa llvmpipe), QEMU once died with a
+  heap error in a gfxstream render thread (`blitFromReadBufferToTextureFlipped` -> llvmpipe
+  `free`) while a freshly created Pie64 instance went through its first boot (NOTES 10ab,
+  `linux_nonasan_crash_bt.txt`). The ASan build did not reproduce it. Watch for it on real
+  Linux desktops.
+
 ## Performance
 - **Full host CPU model** - SSE4, AVX/AVX2, FMA, BMI, F16C and MOVBE are exposed on a qemu64
   base. `-cpu host` (AVX-512 etc.) is untested since the CPUID 0xD fix [10p].
@@ -81,9 +87,18 @@ brackets). Move an item to NOTES when it lands.
   libhostcall_jni and answer them explicitly [10o, 10t].
 - **gcal host->guest calls** - the channel is parked, so nothing sends BlueStacks host
   commands (open URL, install from host, etc.) [10n].
-- **Live shared folder** - files move over adb (Files window, drag & drop) [10s]. A mounted
-  host folder needs the VBoxSharedFolders HGCM service in vmmdev; vboxsf.ko already loads
-  and only stubs answer.
+- **Shared folder gaps** - the share works (one folder at `/mnt/windows/BstSharedFolder`,
+  Import/Export through it, NOTES 10ab). Open: host links (junctions, symlinks) are listed but
+  never followed, so `ls` shows "Protocol error" for them; following links whose target stays
+  inside the share (Windows: final-path check on the link itself; Linux: `openat2`
+  RESOLVE_BENEATH) and a share-relative READLINK would fix it. chmod is ignored. A read-only
+  share is still mounted "rw" by mountsf (writes fail per call with EROFS); answering the first
+  rw mount attempt with an error would make mountsf retry ro. One share only (BlueStacks also
+  offers Documents/Pictures read-only). Removing a drive while it is mounted and Android 11 are
+  untested. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
+- **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
+  which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
+  files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
 - **Shared clipboard** - copy/paste between the host and the guest doesn't work. The VNC
   console already parses ServerCutText / extended clipboard; the native display has no

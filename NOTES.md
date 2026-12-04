@@ -1010,6 +1010,134 @@ the images; Google app voice search is what was tested); no host input device ch
 volume property; Windows' own microphone privacy setting for desktop apps still applies (a
 denied app gets silence from dsound or, with the patch, a failed open and silence from us).
 
+## 10ab. Shared folder (vboxsf / VBoxSharedFolders) and Import/Export (#15 step 3)
+
+Spec: `docs/re/storage_spec.md` (guest side, wire formats, decisions; "[built]" marks what was
+implemented and where it differs from the plan).
+
+**What the image does.** Every image loads VirtualBox 6.1.36's `vboxsf.ko`; vold sets
+`bst.config.mountsf=1`, init runs `/system/bin/mountsf`, which mounts each name listed in
+`bst.shared_folders` at `/mnt/windows/<name>` with `mountvsf` (uid system, gid sdcard_rw,
+0777) and drops a `.nomedia`. Until now vmmdev answered the service with stubs, so every
+mount failed (`vboxsf: could not stat root of share: -2`).
+
+**Device.** `vmmdev.c` reports host version 6.1.36r152435 with features 0xF (page lists,
+embedded buffers, contiguous page lists, no-bounce lists) and serves HGCM through one buffer
+accessor: the request is snapshotted into host memory and parsed from there; embedded data,
+page-list descriptors and page counts are bounds-checked against the request; buffers are
+capped at 16 MiB; only guest RAM is ever read or written (`address_space_translate` + RAM
+check per page). Guest properties moved onto the accessor in the same change: with feature
+bit 0 the boot-time ENUM arrives as page lists (`parm[0] pagelist cb=34`) and is answered as
+before. Clients live in a table (64), are freed on disconnect and on device reset.
+`vmmdev_shfl.c.inc` is the service, `vmmdev_shfl_host.c.inc` the host file layer (plain C,
+Windows and POSIX). Shares are device properties `sfN-name/sfN-path/sfN-ro` (4 slots, the
+front-end uses slot 0). Functions: QUERY_FEATURES (1 = WRITE_UPDATES_OFFSET, last function 24),
+SET_UTF8, SET_SYMLINKS, MAP/UNMAP (UNMAP of the last mapping closes that root's host handles,
+so a removable drive is not kept busy), CREATE (lookup, open, create, mkdir, VBox's
+result-code semantics), CLOSE, READ, WRITE (append writes at EOF, new offset returned), LIST,
+INFORMATION (get file / volume, set times, set size), REMOVE, RENAME (replace or not), FLUSH,
+SET_FILE_SIZE; SYMLINK answers WRITE_PROTECT (guest: EPERM), READLINK NOT_SUPPORTED, the rest
+NOT_IMPLEMENTED. QOM `vmmdev0.shfl-stats` reports calls, errors, bytes and the slowest
+READ/WRITE.
+
+**Confinement.** Guest paths are validated (UTF-8, no NUL, no `..`, <= 4095 bytes, components
+<= 255, on Windows also no `\ : * ? " < > |`, control characters, trailing dot/space, device
+names). Windows: the parent is opened by path and its `GetFinalPathNameByHandleW` must be
+under the root's final path; the last component is never followed (`OPEN_REPARSE_POINT`,
+`CREATE_NEW`, truncation through the handle). Linux: the parent is walked with
+`O_PATH|O_NOFOLLOW` (any symlink in the path refused), the last component via `*at()` with
+NOFOLLOW; FIFOs/devices are never opened. Host links are listed as symlinks but can't be
+followed. Read-only shares refuse every modifying call (VERR_WRITE_PROTECT: EROFS).
+
+**No BQL stall.** Calls complete synchronously in the port write (phase 1), but the I/O port
+is `memory_region_enable_lockless_io` with a device mutex: WHPX/KVM handle port exits without
+the BQL, so a slow host operation blocks only the issuing vCPU. Found with the USB stick, whose
+4 KiB writes sometimes take 1.4 s: with the BQL held, QEMU's main loop (display, audio, network,
+monitor) froze up to 1422 ms during a 1 GiB copy; lockless, monitor round trips stayed <= 2 ms
+during the same copy.
+
+**Front-end.** Instance keys `shared_folder` (default "" = off) and `shared_folder_ro`. The
+engine attaches the folder only if it exists at launch (else a warning "not found (drive
+unplugged?)"), doubles commas for QEMU, and overrides `bst.shared_folders` to `BstSharedFolder`
+or empty, so mountsf no longer tries Documents/Pictures/InputMapper. Settings dialog row
+"Shared folder" (Browse, Off, Read-only, the Android path); takes effect at the next start.
+`transfer.py` moves files through the share with adb as the fallback: Import (new rail button,
+Ctrl+Shift+I, and files dropped on the player) stages files in `<share>/Bst-<ms>/` (hard link,
+else copy), the guest copies them to Pictures/OpenStacks, Movies/OpenStacks, Music or
+Download, then a media scan; the staging folder is checked from the guest first (a share
+changed while running, or missing, falls back to adb) and always removed. Export (Files
+window "Download...") copies in the guest into the share and moves the files on the host
+(never overwriting: `name (2).ext`); a read-only share goes straight to adb. The Files window's
+upload uses the share too and lists "Shared folder" in Go to.
+
+**gcall 0x3f5/0x3f6.** BlueStacks' Import/Export goes to `com.bluestacks.filemanager` (Media
+Manager), which is not in our images (Android 13 has only BstCommandProcessor and
+bluestacks.settings), so these gcalls would reach nothing. Not implemented; the front-end does
+the guest step over adb instead.
+
+**USB (step 3.3, record only).** No image kernel has USB core, a host controller driver or
+usb-storage (Nougat 4.9.95, Pie/Rvc 4.19.195, Tiramisu 5.15.119; no `/sys/bus/usb` on Android
+13); the modules are `modversions`-checked, so building usbcore/xhci/usb-storage needs
+BlueStacks' exact kernel config. USB passthrough is not viable; vold's fstab would auto-mount
+`usb*` and `sr*` devices if they existed (an emulated CD-ROM on Pie/Rvc/Tiramisu is untested).
+Table in the spec, section 6.
+
+**Evidence** (`work/evidence/storage/`):
+- Mounts: `a13_mount.txt` (Android 13, share = `D:\`, the exFAT USB stick: `BstSharedFolder
+  -> 1`, `g_fHostFeatures=0xf g_fSfFeatures=0x1 g_uSfLastFunction=24`), `pie_mount.txt`
+  (Android 9, NTFS folder), `nougat.txt` (Android 7.1.2: mounts; SELinux is *Permissive* on our
+  boot, files are `unlabeled`, shell and root read/write, no AVC denials).
+- Round trips with sha256: `a13_functional.txt`, `pie_functional.txt` (unicode names incl.
+  CJK/emoji/Greek, trees, both directions, rename/delete/mkdir from both sides, append,
+  truncate, `touch -d`, statfs).
+- 1 GiB: Android 13 / USB stick: guest reads 4 KiB-per-call (toybox) at ~390 MB/s warm, `dd`
+  8 MiB calls 4.2 GB/s warm and 109 MB/s cold (slowest READ 79 ms); guest writes 11 MB/s with
+  4 KiB calls, 40 MB/s with `dd bs=8M` (the stick's limit) (`a13_big_*.txt`). Android 9 / SSD:
+  guest to host 1 GiB in 3.0 s, host to guest `cp` into /sdcard 18.3 s (sdcardfs), `dd` 4.9 GB/s
+  warm (`pie_big.txt`). All checksums match.
+- Read-only: `pie_readonly.txt` (12 write paths all EROFS/EPERM, host files unchanged).
+- Escapes: `pie_probe.txt` - `qemu/tests/shfl_probe.c`, a static guest program sending raw
+  HGCM requests through `/dev/vboxguest` as root: `..` in every position, drive letters,
+  backslashes, UNC, ADS, device names, bad UTF-8, embedded NUL, malformed SHFLSTRINGs all
+  VERR_INVALID_NAME/INVALID_PARAMETER; lookup/open/opendir/create/rename/remove through a
+  junction and a file symlink pointing outside all VERR_ACCESS_DENIED (the links themselves
+  stat as symlinks); `/Windows/win.ini`, `/etc/passwd` resolve inside the share (not found);
+  bogus handles, unmapped roots, a stale handle, huge offsets rejected; nothing outside
+  changed. `pie_escape.txt`: the same through the guest VFS (`..` above the mount is resolved
+  by the guest itself and stays in the guest's own tree).
+- Host layer unit test: `qemu/tests/shfl_host_test.c`, 85 checks on Windows (incl. a 200 000
+  path fuzz, junction and file-symlink escapes, read-only shares) and 83 on Linux (WSL, ASan +
+  UBSan, symlinks, FIFO); also run by `selftest` when gcc is around.
+- Import/Export: `import_export.txt`, `pie_import.txt` (MediaStore rows under bucket
+  OpenStacks, `content query`), `pie_picker.png` / `a13_picker.png` (Android's file picker
+  shows the imports), `gui_player_after_drop.png` (the real player with the new rail button;
+  a file dropped on it was imported through the share, Activity log lines in the text).
+- Regression: `regression_android13.txt`, `regression_pie64.txt` (guest props still served,
+  boot completes, only `bst.shared_folders` differs in `/data/.bstconf.prop`, bstaudio
+  realized and AudioFlinger output up; no sound was played), `before_*` files from the
+  pre-change boot.
+- `ui_settings_shared_folder.png` (settings dialog).
+- Linux host: `linux_host_live.txt` - a throwaway Pie64 instance (fresh data disk) booted in
+  the OpenStacksDev WSL distro with KVM and the Linux QEMU build, share on ext4 with symlinks
+  pointing outside, one inside and a FIFO: mounts, unicode round trip, rename/append/truncate/
+  `touch -d`, 1 GiB both ways with matching sha256, symlinks listed but refused (EPROTO), the
+  FIFO refused without hanging (EPERM), `ln -s` EPERM, nothing outside changed. The first run
+  (normal build) crashed in the gfxstream renderer thread during the first boot (`free()` in
+  Mesa llvmpipe, `linux_nonasan_crash_bt.txt`, no vmmdev frame); the same workload on the ASan
+  build of the same sources ran clean (no AddressSanitizer errors). The raw-HGCM probe was not
+  run there (that instance had no su).
+
+**Not verified.** Removing a drive while mounted (removing its letter needs admin here; host layer:
+a missing root gives PATH_NOT_FOUND, the guest ENOENT). Android 11 (same module and protocol as
+Pie, not booted). Apps other than the system file picker reading `/mnt/windows` directly.
+
+**Gotchas.** mountsf mounts `BstSharedFolder` read/write even for a read-only share (it only
+retries `ro` when the rw mount fails): writes fail with EROFS per call. vboxsf's readlink turns
+any failure into EPROTO, so `ls` prints "Protocol error" for host links. toybox `cp`/`sha256sum`
+move 4 KiB per HGCM call (no guest page cache for regular reads); `dd bs=8M` gives 8 MiB calls.
+Pie's toybox `dd` wants `bs=8388608`, not `8M`. A guest program needs `cbOut = 28` for the
+HGCM_CONNECT ioctl and `cbOut == cbIn` for calls.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

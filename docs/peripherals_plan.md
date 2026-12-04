@@ -18,7 +18,7 @@ paravirtual devices, and passthrough takes the device away from the host.
 | camera | BlueStacks camera HAL; HD-Player captures with Qt Multimedia (`QCamera`, `QMediaCaptureSession`, "Multiple cameras detected") | none |
 | keyboard / mouse / touch | `bstinput` over bstvmsg (`inpOnReceive` types 0 kbd, 1 IME, 2 touch, 5 multi-touch) | done |
 | gamepad (as a gamepad) | `bstinput` type 3 "gamepad"; gcall 0x401 `SetGamepadState` | none. Host pads only drive game controls (touch), through SDL2 in the controls engine |
-| files / storage | vboxsf.ko (VirtualBox shared folders); gcall 0x3f5 `ImportFiles` / 0x3f6 `ExportFiles` | adb push/pull (Files window, drag and drop); vmmdev answers the shared-folder service with stubs |
+| files / storage | vboxsf.ko (VirtualBox shared folders); gcall 0x3f5 `ImportFiles` / 0x3f6 `ExportFiles` | shared folder at `/mnt/windows/BstSharedFolder` (vmmdev VBoxSharedFolders service); Import/Export through it, adb as the fallback (NOTES 10ab) |
 | clipboard | gcall 0x3f9 `SetClipboardText` (host -> guest); the guest -> host direction is still to find | none (BACKLOG) |
 
 ## Plan, in order of value
@@ -58,6 +58,17 @@ mappings.
    BlueStacks gamepad controls (no double input).
 
 ### 3. Files and USB storage
+**Landed (branch peripherals-storage, NOTES 10ab, spec `docs/re/storage_spec.md`):** items 1
+and 2. vmmdev serves VBoxSharedFolders (host 6.1.36, page lists, path confinement, read-only
+shares, no BQL stall); a per-instance "Shared folder" (any folder or drive, off by default,
+read-only option) mounts at `/mnt/windows/BstSharedFolder` on Android 7, 9 and 13. "Import
+files" (rail button, drag and drop) lands pictures/videos in the gallery and the rest in
+Download, through the share or over adb; Export goes through the share too. BlueStacks' gcall
+0x3f5/0x3f6 were not wired: their receiver (Media Manager) is not in our images. Item 3: the
+image kernels have no USB stack at all (no usbcore, HCD or usb-storage), so passthrough is off
+the table (spec section 6). Linux host: live-tested in WSL with KVM. Not verified: Android 11, removing a drive while mounted. The
+original plan text follows.
+
 "USB disk" really means getting files from host storage into Android.
 1. **Shared folder (recommended):** implement the VBoxSharedFolders HGCM service in our
    vmmdev. The images already load vboxsf.ko, which is BlueStacks' "Media folder". Expose a

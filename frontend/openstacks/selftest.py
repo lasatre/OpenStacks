@@ -282,6 +282,94 @@ def check_microphone_worker() -> None:
             f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
 
 
+def check_shared_folder_argv(store: Store | None = None) -> None:
+    """Shared folder setting -> vbox-vmmdev sf0-* options (commas doubled) and the
+    bst.shared_folders prop: only BstSharedFolder when attached, empty otherwise (also when
+    the folder is missing, e.g. an unplugged drive)."""
+    from dataclasses import replace
+    store = store or Store()
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
+    if src is None:
+        _record(SKIP, "shared folder argv", "no instances in conf")
+        return
+    eng = QemuEngine()
+
+    def run(**kw):
+        inst = replace(src, name="selftest_sf", **kw)
+        argv, warn = eng.build_argv(inst, store.global_settings)
+        dev = next((a for a in argv if a.startswith("vbox-vmmdev")), "")
+        props = eng.serial_log_path(inst).with_name("selftest_sf.bst.props")
+        text = props.read_text(encoding="utf-8") if props.exists() else ""
+        line = next((l for l in text.splitlines() if l.startswith("bst.shared_folders=")), None)
+        return dev, warn, line
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ost share,x ") as d:
+            off_dev, _w, off_prop = run(shared_folder="")
+            on_dev, _w, on_prop = run(shared_folder=d, shared_folder_ro=False)
+            ro_dev, _w, _p = run(shared_folder=d, shared_folder_ro=True)
+        miss_dev, miss_warn, miss_prop = run(shared_folder=d)       # deleted by now
+    except Exception as e:
+        _record(SKIP, "shared folder argv", f"cannot build: {e}")
+        return
+    if not off_dev:
+        _record(SKIP, "shared folder argv", "instance has no vbox-vmmdev")
+        return
+    esc = d.replace(",", ",,")
+    ok_off = "sf0-" not in off_dev and off_prop == "bst.shared_folders="
+    ok_on = (f",sf0-name=BstSharedFolder,sf0-path={esc},sf0-ro=off" in on_dev
+             and on_prop == "bst.shared_folders=BstSharedFolder")
+    ok_ro = "sf0-ro=on" in ro_dev
+    ok_miss = ("sf0-" not in miss_dev and miss_prop == "bst.shared_folders="
+               and any("not found" in w for w in miss_warn))
+    ok = ok_off and ok_on and ok_ro and ok_miss and Instance().shared_folder == ""
+    _record(PASS if ok else FAIL, "shared folder argv/props (off, on, ro, missing, commas)",
+            f"off={ok_off} on={ok_on} ro={ok_ro} missing={ok_miss}; on: {on_dev}")
+
+
+def check_import_dest() -> None:
+    from .transfer import import_dest
+    cases = {"a.JPG": "/sdcard/Pictures/OpenStacks", "b.png": "/sdcard/Pictures/OpenStacks",
+             "c.mp4": "/sdcard/Movies/OpenStacks", "d.mp3": "/sdcard/Music",
+             "e.zip": "/sdcard/Download", "f.apk": "/sdcard/Download"}
+    bad = {k: import_dest(k) for k, v in cases.items() if import_dest(k) != v}
+    _record(FAIL if bad else PASS, "import destinations by type", str(bad) if bad else "ok")
+
+
+def check_shfl_host_c_test() -> None:
+    """Build and run the C test of the shared-folder host layer (qemu/tests/shfl_host_test.c:
+    path validation and confinement, links, read-only shares) when a C compiler is around."""
+    import os
+    import shutil
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / "qemu" / "tests" / "shfl_host_test.c"
+    if not src.exists():
+        _record(SKIP, "shfl host C test", "not a source checkout")
+        return
+    msys_gcc = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
+    gcc = shutil.which("gcc") or (str(msys_gcc) if msys_gcc.exists() else None)
+    if not gcc:
+        _record(SKIP, "shfl host C test", "no gcc")
+        return
+    env = dict(os.environ)
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="ostshfl_") as d:
+        exe = Path(d) / ("shfl_host_test" + (".exe" if sys.platform == "win32" else ""))
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            _record(FAIL, "shfl host C test", "compile failed: " + cc.stderr[-300:])
+            return
+        work = Path(d) / "fs"
+        work.mkdir()
+        r = subprocess.run([str(exe), str(work)], capture_output=True, text=True,
+                           errors="replace", env=env, timeout=300)
+        tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
+        _record(PASS if r.returncode == 0 else FAIL,
+                "shfl host C test (path confinement, links, read-only)", "; ".join(tail[-6:]))
+
+
 def check_hmp_parse() -> None:
     """qom-get replies come back wrapped in the monitor's line-editor echo."""
     from .qemu_engine import hmp_value
@@ -411,6 +499,9 @@ def main() -> int:
     check_microphone_none_backend()
     check_adopted_audio_driver()
     check_microphone_worker()
+    check_shared_folder_argv()
+    check_import_dest()
+    check_shfl_host_c_test()
     check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()

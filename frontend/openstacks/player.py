@@ -709,34 +709,51 @@ class PlayerPane(QWidget):
             dlg.raise_()
             dlg.activateWindow()
             return
-        self._files_dlg = FileTransferDialog(self.adb, self.inst.name, self.window())
+        self._files_dlg = FileTransferDialog(self.adb, self.inst.name, self.window(),
+                                             shared_folder=self._shared_folder(),
+                                             shared_folder_ro=bool(self.inst.shared_folder_ro))
         self._files_dlg.setAttribute(Qt.WA_DeleteOnClose)
         self._files_dlg.destroyed.connect(lambda *_: setattr(self, "_files_dlg", None))
         self._files_dlg.show()
 
+    def _shared_folder(self) -> str:
+        """The host folder the running instance was given (NOTES 10ab), "" if none."""
+        from .qemu_engine import shared_folder_for
+        return shared_folder_for(self.inst) or ""
+
+    def import_files(self, paths=None) -> None:
+        """Import host files into Android where the gallery and file pickers see them
+        (via the shared folder when the guest has it mounted, else adb)."""
+        if not paths:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Import files into Android (pictures and videos go to the gallery)")
+        paths = [p for p in (paths or []) if Path(p).exists()]
+        if not paths:
+            return
+        from . import activity, transfer
+        share = self._shared_folder()
+        name = self.inst.name
+        self.flash(f"importing {len(paths)} item(s)...")
+
+        def job():
+            return transfer.import_files(self.adb, share, paths,
+                                         log=lambda t: activity.append(name, "import: " + t))
+        th = _CallThread(job, self)
+        th.done.connect(lambda s: self.flash(s))
+        th.failed.connect(lambda e: self.flash(f"import failed: {e}"))
+        th.start()
+        self._adb_threads.append(th)
+
     def drop_files(self, paths: list[str]) -> None:
         """Files dropped on the player: APKs are installed (several together = base +
-        splits), everything else goes to the guest's Download folder."""
+        splits), everything else is imported (pictures/videos to the gallery, the rest to
+        Download)."""
         apks = [p for p in paths if p.lower().endswith(".apk") and Path(p).is_file()]
         rest = [p for p in paths if p not in apks and Path(p).exists()]
         if apks:
             self.install_apk(apks)
-        if not rest:
-            return
-        dest = "/sdcard/Download"
-        self.flash(f"copying {len(rest)} item(s) to {dest}...")
-
-        def job():
-            for p in rest:
-                self.adb.push(p, dest + "/")
-                if Path(p).is_file():
-                    self.adb.media_scan(f"{dest}/{Path(p).name}")
-            return f"copied {len(rest)} item(s) to {dest}"
-        th = _CallThread(job, self)
-        th.done.connect(lambda s: self.flash(s))
-        th.failed.connect(lambda e: self.flash(f"copy failed: {e}"))
-        th.start()
-        self._adb_threads.append(th)
+        if rest:
+            self.import_files(rest)
 
     # -- root (Magisk) ------------------------------------------------------------------
     def root(self) -> None:
@@ -912,6 +929,8 @@ class PlayerWindow(QMainWindow):
         ("install_apk", "install_apk", "Install APK", "Ctrl+I"),
         ("files", "files", "Files: move files in and out of the VM "
          "(or drop files on the window)", "Ctrl+Shift+F"),
+        ("import_files", "import", "Import files into Android: pictures and videos appear "
+         "in the gallery, other files in Download", "Ctrl+Shift+I"),
         ("root", "root", "Root this instance with Magisk / remove Magisk", ""),
         ("pop_screen", "pop_screen", "Pop the screen out into its own window / bring it back",
          "Ctrl+Shift+P"),

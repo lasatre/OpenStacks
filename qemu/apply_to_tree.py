@@ -226,16 +226,17 @@ def main() -> int:
                   '        return false;' + eol)
             a2 = ('        dserror_set(errp, hr, "Could not initialize DirectSoundCapture");' + eol +
                   '        return false;' + eol)
-            if a1 not in src or a2 not in src:
-                print("WARNING: audio/dsoundaudio.c capture init block not found")
+            a3 = '    hr = IDirectSoundCapture_Initialize (s->dsound_capture, NULL);' + eol
+            if a1 not in src or a2 not in src or a3 not in src:
+                # all three anchors or nothing: a half-applied patch would call Initialize on NULL
+                print("ERROR: audio/dsoundaudio.c capture init block not found (QEMU version "
+                      "changed?); refusing to build with a half-patched dsound")
+                return 1
             else:
                 n = ('        /* bst-patch: capture optional */' + eol +
                      '        warn_report("dsound: no usable capture device (0x%lx), recording off",' + eol +
                      '                    (unsigned long)hr);' + eol)
                 src = src.replace(a1, n + '        s->dsound_capture = NULL;' + eol)
-                a3 = '    hr = IDirectSoundCapture_Initialize (s->dsound_capture, NULL);' + eol
-                if a3 not in src:
-                    print('WARNING: audio/dsoundaudio.c capture Initialize call not found')
                 src = src.replace(a3, '    hr = s->dsound_capture ?' + eol +
                                   '         IDirectSoundCapture_Initialize(s->dsound_capture, NULL) : S_OK;' + eol)
                 src = src.replace(a2, '        if (s->dsound_capture) {' + eol +

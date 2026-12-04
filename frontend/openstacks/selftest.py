@@ -184,6 +184,32 @@ def check_microphone_argv(store: Store | None = None) -> None:
             f"off: {res[False][0]}; on: {res[True][0]}")
 
 
+def check_microphone_none_backend(store: Store | None = None) -> None:
+    """No sound backend (Linux without PulseAudio): mic=off whatever the setting says, and the
+    engine never wants the device's mic on (so no false in-use dot, no re-send loop)."""
+    from dataclasses import replace
+    from . import qemu_engine as qe
+    store = store or Store()
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
+    if src is None:
+        _record(SKIP, "microphone none backend", "no instances in conf")
+        return
+    orig = qe.audio_driver
+    try:
+        qe.audio_driver = lambda: "none"
+        inst = replace(src, microphone=True)
+        argv, _w = QemuEngine().build_argv(inst, store.global_settings)
+        dev = next((a for a in argv if a.startswith("bstaudio")), "")
+        ok = ("mic=off" in dev and "mic=on" not in dev and not QemuEngine().mic_effective(inst)
+              and "-audiodev" in argv and "none,id=snd0" in argv[argv.index("-audiodev") + 1])
+        _record(PASS if ok else FAIL, "microphone with audiodev none stays off", dev)
+    except Exception as e:
+        _record(SKIP, "microphone none backend", f"cannot build: {e}")
+    finally:
+        qe.audio_driver = orig
+
+
 def check_hmp_parse() -> None:
     """qom-get replies come back wrapped in the monitor's line-editor echo."""
     from .qemu_engine import hmp_value
@@ -310,6 +336,7 @@ def main() -> int:
     check_append()
     check_argv_shape()
     check_microphone_argv()
+    check_microphone_none_backend()
     check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()

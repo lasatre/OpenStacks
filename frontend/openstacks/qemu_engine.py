@@ -347,7 +347,7 @@ class QemuEngine:
                 # Phase-69: real playback through the host's DirectSound / PulseAudio
                 # (PipeWire desktops serve the latter through pipewire-pulse). QEMU
                 # refuses to start when its PulseAudio server is unreachable: none then.
-                drv = "dsound" if paths.WINDOWS else "pa" if _pulse_available() else "none"
+                drv = audio_driver()
                 if drv == "none":
                     warnings.append("no PulseAudio server found: the instance has no sound")
                 # capture (NOTES 10aa): the audiodev's input side is on by default for
@@ -358,8 +358,7 @@ class QemuEngine:
                 opts += ",audiodev=snd0"
                 # (backend none = no sound server: nothing to record from, mic stays off so
                 # the indicator never claims the host microphone is in use)
-                opts += ",mic=on" if getattr(inst, "microphone", False) and drv != "none" \
-                    else ",mic=off"
+                opts += ",mic=on" if self.mic_effective(inst) else ",mic=off"
             argv += ["-device", f"{dev}{opts}"]
 
         # Debug-boot behaviour of the proven shells: freeze the console at a
@@ -619,25 +618,40 @@ class QemuEngine:
             return self._mic.setdefault(name, {"lock": threading.Lock(), "want": None,
                                                "thread": None, "inst": None, "done": None})
 
+    def mic_effective(self, inst: Instance) -> bool:
+        """What the device's `mic` should be: the setting, unless there is no sound backend
+        (audiodev none: nothing to record from; the dot must not claim the host mic is in use)."""
+        return bool(getattr(inst, "microphone", False)) and audio_driver() != "none"
+
     def set_microphone(self, inst: Instance, on: bool, done=None) -> None:
-        """Make the running device's `mic` equal `on`, whatever windows are open.
-        `done(ok, message)` is called from the worker when the request is settled."""
+        """Make the running device's `mic` equal `on` (and the sound backend allows it),
+        whatever windows are open. `done(ok, message)` is called from the worker."""
+        on = bool(on) and audio_driver() != "none"
         st = self._mic_state(inst.name)
         with self._mic_lock:
-            st["want"], st["inst"], st["done"] = bool(on), inst, done
-            if st["thread"] is not None and st["thread"].is_alive():
-                return
+            st["want"], st["inst"], st["done"] = on, inst, done
+            if st["thread"] is not None:
+                return                               # the worker picks the new request up
             st["thread"] = threading.Thread(target=self._mic_worker, args=(st,), daemon=True)
             st["thread"].start()
 
     def _mic_worker(self, st: dict) -> None:
+        try:
+            self._mic_loop(st)
+        finally:
+            with self._mic_lock:                     # never leave a dead worker registered
+                if st["thread"] is threading.current_thread():
+                    st["thread"] = None
+
+    def _mic_loop(self, st: dict) -> None:
         err = ""
         while True:
             with self._mic_lock:
                 want, inst, done = st["want"], st["inst"], st["done"]
                 st["want"] = None
-            if want is None:
-                return
+                if want is None:
+                    st["thread"] = None              # decided under the lock: a request made
+                    return                           # after this starts a new worker
             ok = False
             for attempt in range(8):                 # the monitor may not listen yet
                 if not self.is_running(inst):
@@ -767,6 +781,17 @@ def _is_qemu(pid: int) -> bool:
         return Path(buf.value).name.lower().startswith("qemu-system")
     finally:
         k32.CloseHandle(h)
+
+
+_AUDIO_DRV: list[str] = []
+
+
+def audio_driver() -> str:
+    """-audiodev backend for this host: dsound (Windows), pa (a reachable PulseAudio server,
+    PipeWire included) or none. Decided once per process, like the QEMU command lines."""
+    if not _AUDIO_DRV:
+        _AUDIO_DRV.append("dsound" if paths.WINDOWS else "pa" if _pulse_available() else "none")
+    return _AUDIO_DRV[0]
 
 
 def _pulse_available() -> bool:

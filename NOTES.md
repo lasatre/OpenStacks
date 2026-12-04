@@ -906,8 +906,8 @@ the ring 16384 B is 4 periods; every test below recorded the expected byte count
 bstaudio,...,mic=on|off`, and settable at run time with `qom-set`: it opens/closes the host
 input even in the middle of a recording, the guest keeps getting periods, silent while off) and
 `capture-active` (read-only: the guest is recording and the host input is open). The player
-polls it with `qom-get` over the monitor port every 1.5 s, only while the setting is on and the
-instance runs. Log lines: `microphone enabled|disabled`, `capture start (mic on|off)`,
+polls it with `qom-get` over the monitor port every 1.5 s while the instance runs (whatever the
+setting says, so a device that disagrees with it is noticed). Log lines: `microphone enabled|disabled`, `capture start (mic on|off)`,
 `capture: host input OPENED <rate> Hz ...`, `capture: host input CLOSED`, `capture stop`,
 `capture: silence (microphone disabled|no audiodev)`.
 
@@ -916,8 +916,10 @@ build has `none dbus dsound wav`, no wasapi). Linux keeps `pa` (PipeWire through
 pipewire-pulse); QEMU's paaudio connects the record stream (uncorked, no
 PA_STREAM_START_CORKED) inside `audio_be_open_in`, which bstaudio only calls at capture start,
 so the host's "recording" indicator follows the guest's recording. The Linux path is built
-(argv differs only by `mic=`, and `mic=off` when no PulseAudio server was found) but **not
-live-tested**.
+(argv differs only by `mic=`) but **not live-tested**. With no PulseAudio server the audiodev is
+`none`: the front-end then treats the setting as off everywhere (`mic_effective`: argv `mic=off`,
+no qom-set to on, no mismatch re-send, no red dot, tooltip says no sound server); selftest
+checks it.
 
 **dsound without a recording device.** dsound's `realize()` created DirectSoundCapture
 unconditionally and failed the whole audiodev on error, so a PC with no recording device (or
@@ -930,16 +932,22 @@ records normally with a microphone. **Not verified:** the failure path itself (t
 here to remove the recording device or revoke access without changing host settings); it is
 reasoned from `dsoundaudio.c`.
 
-**Watchdog.** While the input is open the capture timer ticks once per period. If no period
-completed for 5 ticks (25 before the first data after an open, dsound starts slowly) the tick
-fills the rest of the current period with zeros, so the guest's recording keeps moving at
-real time instead of blocking in ALSA; it logs `host input STALLED, filling silence` once,
-`delivering again` when data returns, and retries the input every 5 s while stalled. The
+**Watchdog.** While the input is open the capture timer ticks once per period and the read
+callback counts the bytes it delivers. A tick with no bytes (and the guest not backlogged)
+counts as idle; after 5 idle ticks (25 before the first data after an open, dsound starts
+slowly) the input is STALLED: every tick in which the callback delivered nothing completes the
+current period with zeros, paced from an epoch at the period rate, so the guest's recording
+keeps moving in real time instead of blocking in ALSA. Any bytes from the callback end the
+stall at once (`delivering again`), and a tick that saw bytes never zero-fills, so real data and
+zeros do not interleave. While stalled the input is reopened every 5 s without ending the
+stall and without counting a new `capture-sessions`; STALLED is logged once per episode. The
 read callback stops pulling when `buffer/period - 1` periods are waiting for the guest (the
 rest stays in QEMU's buffer, no wrap-around over unread periods). Test hook: `qom-set
 .../bstaudio0 x-mic-drop on|off` makes the read callback ignore the input. Evidence
-(`r3_dead.*`): a 14 s `AudioRecord` with the input dropped from 4.5 s to 10.5 s returned
-13.2 s of audio, exactly 0.0 RMS while dropped, real signal before and after.
+(`r5_dead.*`, `r5_dead_log.txt`): a 14 s `AudioRecord` with the input dropped for 7 s returned
+13.2 s of audio (the shortfall is recorder start-up, the same as in plain recordings), exactly
+0.0 RMS while dropped and clean real signal as soon as it was restored; the log has STALLED
+once, one retry (REOPENED), then `delivering again`.
 
 **Reset.** A device reset stops both streams, closes the input and clears the counters
 (`capture-active` false).
@@ -952,13 +960,15 @@ is still visible (a 1 s `AudioRecord` shows ~3 s of dot; Android opens the input
 instance settings, a rail button in the player (slashed mic = off, mic = on, mic with a red dot =
 the device reports a capture; a click toggles the setting) and a `● mic` suffix on the tab.
 Applying the setting goes through `QemuEngine.set_microphone`: one serialized worker per
-instance (the monitor takes one client), latest request wins, retried while the monitor is not
-up yet, verified by reading `mic` back. The manager's settings dialog calls it for a running
+instance (the monitor takes one client), latest request wins (the worker unregisters itself
+under the lock when it has nothing left, so a request is never lost), retried while the monitor
+is not up yet, verified by reading `mic` back. The manager's settings dialog calls it for a running
 instance whether or not a player window is open, and validates a copy of the instance first
 (a rejected dialog changes nothing). The player pane polls `mic`, `capture-active` and
 `capture-sessions` over one monitor connection every 1.5 s whenever the instance runs (not only
-when the setting is on), re-sends the setting if the device disagrees, re-sends it when the
-QEMU pid changes, drives the dot from the device alone, and stops its timer in `shutdown()`.
+when the setting is on), re-sends the setting if the device disagrees (ignoring a poll that started before the latest
+set request), re-sends it when the QEMU pid changes (and restarts the `capture-sessions`
+baseline, only increases show the dot), drives the dot from the device alone, and stops its timer in `shutdown()`.
 `selftest` checks the argv for mic on/off and the qom-get parser (`hmp_value`).
 
 **Evidence** (dev box, host mic about a foot from the speakers, `work/evidence/mic/`; recorder:

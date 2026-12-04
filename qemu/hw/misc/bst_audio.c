@@ -99,7 +99,9 @@ struct BstAudioState {
     uint32_t cap_sessions;     /* host input opens so far (front-end shows short captures) */
     bool x_mic_drop;           /* test only: in_cb drops everything (a dead input) */
     /* capture watchdog (input open): keeps periods flowing when the backend stalls */
-    uint64_t wd_last_n;
+    uint64_t wd_rx;            /* bytes the read callback delivered since the last tick */
+    int64_t wd_t0_ns;          /* silence pacing epoch while stalled */
+    uint64_t wd_tn;
     unsigned wd_idle;
     bool wd_seen_data;         /* the input has delivered a period since it was opened */
     bool wd_stalled;
@@ -219,6 +221,7 @@ static void bst_audio_in_cb(void *opaque, int avail)
             break;
         }
         avail -= n;
+        s->wd_rx += n;
         st->in_period += n;
         if (st->in_period >= st->period_bytes) {
             st->in_period = 0;
@@ -268,7 +271,7 @@ static void bst_audio_wd_arm(BstAudioState *s)
 {
     BstAudStream *st = &s->cap;
 
-    s->wd_last_n = st->n;
+    s->wd_rx = 0;
     s->wd_idle = 0;
     s->wd_seen_data = false;
     s->wd_stalled = false;
@@ -296,6 +299,31 @@ static void bst_audio_silence_start(BstAudStream *st)
     bst_audio_timer_arm(st);
 }
 
+/* open the host input voice; a watchdog retry is not a new session */
+static bool bst_audio_open_cap_voice(BstAudioState *s, bool retry)
+{
+    BstAudStream *st = &s->cap;
+    struct audsettings as = {
+        .freq = (int)st->rate,
+        .nchannels = (int)MIN(st->channels, 8u),
+        .fmt = bst_audio_fmt(st->bits),
+        .big_endian = false,
+    };
+
+    s->cap_voice = audio_be_open_in(s->audio_be, NULL, "bstaudio-cap", s,
+                                    bst_audio_in_cb, &as);
+    if (!s->cap_voice) {
+        return false;
+    }
+    audio_be_set_active_in(s->audio_be, s->cap_voice, true);
+    if (!retry) {
+        s->cap_sessions++;
+    }
+    fprintf(stderr, "[bstaudio] capture: host input %s %u Hz, %u ch, %u bit\n",
+            retry ? "REOPENED" : "OPENED", st->rate, st->channels, st->bits);
+    return true;
+}
+
 /* make the capture source match (guest capturing) x (mic allowed): host input
  * voice, or the silence timer */
 static void bst_audio_capture_update(BstAudioState *s)
@@ -315,21 +343,9 @@ static void bst_audio_capture_update(BstAudioState *s)
     if (s->cap_voice) {
         return;
     }
-    struct audsettings as = {
-        .freq = (int)st->rate,
-        .nchannels = (int)MIN(st->channels, 8u),
-        .fmt = bst_audio_fmt(st->bits),
-        .big_endian = false,
-    };
     timer_del(st->timer);
     st->in_period = 0;
-    s->cap_voice = audio_be_open_in(s->audio_be, NULL, "bstaudio-cap", s,
-                                    bst_audio_in_cb, &as);
-    if (s->cap_voice) {
-        audio_be_set_active_in(s->audio_be, s->cap_voice, true);
-        s->cap_sessions++;
-        fprintf(stderr, "[bstaudio] capture: host input OPENED %u Hz, %u ch, %u bit\n",
-                st->rate, st->channels, st->bits);
+    if (bst_audio_open_cap_voice(s, false)) {
         bst_audio_wd_arm(s);
     } else {
         fprintf(stderr, "[bstaudio] capture: host input open FAILED, silence\n");
@@ -462,44 +478,65 @@ static void bst_audio_cap_zero_rest(BstAudioState *s)
 
 /* The host input is open: the backend's read callback paces the periods. If it stops
  * delivering (device unplugged, backend failure) the guest's recording would block, so
- * after ~5 idle periods (~25 before the first data) this fills silence at the period rate until data flows again, and
- * retries the input every 5 s. */
+ * after 5 idle ticks (one per period; 25 before the first data, dsound starts slowly) this
+ * fills silence at the period rate. Any bytes from the callback end the stall at once; a
+ * tick in which the callback delivered nothing is the only one that zero-fills, so real data
+ * and zeros never interleave. While stalled the input is reopened every 5 s (not counted as
+ * a session); the stall lasts until data really flows. */
 static void bst_audio_cap_watchdog(BstAudioState *s)
 {
     BstAudStream *st = &s->cap;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     int64_t per_ns = (int64_t)st->period_bytes * NANOSECONDS_PER_SECOND /
                      MAX(st->bytes_per_sec, 1u);
+    bool rx = s->wd_rx != 0;
+    bool backlog = st->pending >= bst_audio_cap_limit(st);
 
-    if (st->n != s->wd_last_n || st->pending >= bst_audio_cap_limit(st)) {
-        if (st->n != s->wd_last_n) {
-            s->wd_seen_data = true;
-        }
-        s->wd_last_n = st->n;           /* progress, or the guest is the slow side */
+    s->wd_rx = 0;
+    if (rx) {
+        s->wd_seen_data = true;
         s->wd_idle = 0;
         if (s->wd_stalled) {
             s->wd_stalled = false;
             fprintf(stderr, "[bstaudio] capture: host input delivering again\n");
         }
+    } else if (backlog) {
+        s->wd_idle = 0;                 /* the guest is the slow side: neither stall nor recovery */
     } else if (!s->wd_stalled &&
-               ++s->wd_idle >= (s->wd_seen_data ? 5u : 25u)) {   /* slow first data is normal */
+               ++s->wd_idle >= (s->wd_seen_data ? 5u : 25u)) {
         s->wd_stalled = true;
         s->wd_stall_ns = now;
+        s->wd_t0_ns = now;
+        s->wd_tn = 0;
         fprintf(stderr, "[bstaudio] capture: host input STALLED, filling silence\n");
     }
-    if (s->wd_stalled) {
+    if (!s->wd_stalled) {
+        timer_mod(st->timer, now + per_ns);
+        return;
+    }
+    if (!rx && !backlog) {
         bst_audio_cap_zero_rest(s);
-        s->wd_last_n = st->n;
-        if (now - s->wd_stall_ns > 5 * NANOSECONDS_PER_SECOND) {
-            s->wd_stall_ns = now;
-            fprintf(stderr, "[bstaudio] capture: retrying the host input\n");
-            bst_audio_close_capture(s);
-            bst_audio_capture_update(s);        /* re-arms the watchdog or falls to silence */
-            s->wd_seen_data = true;             /* a retry gets no slow-start grace */
+        s->wd_tn++;
+    }
+    if (now - s->wd_stall_ns > 5 * NANOSECONDS_PER_SECOND) {
+        s->wd_stall_ns = now;
+        fprintf(stderr, "[bstaudio] capture: retrying the host input\n");
+        bst_audio_close_capture(s);
+        if (!bst_audio_open_cap_voice(s, true)) {
+            fprintf(stderr, "[bstaudio] capture: host input reopen FAILED, silence\n");
+            s->wd_stalled = false;
+            bst_audio_silence_start(st);
             return;
         }
+        s->wd_rx = 0;
     }
-    timer_mod(st->timer, now + per_ns);
+    int64_t next = s->wd_t0_ns + (int64_t)(s->wd_tn + 1) * per_ns;   /* paced from the epoch */
+    if (next <= now) {
+        s->wd_t0_ns = now;
+        s->wd_tn = 0;
+        next = now + per_ns;
+    }
+    timer_mod(st->timer, next);
 }
 
 static void bst_audio_cap_tick(void *opaque)

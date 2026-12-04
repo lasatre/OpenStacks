@@ -47,6 +47,13 @@ static inline char *ost_auth_load(const char *path, const char *dev, Error **err
     return g_steal_pointer(&txt);
 }
 
+/* A byte allowed in the first (auth) line: no control characters, so a NUL cannot cut the
+ * line short of what the peer sent ("auth <token>\0junk" must not pass as the token). */
+static inline bool ost_auth_byte_ok(unsigned char c)
+{
+    return c >= 0x20 && c != 0x7f;
+}
+
 /* `line` (without its newline) is exactly "auth <token>". Constant time in the token. */
 static inline bool ost_auth_check(const char *token, const char *line)
 {

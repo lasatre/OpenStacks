@@ -639,6 +639,10 @@ static void cam_read(void *opaque, const uint8_t *buf, int size)
                     return;
                 }
             } else if (c != '\r') {
+                if (!ost_auth_byte_ok((unsigned char)c)) {
+                    cam_auth_reject(s, "control character in the first line");
+                    return;
+                }
                 if (s->linelen >= sizeof(s->line) - 1) {
                     cam_auth_reject(s, "overlong first line");
                     return;

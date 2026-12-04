@@ -1891,6 +1891,21 @@ conversion gives 1 converted + 3 dropped, a result for a closed mapping sends no
 fake-QEMU bridge check passes with the worker. Not verified: the C920 live on Android13 (re-measure
 when it is plugged in), Linux.
 
+### 10af.8 Review round: channel token and open-file cap
+
+- **Fail closed on a failed probe.** `_tokenfile_opt` read a failed or timed-out `-device
+  bstvmsg,help` probe (`""`, e.g. a busy disk or an antivirus scan) as "this build has no
+  tokenfile" and launched with open channels. Now only a real answer that lists the device's
+  properties without `tokenfile` omits it; a failed probe keeps it (a build that truly lacks it
+  then refuses to start, visibly). Selftest `check_channel_token` covers the three cases.
+- **No control characters before auth.** The first line is compared as a C string, so
+  `auth <token>\0junk` passed as the token (bstvmsg; bstcamera the same). Bytes below 0x20 (other
+  than CR) and DEL in the first line now drop the connection (`ost_auth_byte_ok`).
+  `chan_auth_qtest.py` gained "token then NUL + junk" and "NUL inside the token": 23/23 on the
+  Windows and the Linux build.
+- **Open-file cap for every share slot.** `shfl_limits_init` ran only when slot 0 had a share; it
+  now runs at every realize (it only logs when it lowers the cap). `nofile_qtest.py` passes.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

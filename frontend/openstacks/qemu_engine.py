@@ -545,8 +545,11 @@ class QemuEngine:
     def _tokenfile_opt(self, inst: Instance, qemu: str, dev: str, warnings: list[str]) -> str:
         """`,tokenfile=<path>` for a device whose front-end channel authenticates (NOTES
         10af.4), or "" for a QEMU build without the property (the channel then stays open to
-        every local process, as before)."""
-        if "tokenfile" not in qemu_device_props(qemu, dev):
+        every local process, as before). Fails closed: only an answer from the build that
+        lists the device's properties without `tokenfile` omits it; a probe that failed or
+        timed out ("") keeps it (a build without it then refuses to start, visibly)."""
+        props = qemu_device_props(qemu, dev)
+        if props and "tokenfile" not in props:
             warnings.append(f"this QEMU build's {dev} has no channel authentication "
                             "(tokenfile): any local process can use its channel")
             return ""

@@ -118,7 +118,12 @@ def main() -> int:
                                     ("wrong token", b"auth " + b"0" * 32 + b"\n" + evil),
                                     ("token minus one char", f"auth {tok[:-1]}\n".encode()),
                                     ("token plus one char", f"auth {tok}0\n".encode()),
-                                    ("overlong first line", b"auth " + b"a" * 4000)):
+                                    ("overlong first line", b"auth " + b"a" * 4000),
+                                    ("token then NUL + junk",
+                                     f"auth {tok}".encode() + b"\0junk\n"),
+                                    ("NUL inside the token",
+                                     f"auth {tok[:8]}".encode() + b"\0" + tok[9:].encode()
+                                     + b"\n")):
                     got, closed = session(port, data, 2.0)
                     check(got == b"" and closed is not None and closed < 1.0,
                           f"{name}: {label}: nothing received, dropped at once ({closed})")

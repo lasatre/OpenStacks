@@ -737,6 +737,18 @@ def check_channel_token() -> None:
         eng._remove_token("Tok")
         if path.exists() or eng.channel_token("Tok") is not None:
             bad.append("not removed")
+    # fails closed: a failed probe ("") keeps tokenfile; only a real answer without it drops it
+    orig_props = qe.qemu_device_props
+    try:
+        for answer, want in (("", True), ("bstvmsg options:\n  input=<str>\n", False),
+                             ("bstvmsg options:\n  tokenfile=<str>\n", True)):
+            qe.qemu_device_props = lambda _q, _d, _a=answer: _a
+            w: list = []
+            got = bool(QemuEngine()._tokenfile_opt(Instance(name="T"), "q", "bstvmsg", w))
+            if got != want:
+                bad.append(f"probe {answer[:20]!r}: tokenfile={got}")
+    finally:
+        qe.qemu_device_props = orig_props
     qemu = Store().global_settings.resolved_qemu_path()
     if qemu and "tokenfile" in qe.qemu_device_props(qemu, "bstvmsg"):
         argv, _ = QemuEngine().build_argv(Instance(name="TokArgv"), GlobalSettings())

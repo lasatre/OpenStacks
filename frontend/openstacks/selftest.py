@@ -1631,6 +1631,35 @@ def check_window_state() -> None:
             f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge}")
 
 
+def check_camera_rotation() -> None:
+    """Camera frames for a rotated display (NOTES 10ag.2): turned against the rotation (front
+    and back alike), then cropped to the guest's size; a landscape display is unchanged. A
+    1280x720 frame with a red top-left corner, for a 640x480 guest at rotation 1, keeps the
+    red corner at the bottom-left (turned 90 degrees counter-clockwise)."""
+    from PySide6.QtGui import QColor, QGuiApplication, QImage
+    _app = QGuiApplication.instance() or QGuiApplication(["selftest", "-platform", "offscreen"])  # noqa: F841
+    from . import camera as C
+    src = QImage(1280, 720, QImage.Format.Format_RGB32)
+    src.fill(QColor(0, 0, 255))
+    for y in range(0, 360):
+        for x in range(0, 640):
+            src.setPixelColor(x, y, QColor(255, 0, 0))
+
+    class Frame:
+        def toImage(self):
+            return src
+    angles = [C.frame_angle(r) for r in range(4)]
+    up = C.convert_frame(Frame(), 640, 480, C.frame_angle(0))
+    turned = C.convert_frame(Frame(), 640, 480, C.frame_angle(1))
+    red = lambda img, x, y: img.pixelColor(x, y).red() > 200 and img.pixelColor(x, y).blue() < 50
+    ok = (angles == [0, 270, 180, 90] and up is not None and turned is not None
+          and (turned.width(), turned.height()) == (640, 480)
+          and red(up, 5, 5) and not red(up, 635, 475)
+          and red(turned, 5, 475) and not red(turned, 5, 5) and not red(turned, 635, 475))
+    _record(PASS if ok else FAIL, "camera frames turned for a rotated display (crop after)",
+            f"angles={angles}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -2027,6 +2056,7 @@ def main() -> int:
     check_gamepad_virtual_sdl()
     check_home_rotation()
     check_window_state()
+    check_camera_rotation()
     check_hmp_parse()
     check_clipboard_helpers()
     check_clipboard_setting()

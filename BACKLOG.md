@@ -115,11 +115,8 @@ brackets). Move an item to NOTES when it lands.
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
 - **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
-  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix); open: no rotation for
-  portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0; confirmed with
-  GrapheneOS Camera: the picture is 90 degrees off in portrait; needs the display rotation in
-  CameraBridge and the right direction per facing, since QEMU mirrors the back camera after
-  the front-end's transform).
+  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix), upright in portrait too
+  (10ag.2). Open: rotations 2/3 and camera apps other than AOSP Camera were not checked.
 - **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
   a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
   a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's

@@ -16,8 +16,16 @@ back camera) straight into the guest's buffer. With the setting off QEMU never s
 `start`, so nothing here opens a camera; an app that streams then gets black frames from
 QEMU and `blocked` makes the player say why.
 
-The pure functions at the top (crop_rect, pick_format, bgra_to_yuyv) have no Qt dependency;
-selftest checks them and compares bgra_to_yuyv with the C converter.
+Rotation (NOTES 10ag.2): the guest's cameras report sensor orientation 0, so a camera app
+rotates its preview by the display rotation, as on a tablet whose sensor turned with it. The
+host webcam does not turn, so in portrait the picture came out 90 degrees off (upside down
+once turned the wrong way). Each frame is turned back by the display rotation (frame_angle)
+before the crop, as a sensor fixed to the rotated screen would see the world. The same way for
+both cameras: QEMU's mirror of the back camera reverses the turn, and the app's rotation for a
+back camera runs the other way too, so the two cancel.
+
+The pure functions at the top (crop_rect, pick_format, bgra_to_yuyv, frame_angle) have no Qt
+dependency; selftest checks them and compares bgra_to_yuyv with the C converter.
 """
 from __future__ import annotations
 
@@ -88,6 +96,13 @@ def bgra_to_yuyv(data: bytes, w: int, h: int, mirror: bool = False) -> bytes:
             out[o:o + 4] = bytes(min(255, max(0, c)) for c in (y0, u, y1, v))
             o += 4
     return bytes(out)
+
+
+def frame_angle(rotation: int) -> int:
+    """Clockwise degrees to turn a host frame for display rotation 0..3 (Surface.ROTATION_*):
+    against the rotation, for the front and the back camera alike (checked with the C920 on
+    Android 13, NOTES 10ag.2)."""
+    return (360 - 90 * (rotation & 3)) % 360
 
 
 def parse_start(line: str) -> tuple[int, int] | None:
@@ -222,14 +237,17 @@ _ORPHANED_THREADS: list = []   # worker threads that did not stop in time: never
 FRAME_ERRORS_MAX = 5           # this many failed conversions in a row: give up on the camera
 
 
-def convert_frame(frame, tw: int, th: int):
-    """One camera frame -> centre-cropped, scaled to tw x th, BGRA (QImage RGB32), or None.
-    Runs in the bridge's frame worker thread (QImage is fine off the GUI thread; toImage()
-    makes its own per-thread QRhi, kept for the worker's life)."""
-    from PySide6.QtGui import QImage
+def convert_frame(frame, tw: int, th: int, angle: int = 0):
+    """One camera frame -> turned clockwise by angle (frame_angle), centre-cropped, scaled to
+    tw x th, BGRA (QImage RGB32), or None. Runs in the bridge's frame worker thread (QImage is
+    fine off the GUI thread; toImage() makes its own per-thread QRhi, kept for the worker's
+    life)."""
+    from PySide6.QtGui import QImage, QTransform
     img = frame.toImage()
     if img.isNull():
         raise _NullPicture()
+    if angle % 360:
+        img = img.transformed(QTransform().rotate(angle % 360))
     x, y, cw, ch = crop_rect(img.width(), img.height(), tw, th)
     if (x, y, cw, ch) != (0, 0, img.width(), img.height()):
         img = img.copy(x, y, cw, ch)
@@ -253,12 +271,12 @@ class _FrameWorker(QObject):
     while one is in flight instead of queueing them."""
     done = Signal(int, int, bool, str, float)     # generation, half, written, error, seconds
 
-    @Slot(object, int, int, int, object, int)
-    def convert(self, frame, k: int, tw: int, th: int, fmap, gen: int) -> None:
+    @Slot(object, int, int, int, object, int, int)
+    def convert(self, frame, k: int, tw: int, th: int, fmap, gen: int, angle: int) -> None:
         t0 = time.monotonic()
         err, ok = "", False
         try:
-            img = convert_frame(frame, tw, th)
+            img = convert_frame(frame, tw, th, angle)
             if img is not None:
                 fmap.write(k, img.constBits()[:tw * th * 4])
                 ok = True
@@ -298,12 +316,13 @@ class CameraBridge(QObject):
 
     message = Signal(str)            # for the activity log / status bar
     captureChanged = Signal(bool)    # the host camera is open (and delivering or trying)
-    _job = Signal(object, int, int, int, object, int)    # -> _FrameWorker.convert
+    _job = Signal(object, int, int, int, object, int, int)  # -> _FrameWorker.convert
 
-    def __init__(self, inst, parent=None):
+    def __init__(self, inst, parent=None, rotation=lambda: 0):
         super().__init__(parent)
         from .qemu_engine import camera_port
         self.inst = inst
+        self._rotation = rotation    # the guest display's rotation 0..3, read per frame
         self.port = camera_port(inst)
         self.shm_name = ""           # announced by QEMU in `hello 1 <name>` (per launch)
         self._sock = QTcpSocket(self)
@@ -703,7 +722,7 @@ class CameraBridge(QObject):
             t0 = time.monotonic()
             ok, err = False, ""
             try:
-                img = convert_frame(frame, tw, th)
+                img = convert_frame(frame, tw, th, self.angle())
                 if img is not None:
                     self._map.write(k, img.constBits()[:tw * th * 4])
                     ok = True
@@ -719,7 +738,16 @@ class CameraBridge(QObject):
         self._busy[k] = now            # reserved until QEMU's `a <k>` (or the result fails)
         self._last = now
         tw, th = self._want
-        self._job.emit(frame, k, tw, th, self._map, self._gen)
+        self._job.emit(frame, k, tw, th, self._map, self._gen, self.angle())
+
+    def angle(self) -> int:
+        """How far to turn the next frame (frame_angle): read per frame, so a rotation
+        while an app streams takes effect at once."""
+        try:
+            rot = int(self._rotation()) & 3
+        except Exception:              # noqa: BLE001 - a display going away: no turn
+            rot = 0
+        return frame_angle(rot)
 
     @Slot(int, int, bool, str, float)
     def _on_converted(self, gen: int, k: int, ok: bool, err: str, secs: float) -> None:

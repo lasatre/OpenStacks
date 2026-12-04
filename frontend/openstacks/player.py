@@ -359,7 +359,7 @@ class PlayerPane(QWidget):
         self._cam_hold_until = 0.0
         self._camResult.connect(self._cam_done)
         from .camera import CameraBridge
-        self.camera = CameraBridge(inst, parent=self)
+        self.camera = CameraBridge(inst, parent=self, rotation=self._guest_rotation)
         self.camera.message.connect(self.flash)
         # the dot follows the webcam really being open too, not only the device's report
         self.camera.captureChanged.connect(lambda _on: self.camChanged.emit())
@@ -664,6 +664,11 @@ class PlayerPane(QWidget):
 
     def nav_recents(self) -> None:
         self._nav("audionext", "recent apps")
+
+    def _guest_rotation(self) -> int:
+        """The guest display's rotation 0..3 as this pane knows it (camera frames turn with
+        it, camera.frame_angle)."""
+        return self.display.rotation() if hasattr(self.display, "rotation") else 0
 
     # -- screen pop-out ----------------------------------------------------------
     def _screen_size(self) -> tuple[int, int]:

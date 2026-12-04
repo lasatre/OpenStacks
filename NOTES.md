@@ -2068,6 +2068,33 @@ within a second. A boot whose Lawnchair came up portrait (the 10o case) was put 
 `check_home_rotation`. Not checked: Android 11 (same hook as 13 per the spec), Linux (no
 platform code involved).
 
+### 10ag.2 Camera picture upright in portrait
+
+The guest's cameras report sensor orientation 0 (`*_camera_orient` stay 0, `dumpsys media.camera`:
+both `Orientation: 0`), so a camera app turns its preview by the display rotation, as it would on a
+tablet whose sensor turned with the screen. The host webcam does not turn: in portrait the picture
+was a quarter turn off, which the first attempt here (turning *with* the rotation) made a half turn.
+`CameraBridge` now reads the pane's display rotation for every frame and `convert_frame` turns the
+frame against it (`frame_angle`: rotation 1 -> 270 degrees clockwise) before the centre crop and
+scale, so the guest gets what a sensor fixed to the rotated screen would see (a landscape 1280x720
+frame becomes 720x1280, then a 4:3 or 16:9 crop of its middle, like HD-Player's crop-rotate). A
+rotation while an app streams applies from the next frame.
+
+**Front and back alike.** The BACKLOG expected opposite directions per facing because QEMU mirrors
+the back camera after the front-end's transform. It does, but the app's own compensation also runs
+the other way for a back camera (Camera API: back `(orientation - degrees)`, front `(orientation +
+degrees)` then mirrored), and the two reversals cancel. Measured: front camera with a clockwise turn
+was upside down, counter-clockwise upright; the back camera the same. A `mirror` line from QEMU to
+tell the facing was written and removed again as unnecessary.
+
+**Verified** with the C920 on Android13, AOSP Camera (`com.android.camera2`), front (camera 1,
+`mirror=0`) and back (camera 0, `mirror=1`), landscape and portrait via the Rotate button: the window,
+blinds and table are upright and on the same side in all four (screenshots in
+`work/evidence/backlog-b/cam_a13_*.png`, kept local: they show the room). Selftest
+`check_camera_rotation` (a frame with a marked corner, 640x480 guest at rotation 1). Not verified:
+rotations 2 and 3 (the Rotate button toggles 0/1; apps asking for reverse orientations would give
+them), other camera apps, Linux (same Python path).
+
 ### 10ag.3 Player window: aspect while resizing, size and position per instance
 
 **Aspect by hand.** The player window only fitted the guest's aspect when a tab opened, rotated or

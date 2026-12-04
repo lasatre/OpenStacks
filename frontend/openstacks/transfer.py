@@ -417,6 +417,48 @@ def _summary(verb: str, done: list, failed: list, extra: str = "") -> str:
     return s
 
 
+APK_STAGE_NAME = "install.apk"
+
+
+def stage_apk(adb: Adb, host_folder: str, apk: str | os.PathLike,
+              log: Log = None) -> tuple[Path, str]:
+    """Copy one .apk (a real copy) into a fresh staging folder of the shared folder and return
+    (host staging folder, the file's name relative to the share root, e.g.
+    "Bst-<ms>-<hex>/install.apk") for the guest's InstallApk gcall (0x3ef). The caller removes
+    the folder with rmtree() once the guest answered. ShareUnavailable / OSError when the share
+    cannot be used (the caller then installs over adb)."""
+    src = Path(apk)
+    if src.suffix.lower() != ".apk" or not src.is_file():
+        raise OSError("not an .apk file")
+    hdir, _gdir = SharedFolder(adb, host_folder, log).stage()
+    try:
+        shutil.copyfile(src, hdir / APK_STAGE_NAME)
+        heartbeat(hdir)
+    except OSError:
+        rmtree(hdir)
+        raise
+    return hdir, f"{hdir.name}/{APK_STAGE_NAME}"
+
+
+def remove_install_icon(host_folder: str, pkg: str, since: float) -> bool:
+    """InstallApk (gcall 0x3ef) makes the guest's agent drop the app's icon as "<package>.png"
+    into the share root. Remove exactly that file when it is a plain file written since
+    `since` (epoch seconds); the package name comes from the guest, so it must be a package
+    name. True if removed."""
+    if not host_folder or not re.match(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$", pkg or "") \
+            or len(pkg) > 200:
+        return False
+    f = Path(host_folder) / (pkg + ".png")
+    try:
+        st = f.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_mtime >= since - 5:
+            f.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def import_files(adb: Adb, host_folder: str, paths: list[str], log: Log = None) -> str:
     """Import host files so gallery/file pickers see them (images -> Pictures/OpenStacks,
     videos -> Movies/OpenStacks, audio -> Music, the rest -> Download). Returns a summary."""

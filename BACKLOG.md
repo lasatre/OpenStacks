@@ -93,8 +93,10 @@ brackets). Move an item to NOTES when it lands.
 - **Host calls 9 and 10 are not forwarded** - every hcall is answered (10ah.2), but text-edit
   mode (9: HD-Player pauses its key mapping while the guest types) and the top activity (10) go
   nowhere; both are one `H` line away (`bst_hcall_forwarded`) once something consumes them.
-- **gcal host->guest calls** - the channel is parked, so nothing sends BlueStacks host
-  commands (open URL, install from host, etc.) [10n].
+- **More host -> guest commands** - `gm` (10ah.3) can send any gcall; unused so far: uninstall
+  (0x3f1), clear data (0x3fa), volume (0x3ff), airplane mode, and on Android 13 the input commands
+  (0x415..0x418: tap, swipe, key, text, with hcall 62 replies) for scripted tests. Install ignores
+  `.xapk`/`.apks` (adb installs splits); there is no UI for uninstall or clear data.
 - **Shared folder gaps** - the share works (one folder at `/mnt/windows/BstSharedFolder`,
   Import/Export through it, NOTES 10ab). Open: host links (junctions, symlinks) are listed but
   never followed, so `ls` shows "Protocol error" for them; following links whose target stays
@@ -134,7 +136,11 @@ brackets). Move an item to NOTES when it lands.
   camera channels now need a per-launch token (NOTES 10af.4), adb does not. adbd's own RSA
   auth (`ro.adb.secure`, a host key the front-end owns) would close it, if the images'
   adbd honours it.
-- **Large hcalls crash system_server** - `getHostBoundBuffer` calls `xdbgBreak()` in the guest
+- **Large hcalls crash system_server** (analysis done, not implemented: a 32 MiB BAR1 with 2 MiB
+  in-windows would work with every image's driver, nothing in the guest hardcodes the window, and it
+  is QEMU-only; but BlueStacks' own window is 16 KiB and no guest sender can exceed today's 256 KiB,
+  so the value is low. Do it together with another bst_vmsg change; keep 8 MiB on Nougat32.) -
+  `getHostBoundBuffer` calls `xdbgBreak()` in the guest
   for a request above the in window (`VMSG_IN_SIZE` 0x40000, 262131 bytes of payload). Pre-existing
   and independent of the clipboard (its hook is capped at 16351 UTF-16 units, 49053 bytes, by
   the guest's own native code). Fix would be a larger window (BAR1 32 MiB: 8 slots x (2 MiB +

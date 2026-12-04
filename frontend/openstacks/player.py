@@ -39,7 +39,7 @@ from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QFileDialog, QInputDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QSlider,
                                QPushButton, QTabWidget, QToolButton,
                                QToolBar, QVBoxLayout, QWidget)
@@ -369,6 +369,7 @@ class PlayerPane(QWidget):
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
         self._vol_pid = 0                 # QEMU process the saved volume was applied to
+        self._locale_pid = 0              # QEMU process the guest language was checked for
 
         # control-plane watchdog: stopped -> starting -> adb-online -> ready
         self.boot_watch = BootStateWatch(
@@ -526,6 +527,10 @@ class PlayerPane(QWidget):
         if state == BootState.READY.value:
             self.flash(f"{self.inst.name}: Android boot complete - adb/{port}"
                        " ready (input + install now live)")
+            pid = qemu_engine.pid(self.inst) or 0
+            if pid and pid != self._locale_pid:
+                self._locale_pid = pid
+                self.apply_locale()
         elif state == BootState.UNAUTHORIZED.value:
             self.flash(f"adb {port}: unauthorized - accept the RSA prompt")
         elif state == BootState.OFFLINE.value:
@@ -882,6 +887,13 @@ class PlayerPane(QWidget):
         if not path:
             return
         paths = [path] if isinstance(path, str) else list(path)
+        if len(paths) == 1 and self._install_via_share(paths[0]):
+            return
+        self._install_adb(paths)
+
+    def _install_adb(self, paths: list) -> None:
+        """adb install (several files = base + splits): the route for splits, no shared folder
+        or a guest that is not reachable through the controls channel."""
         self.flash(f"installing {Path(paths[0]).name}"
                    + (f" + {len(paths) - 1} splits" if len(paths) > 1 else "") + "...")
         def job():
@@ -893,6 +905,182 @@ class PlayerPane(QWidget):
         th.failed.connect(lambda e: self.flash(f"install failed: {e}"))
         th.start()
         self._adb_threads.append(th)
+
+    # -- host -> guest commands through the guest's own agent (NOTES 10ah.3) ---------------
+    def _guest_ready(self) -> bool:
+        gl = self.guestlink
+        return gl is not None and gl.ch.is_open and qemu_engine.is_running(self.inst)
+
+    def _install_via_share(self, apk: str) -> bool:
+        """One .apk through the shared folder and gcall 0x3ef (the guest installs it itself,
+        no adb transfer); False = not possible here, the caller installs over adb. The result
+        is the guest's own (hcall 38)."""
+        share = self._shared_folder()
+        if not (share and self._guest_ready() and apk.lower().endswith(".apk")):
+            return False
+        from . import activity, transfer
+        name, inst = Path(apk).name, self.inst.name
+        box: dict = {}
+
+        def job():
+            box["hdir"], box["rel"] = transfer.stage_apk(
+                self.adb, share, apk, log=lambda t: activity.append(inst, "install: " + t))
+            return "staged"
+
+        def staged(_s: str) -> None:
+            hdir = box["hdir"]
+
+            t0 = time.time()
+
+            def result(st, err, pkg) -> None:
+                transfer.rmtree(hdir)
+                if st == 0:        # the agent writes the icon just after it answers
+                    for ms in (0, 1500, 6000):
+                        QTimer.singleShot(ms, lambda: transfer.remove_install_icon(share, pkg, t0))
+                if st is None:
+                    self.flash(f"install: {name}: the guest did not answer (shared folder)")
+                elif st == 0:
+                    self.flash(f"install: {name}: installed{' as ' + pkg if pkg else ''} "
+                               "(by the guest, through the shared folder)")
+                else:
+                    self.flash(f"install: {name}: the guest could not install it "
+                               f"(status {st}{': ' + err if err else ''})")
+            if self.guestlink is None or not self.guestlink.install_apk(box["rel"], result):
+                transfer.rmtree(hdir)
+                self.flash(f"install: {name}: no channel to the guest, using adb")
+                self._install_adb([apk])
+        th = _CallThread(job, self)
+        th.done.connect(staged)
+        th.failed.connect(lambda e: (self.flash(f"install: shared folder not used ({e}), using adb"),
+                                     self._install_adb([apk])))
+        self.flash(f"installing {name} through the shared folder...")
+        th.start()
+        self._adb_threads.append(th)
+        return True
+
+    def open_url_in_guest(self, url: str = "") -> None:
+        """Open a web address in Android's browser (gcall 0x3f4)."""
+        if not url:
+            url, ok = QInputDialog.getText(self.window(), "Open in Android",
+                                           "Web address to open in Android (http or https):")
+            if not ok:
+                return
+        url = url.strip()
+        from .guestlink import safe_url
+        if safe_url(url) is None:
+            self.flash("open in Android: only plain http/https addresses are sent")
+        elif not self._guest_ready() or not self.guestlink.open_url(url):
+            self.flash("open in Android: the game-controls channel is not connected yet")
+        else:
+            self.flash("sent the address to Android's browser")
+
+    def launch_app(self, pkg: str = "") -> None:
+        """Launch an app by package name (gcall 0x3f3); its launcher activity comes from adb."""
+        from .guestlink import PKG_RE, parse_launcher_activity
+        if not pkg:
+            pkg, ok = QInputDialog.getText(self.window(), "Launch app",
+                                           "Package name (e.g. com.android.settings):")
+            if not ok:
+                return
+        pkg = pkg.strip()
+        if not PKG_RE.match(pkg) or len(pkg) > 200:
+            self.flash("launch: not a package name")
+            return
+        if not self._guest_ready():
+            self.flash("launch: the game-controls channel is not connected yet")
+            return
+
+        def job():
+            out = self.adb.shell("cmd", "package", "resolve-activity", "--brief", "-c",
+                                 "android.intent.category.LAUNCHER", pkg, timeout=30)
+            act = parse_launcher_activity(out, pkg)
+            if not act:
+                raise AdbError(f"{pkg} has no launcher activity")
+            return act
+
+        def go(act: str) -> None:
+            if self.guestlink is None or not self.guestlink.launch(
+                    pkg, act, lambda st: self.flash(
+                        f"launch: {pkg}: " + ("started" if st == 0 else
+                                              "no answer" if st is None else f"failed ({st})"))):
+                self.flash("launch: the game-controls channel is not connected")
+        th = _CallThread(job, self)
+        th.done.connect(go)
+        th.failed.connect(lambda e: self.flash(f"launch: {e}"))
+        th.start()
+        self._adb_threads.append(th)
+
+    def stop_app(self, pkg: str = "") -> None:
+        """Force-stop an app by package name (gcall 0x409)."""
+        from .guestlink import PKG_RE
+        if not pkg:
+            pkg, ok = QInputDialog.getText(self.window(), "Stop app",
+                                           "Package name to force-stop:")
+            if not ok:
+                return
+        pkg = pkg.strip()
+        if not PKG_RE.match(pkg) or len(pkg) > 200:
+            self.flash("stop: not a package name")
+        elif not self._guest_ready() or not self.guestlink.stop_app(
+                pkg, lambda st: self.flash(f"stop: {pkg}: " + (
+                    "stopped" if st == 0 else "no answer" if st is None else f"failed ({st})"))):
+            self.flash("stop: the game-controls channel is not connected yet")
+
+    # -- the guest's language follows the global setting (NOTES 10ah.3) -------------------
+    def _locale_marker(self) -> Path:
+        from . import paths
+        return paths.LOGS_DIR / f"{self.inst.name}.locale"
+
+    def _disk_stamp(self) -> str:
+        """Identifies this instance's /data disk, so a re-created disk gets the language again."""
+        try:
+            from .qemu_engine import resolve_data_disk
+            d = resolve_data_disk(self.inst, self.store.global_settings, create=False)
+            return str(d.stat().st_ctime_ns) if d is not None else ""
+        except OSError:
+            return ""
+
+    def apply_locale(self, retries: int = 20) -> None:
+        """After boot: when the global `locale` setting differs from what was applied to this
+        instance's /data last (marker file), send gcall 0x3ea SetLocale. A setting that never
+        left the default is only recorded, so an Android-side language choice is not undone."""
+        from .guestlink import normalize_locale
+        want = normalize_locale(self.store.global_settings.locale)
+        if not want:
+            return
+        marker = self._locale_marker()
+        stamp = self._disk_stamp()
+        try:
+            had = marker.read_text(encoding="ascii").strip()
+        except OSError:
+            had = ""
+        have = had.split("|")[0] if had.endswith("|" + stamp) else ""
+        if have == want:
+            return
+        if not have and want == "en-US":
+            self._write_locale_marker(marker, want, stamp)
+            return
+        if not self._guest_ready():
+            if retries > 0:
+                QTimer.singleShot(3000, lambda: self.apply_locale(retries - 1))
+            return
+
+        def done(st) -> None:
+            if st == 0:
+                self._write_locale_marker(marker, want, stamp)
+                self.flash(f"Android language set to {want}")
+            else:
+                self.flash(f"Android language {want}: " + ("no answer" if st is None
+                                                           else f"failed ({st})"))
+        self.guestlink.set_locale(want, done)
+
+    @staticmethod
+    def _write_locale_marker(marker: Path, want: str, stamp: str) -> None:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{want}|{stamp}", encoding="ascii")
+        except OSError:
+            pass
 
     def files(self) -> None:
         """File transfer window for this instance (one per pane, re-raised if open)."""
@@ -1087,6 +1275,17 @@ class PlayerWindow(QMainWindow):
         self._bg_threads: list[_CallThread] = []
         self._build_sidebar()
         self.setAcceptDrops(True)       # files dropped anywhere on the player -> the VM
+        # Android helpers without rail buttons (the rail's height is already at its limit,
+        # NOTES 10ag.3): right-click a tab, or the shortcuts (NOTES 10ah.3)
+        bar = self.tabs.tabBar()
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._tab_menu)
+        for key, method, tip in (("Ctrl+L", "open_url_in_guest", "Open a web address in Android"),
+                                 ("Ctrl+Shift+L", "launch_app", "Launch an app by package name")):
+            act = QAction(tip, self)
+            act.setShortcut(QKeySequence(key))
+            act.triggered.connect(lambda _=False, m=method: self._with_pane(m))
+            self.addAction(act)
         # size/position per instance (winstate.py, NOTES 10ag.3): saved a moment after the
         # last move/resize; Linux has no WM_SIZING, the aspect is corrected after a resize
         self._geo_save = QTimer(self, singleShot=True, interval=600)
@@ -1107,8 +1306,19 @@ class PlayerWindow(QMainWindow):
         self.activateWindow()
 
     # -- drag & drop: Explorer -> current instance -------------------------------------
+    @staticmethod
+    def _dropped_web_url(md) -> str:
+        """An http(s) address dragged from a browser (a link or the address bar), "" if none."""
+        from .guestlink import safe_url
+        for u in md.urls():
+            if not u.isLocalFile() and safe_url(u.toString()):
+                return u.toString()
+        t = md.text().strip() if md.hasText() else ""
+        return t if "\n" not in t and safe_url(t) else ""
+
     def dragEnterEvent(self, ev) -> None:
-        if ev.mimeData().hasUrls() and self.current_pane() is not None:
+        md = ev.mimeData()
+        if (md.hasUrls() or md.hasText()) and self.current_pane() is not None:
             ev.acceptProposedAction()
 
     def dragMoveEvent(self, ev) -> None:
@@ -1120,6 +1330,11 @@ class PlayerWindow(QMainWindow):
         if pane is not None and paths:
             ev.acceptProposedAction()
             pane.drop_files(paths)
+            return
+        url = self._dropped_web_url(ev.mimeData())
+        if pane is not None and url:
+            ev.acceptProposedAction()
+            pane.open_url_in_guest(url)           # the user dropped it themselves: no prompt
 
     # -- sidebar ---------------------------------------------------------------------
     # tools (top of the rail) and Android navigation (anchored to the bottom),
@@ -1230,6 +1445,20 @@ class PlayerWindow(QMainWindow):
     def current_pane(self) -> Optional[PlayerPane]:
         w = self.tabs.currentWidget()
         return w if isinstance(w, PlayerPane) else None
+
+    def _tab_menu(self, pos) -> None:
+        from PySide6.QtWidgets import QMenu
+        bar = self.tabs.tabBar()
+        i = bar.tabAt(pos)
+        w = self.tabs.widget(i) if i >= 0 else None
+        if not isinstance(w, PlayerPane):
+            return
+        m = QMenu(self)
+        for text, method in (("Open web address in Android...\tCtrl+L", "open_url_in_guest"),
+                             ("Launch app by package name...\tCtrl+Shift+L", "launch_app"),
+                             ("Force-stop app by package name...", "stop_app")):
+            m.addAction(text, lambda meth=method, pane=w: getattr(pane, meth)())
+        m.exec(bar.mapToGlobal(pos))
 
     def _with_pane(self, method: str) -> None:
         pane = self.current_pane()

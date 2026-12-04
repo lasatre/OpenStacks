@@ -17,6 +17,7 @@ import re
 import struct
 import sys
 import time
+import uuid
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
@@ -104,6 +105,75 @@ def safe_url(url: str) -> Optional[str]:
     return url
 
 
+PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+ACT_RE = re.compile(r"^[A-Za-z0-9_.$]{1,300}$")
+LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{4})?-[A-Za-z]{2}$")
+ATTEMPT_RE = re.compile(r"^[0-9a-f]{32}$")
+# gcall opcodes (gcal spec 2)
+OP_SET_LOCALE = 0x3ea
+OP_INSTALL_APK = 0x3ef
+OP_LAUNCH_ACTIVITY = 0x3f3
+OP_LAUNCH_URL = 0x3f4
+OP_STOP_APP = 0x409
+OP_AGENT_IMPORT = 0x419
+OP_AGENT_EXPORT = 0x41a
+GM_LINE_MAX = 8000            # QEMU's controls line is 8 KiB
+
+
+def i32(n: int) -> str:
+    return f"i{int(n) & 0xffffffff}"
+
+
+def s_tok(text: str) -> str:
+    return "s" + base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def gm_line(op: int, *toks: str) -> str:
+    """`gm <op> <tok>...` for QEMU's typed gcall line; ValueError when it would not fit (a gcal
+    message is at most 4 KiB, base64 is a third bigger, and QEMU drops lines over 8 KiB)."""
+    line = f"gm {int(op)} " + " ".join(toks) if toks else f"gm {int(op)}"
+    if len(line) > GM_LINE_MAX:
+        raise ValueError("gcall message too long")
+    return line
+
+
+def normalize_locale(tag: str) -> str:
+    """`en_US` / `en-us` -> `en-US`; "" when it is not a language-REGION tag the guest's
+    SetLocale accepts (it must contain a '-')."""
+    t = str(tag or "").strip().replace("_", "-")
+    parts = t.split("-")
+    if len(parts) == 2:
+        t = parts[0].lower() + "-" + parts[1].upper()
+    elif len(parts) == 3:
+        t = parts[0].lower() + "-" + parts[1].title() + "-" + parts[2].upper()
+    return t if LOCALE_RE.match(t) else ""
+
+
+def parse_launcher_activity(out: str, pkg: str) -> str:
+    """The fully-qualified activity class from `cmd package resolve-activity --brief` output
+    ("pkg/.Main" -> "pkg.Main", "pkg/pkg.ui.Main" -> "pkg.ui.Main"), "" if the package has no
+    launcher. The guest's LaunchActivity fails (-1) for the short ".Main" form (measured)."""
+    for line in reversed([l.strip() for l in out.splitlines() if l.strip()]):
+        if "/" in line and " " not in line:
+            comp_pkg, _, cls = line.partition("/")
+            if comp_pkg == pkg:
+                cls = pkg + cls if cls.startswith(".") else cls
+                if ACT_RE.match(cls):
+                    return cls
+    return ""
+
+
+def read_status_blob(raw: bytes, count: int) -> Optional[tuple[int, list[str]]]:
+    """A completion hcall `[i status][s ...]*count` -> (signed status, strings), or None."""
+    if len(raw) < 4:
+        return None
+    (st,) = struct.unpack_from("<i", raw, 0)
+    if count == 0:
+        return st, []
+    r = read_strings(raw, 1, count)
+    return (st, r[1]) if r else None
+
+
 class GuestLink(QObject):
     """One per player pane, on its controls channel."""
 
@@ -119,7 +189,17 @@ class GuestLink(QObject):
         self._tz_sent = ""
         self._asking = False
         self._last_ask = 0.0
-        self._handlers: dict[int, Callable[[bytes], None]] = {HC_OPEN_URL: self._on_open_url}
+        self._waiting: dict[int, list] = {}            # completion hcall -> callbacks, in order
+        self._installs: dict[str, Callable] = {}       # attempt id -> callback (hcall 38)
+        self._agent: dict[str, Callable] = {}          # request id -> callback (hcall 70)
+        self._handlers: dict[int, Callable[[bytes], None]] = {
+            HC_OPEN_URL: self._on_open_url,
+            HC_LOCALE_DONE: lambda r: self._done(HC_LOCALE_DONE, 0, r),
+            HC_LAUNCH_DONE: lambda r: self._done(HC_LAUNCH_DONE, 0, r),
+            HC_STOP_DONE: lambda r: self._done(HC_STOP_DONE, 0, r),
+            HC_INSTALL_DONE: self._on_install_done,
+            HC_AGENT_DONE: self._on_agent_done,
+        }
         ch.connected.connect(self._on_connected)
         ch.line.connect(self._on_line)
         self._timer = QTimer(self, interval=60_000)      # the host zone changed (travel, DST rule)
@@ -206,3 +286,130 @@ class GuestLink(QObject):
         if box.clickedButton() is opn:
             QDesktopServices.openUrl(QUrl(url))
             self._flash("opened a link from Android in your browser")
+
+    # -- host -> guest commands (gcal spec 3) --------------------------------------------
+    def send_gm(self, op: int, *toks: str) -> bool:
+        """One typed gcall through QEMU's `gm` line; False when the channel is closed or the
+        message does not fit. QEMU validates it again."""
+        if not self.ch.is_open:
+            return False
+        try:
+            line = gm_line(op, *toks)
+        except ValueError:
+            return False
+        self.ch.send(line)
+        self.ch.flush()
+        return True
+
+    def _expect(self, hid: int, cb: Optional[Callable], timeout_s: float = 30.0) -> None:
+        """Call `cb(status, strings)` for the next completion hcall `hid` (the guest answers
+        these in order for one kind), or `cb(None, [])` after `timeout_s` without one."""
+        if cb is None:
+            return
+        q = self._waiting.setdefault(hid, [])
+        entry = [cb]
+        q.append(entry)
+
+        def expire() -> None:
+            if entry in q:
+                q.remove(entry)
+                cb(None, [])
+        QTimer.singleShot(int(timeout_s * 1000), self, expire)
+
+    def _done(self, hid: int, count: int, raw: bytes) -> None:
+        r = read_status_blob(raw, count)
+        q = self._waiting.get(hid) or []
+        if r is None:
+            return
+        if q:
+            q.pop(0)[0](r[0], r[1])
+
+    def open_url(self, url: str) -> bool:
+        """Open an http(s) URL in the guest's browser (gcall 0x3f4 LaunchUrl: ACTION_VIEW, no
+        reply). False when it is not a plain http/https URL or the channel is closed."""
+        u = safe_url(url.strip())
+        return bool(u) and self.send_gm(OP_LAUNCH_URL, s_tok(u))
+
+    def launch(self, pkg: str, activity: str, cb: Optional[Callable] = None) -> bool:
+        """gcall 0x3f3 LaunchActivity (reply hcall 40: status 0 = ok)."""
+        if not (PKG_RE.match(pkg) and len(pkg) <= 200 and ACT_RE.match(activity)):
+            return False
+        if not self.send_gm(OP_LAUNCH_ACTIVITY, s_tok(pkg), s_tok(activity), s_tok("")):
+            return False
+        self._expect(HC_LAUNCH_DONE, lambda st, _s: cb and cb(st), 30.0)
+        return True
+
+    def stop_app(self, pkg: str, cb: Optional[Callable] = None) -> bool:
+        """gcall 0x409 StopApp = force-stop (reply hcall 49)."""
+        if not (PKG_RE.match(pkg) and len(pkg) <= 200):
+            return False
+        if not self.send_gm(OP_STOP_APP, s_tok(pkg)):
+            return False
+        self._expect(HC_STOP_DONE, lambda st, _s: cb and cb(st), 30.0)
+        return True
+
+    def set_locale(self, tag: str, cb: Optional[Callable] = None) -> bool:
+        """gcall 0x3ea SetLocale (reply hcall 35: status 0 = changed)."""
+        t = normalize_locale(tag)
+        if not t or not self.send_gm(OP_SET_LOCALE, s_tok(t)):
+            return False
+        self._expect(HC_LOCALE_DONE, lambda st, _s: cb and cb(st), 30.0)
+        return True
+
+    def install_apk(self, rel_name: str, cb: Callable, timeout_s: float = 600.0) -> bool:
+        """gcall 0x3ef InstallApk for `rel_name` under the guest's share. The reply is hcall 38
+        `[i status][s apk][s error][s attemptId][s package]`, matched by the attempt id; `cb(status,
+        error, package)` runs once, with status None when nothing came back in `timeout_s`."""
+        attempt = uuid.uuid4().hex
+        if not self.send_gm(OP_INSTALL_APK, s_tok(rel_name), s_tok(attempt), s_tok("openstacks")):
+            return False
+        self._installs[attempt] = cb
+
+        def expire() -> None:
+            c = self._installs.pop(attempt, None)
+            if c is not None:
+                c(None, "no answer from the guest", "")
+        QTimer.singleShot(int(timeout_s * 1000), self, expire)
+        return True
+
+    def _on_install_done(self, raw: bytes) -> None:
+        r = read_status_blob(raw, 4)
+        if r is None:
+            return
+        st, (_apk, err, attempt, pkg) = r
+        cb = self._installs.pop(attempt, None) if ATTEMPT_RE.match(attempt) else None
+        if cb is not None:
+            cb(st, err, pkg)
+
+    def agent_transfer(self, op: int, request_id: str, json_text: str, cb: Callable,
+                       timeout_s: float = 300.0) -> bool:
+        """Tiramisu's BstCommandProcessor agent (gcall 0x419 import / 0x41a export, JSON). The
+        reply is hcall 70 `[s requestId][s resultJson]`, matched by the request id; `cb(result
+        dict or None)` runs once (None: no answer, or an answer that is not the expected JSON)."""
+        if op not in (OP_AGENT_IMPORT, OP_AGENT_EXPORT) or not ATTEMPT_RE.match(request_id):
+            return False
+        if not self.send_gm(op, s_tok(request_id), s_tok(json_text)):
+            return False
+        self._agent[request_id] = cb
+
+        def expire() -> None:
+            c = self._agent.pop(request_id, None)
+            if c is not None:
+                c(None)
+        QTimer.singleShot(int(timeout_s * 1000), self, expire)
+        return True
+
+    def _on_agent_done(self, raw: bytes) -> None:
+        r = read_strings(raw, 0, 2)
+        if r is None:
+            return
+        rid, res = r[1]
+        cb = self._agent.pop(rid, None) if ATTEMPT_RE.match(rid) else None
+        if cb is None:
+            return
+        import json
+        try:
+            d = json.loads(res)
+        except ValueError:
+            d = None
+        cb(d if isinstance(d, dict) else None)

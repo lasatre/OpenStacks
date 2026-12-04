@@ -1640,6 +1640,62 @@ def check_guestlink_helpers() -> None:
             f"decode={a}{b} strings={c}{d}{e} urls={f} gmax={g} zone={z or '-'}")
 
 
+def check_guestlink_commands() -> None:
+    """GuestLink host -> guest commands (NOTES 10ah.3): the `gm` line encoding (what QEMU's
+    ost_gcal_typed decodes), locale and launcher-activity parsing, completion matching."""
+    import base64 as b64
+    import struct
+    from . import guestlink as G
+
+    def dec(line: str) -> bytes:
+        """What QEMU builds from a gm line (the C parser, re-done here for the test)."""
+        p = line.split(" ")
+        assert p[0] == "gm"
+        body = b""
+        for t in p[2:]:
+            if t[0] == "i":
+                body += struct.pack("<I", int(t[1:]))
+            elif t[0] == "q":
+                body += struct.pack("<Q", int(t[1:]))
+            elif t[0] == "s":
+                raw = b64.b64decode(t[1:])
+                body += struct.pack("<I", len(raw) + 1) + raw + b"\0"
+        return struct.pack("<II", int(p[1]), 8 + len(body)) + body
+
+    m = dec(G.gm_line(G.OP_LAUNCH_URL, G.s_tok("https://a.b")))          # spec 3.1 example
+    a = m == (bytes.fromhex("f4030000" "18000000" "0c000000") + b"https://a.b\0")
+    m = dec(G.gm_line(G.OP_INSTALL_APK, G.s_tok("x.apk"), G.s_tok("id"), G.s_tok("src")))
+    b = struct.unpack_from("<II", m) == (0x3ef, 0x14 + 6 + 3 + 4)       # n1+n2+n3+0x14
+    c = dec(G.gm_line(G.OP_LAUNCH_ACTIVITY, G.s_tok("p.q"), G.s_tok(".M"), G.s_tok(""))) \
+        .endswith(struct.pack("<I", 1) + b"\0")
+    d = (G.gm_line(1022, "q5", G.s_tok("z")) == "gm 1022 q5 " + G.s_tok("z")
+         and G.i32(-1) == "i4294967295")
+    try:
+        G.gm_line(G.OP_AGENT_IMPORT, G.s_tok("x" * 7000))
+        e = False
+    except ValueError:
+        e = True
+    f = (G.normalize_locale("de_de") == "de-DE" and G.normalize_locale("zh-hans-cn") == "zh-Hans-CN"
+         and G.normalize_locale("en") == "" and G.normalize_locale("e-US") == ""
+         and G.normalize_locale("en-US; rm") == "")
+    g = (G.parse_launcher_activity("priority=0 preferredOrder=0\ncom.a.b/.Main\n", "com.a.b") == "com.a.b.Main"
+         and G.parse_launcher_activity("com.a.b/com.a.b.ui.Main", "com.a.b") == "com.a.b.ui.Main"
+         and G.parse_launcher_activity("No activity found", "com.a.b") == ""
+         and G.parse_launcher_activity("other/.Main", "com.a.b") == "")
+    ok_pkg = G.PKG_RE.match("com.android.settings") and not G.PKG_RE.match("a;b.c") \
+        and not G.PKG_RE.match("nodots") and not G.PKG_RE.match("a.b c")
+    blob = struct.pack("<i", 0)
+    for sx in (b"/mnt/x.apk", b"", b"0123456789abcdef0123456789abcdef", b"com.a.b"):
+        blob += struct.pack("<I", len(sx) + 1) + sx + b"\0"
+    r = G.read_status_blob(blob, 4)
+    h = r is not None and r[0] == 0 and r[1][3] == "com.a.b" and r[1][2].isalnum()
+    h = h and G.read_status_blob(struct.pack("<i", -1), 0) == (-1, []) \
+        and G.read_status_blob(b"\0\0", 0) is None and G.read_status_blob(blob[:-3], 4) is None
+    ok = a and b and c and d and e and f and g and bool(ok_pkg) and h
+    _record(PASS if ok else FAIL, "guestlink: gm encoding, locale, launcher activity, completions",
+            f"gm={a}{b}{c}{d}{e} locale={f} activity={g} pkg={bool(ok_pkg)} blob={h}")
+
+
 def check_window_state() -> None:
     """Player window per instance (NOTES 10ag.3): the file round-trips, junk entries are
     ignored, the saved corner is kept on its screen, a corner on no screen (monitor gone)
@@ -2270,6 +2326,7 @@ def main() -> int:
     check_gamepad_virtual_sdl()
     check_home_rotation()
     check_guestlink_helpers()
+    check_guestlink_commands()
     check_window_state()
     check_wheel_gestures()
     check_camera_rotation()

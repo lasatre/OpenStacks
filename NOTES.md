@@ -2372,6 +2372,56 @@ confirmation box: `open_url_prompt.png` (a synthetic `H 26` line into a running 
 leaves the browser alone). Selftest `check_guestlink_helpers`. Not checked: an end-to-end
 hcall 26 from a guest app (it needs an app that sets `openOnHostBrowser`), Android 11 and 7.
 
+### 10ah.3 Host -> guest commands (`gm`): open URL, install without adb, launch/stop, language
+
+Spec: `docs/re/gcal_commands_spec.md`. QEMU gets a typed gcall line, `gm <op> <tok>...` with
+`i<u32>`, `q<u64>` and `s<base64>` tokens, which `ost_gcal_typed` turns into the exact message
+HD-Player's encoder writes (`{op, total, fields}`, a string as `u32 len+1, bytes, NUL`). It refuses
+the whole line on a bad token or number, a NUL inside a string, a message over the guest's 4 KiB
+copy, an opcode outside the image's range (`gmax <n>`, sent by the front-end: 0x412, Tiramisu
+0x41b) and the three opcodes nobody should send (0x3e8/0x3e9 wipe Play/GMS data, 0x3f9 has its own
+line, 0x402 is internal). The log says `gm op=0x.. total=N`, never the strings (URLs, paths). 0x3ed
+and 0x3fe join the "latest replaces the queued one" set.
+
+Front-end (`GuestLink` in `guestlink.py`, one per pane; no new rail button, the rail is at its
+height limit [10ag.3]):
+
+* **Open a URL in Android**: Ctrl+L or right-click the tab, a URL dropped on the player window
+  (a link dragged from a browser). http/https only (the guest would open any scheme, `intent:`
+  included); gcall 0x3f4. A drop does not ask, the user just did it.
+* **Install an APK without adb**: `PlayerPane.install_apk` with one `.apk`, a share configured
+  and mounted and the controls channel open copies it (a real copy) into a staging folder of the
+  share (`transfer.stage_apk`, the existing `SharedFolder.stage()`: mount check, sweep of stale
+  staging folders, heartbeat) and sends gcall 0x3ef with a fresh attempt id; the guest's answer
+  (hcall 38: status, error, package) is matched by that id and shown in the status bar and the
+  Activity log; the staging folder is removed in every case. The guest's agent also drops the app
+  icon as `<package>.png` in the share root; that exact file is deleted (a plain file written since
+  the install started, three tries up to 6 s, the package name comes from the guest and is
+  checked). Several files (base + splits), no share, a share the guest has not mounted or a closed
+  channel use adb as before; so does a share failure (the reason is logged).
+* **Launch / force-stop by package**: Ctrl+Shift+L or the tab menu; the launcher activity comes
+  from `cmd package resolve-activity` over adb and is sent fully qualified (the short `.Main`
+  form fails with status -1 in the guest); stop is gcall 0x409. Completions (hcall 40, 49) show
+  the status. Package names are checked (`PKG_RE`) before anything is sent.
+* **Language from the global `locale` setting**: after each boot, `apply_locale` compares it with
+  a marker (`logs/<name>.locale`: the language last applied + the creation time of the instance's
+  /data disk) and sends gcall 0x3ea when they differ; the guest answers hcall 35. A setting that
+  has always been the default (en-US, no marker) is only recorded, so a language the user chose
+  inside Android is not undone on every boot; a re-created /data disk is treated as new. The
+  tag must be `ll-CC` or `ll-Ssss-CC` (`normalize_locale`; the guest throws without the dash). The
+  Settings dialog has no field for `locale` (it is an `instances.conf` key), so this is the only
+  way it takes effect.
+
+**Verified** on Android13 and Pie64 (shared folder pointed in memory at a scratch folder, instance
+settings untouched; `work/evidence/backlog-c/`): `padtest.apk` installed by the guest through the
+share on both ("installed as org.openstacks.padtest (by the guest, ...)", the share root empty
+afterwards), the adb fallback used by Android13 while its channel was still connecting, the
+page `https://example.com` in Chrome (`open_url_Pie64.png`), launch (status 0 on both) and force-stop
+of an app, `de-DE` then back to `en-US` in `persist.sys.locale` on both with hcall 35 status 0.
+Selftest `check_guestlink_commands` (the `gm` encoding against the spec's example, locale and
+activity parsing, completion blobs). Not checked: Android 11 and 7, the drag-and-drop of a URL
+and the tab menu by hand (the code paths they call are the ones above).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

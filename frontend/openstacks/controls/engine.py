@@ -18,6 +18,8 @@ engine runs the scheme's controls (runtime.py) and sends touch contacts back.
     MouseWheelUp, ...).
   - The left button stays Android's own touch (contact 0) unless a control needs it, e.g.
     an aiming Pan or an active MOBA skill.
+  - The wheel scrolls (a swipe) and Ctrl+wheel zooms (a pinch) when no active control uses
+    it (wheel.py, NOTES 10ag.4), so QEMU always forwards it.
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ from . import gamepad
 from .gamepad import Gamepads
 from . import padnative
 from .padnative import NativePads
+from .wheel import WheelGestures
 
 ABS_MAX = 32767
 TICK_MS = 16                         # HD-Player's tick (§3.0)
@@ -108,6 +111,8 @@ class Engine(QObject):
         self._native_mouse: Optional[int] = None   # guest uinput mouse flag, None = none
         self._lock = False
         self._caps = None
+        # the wheel when no control uses it: scroll / zoom gestures (wheel.py)
+        self.wheel = WheelGestures(self.touch_down, self.touch_move, self.touch_up)
         self._timer = QTimer(self, interval=TICK_MS)
         self._timer.timeout.connect(self._tick)
 
@@ -348,6 +353,7 @@ class Engine(QObject):
                 mask |= keys.OST_BTN_WHEEL
         if hover:
             mask |= keys.OST_BTN_HOVER
+        mask |= keys.OST_BTN_WHEEL               # unused by the scheme: scroll/zoom (wheel.py)
         lock = lock and self._focused
         caps = (tuple(sorted(codes)), mask, lock)
         if caps == self._caps:
@@ -403,6 +409,7 @@ class Engine(QObject):
             self._free.append(cid)
 
     def release_all(self) -> None:
+        self.wheel.forget()          # its contacts go with the "r" below
         for c in self.controls:
             c.reset()
         self.held.clear()
@@ -485,6 +492,14 @@ class Engine(QObject):
         self.dispatch(n, True)
         self.dispatch(n, False)
 
+    def wheel_used(self) -> bool:
+        """An active control of the scheme takes the wheel (Scroll, MouseZoom, SmartScroll,
+        NativeCursor, a key bound to MouseWheelUp/Down): then it gets it, as before."""
+        if not self.enabled:
+            return False
+        return any(c.active and set(keys.MOUSE_WHEEL) & c.bound_names()
+                   for c in self.controls)
+
     def pan(self):
         from .runtime import Pan
         return next((c for c in self.controls if isinstance(c, Pan) and c.active), None)
@@ -519,10 +534,15 @@ class Engine(QObject):
                 if len(p) >= 4:
                     self.cursor = (self._pct(p[2]), self._pct(p[3]))
                 delta = int(p[1])
-                self.mouse("wheel", delta=delta)
-                n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
-                self.dispatch(n, True)
-                self.dispatch(n, False)
+                mods = int(p[4]) if len(p) >= 5 else 0   # older QEMU: no modifiers
+                if self.wheel_used():
+                    if not mods & 4:                      # schemes know the vertical wheel
+                        self.mouse("wheel", delta=delta)
+                        n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
+                        self.dispatch(n, True)
+                        self.dispatch(n, False)
+                elif self.native_touch:
+                    self.wheel.on_wheel(delta, mods, *self.cursor, now())
             elif kind == "M":
                 self.cursor = (self._pct(p[1]), self._pct(p[2]))
                 self.mouse("move")
@@ -596,5 +616,7 @@ class Engine(QObject):
         for c in list(self.controls):
             if c.active:
                 c.tick(t)
+        if self.wheel.active:
+            self.wheel.tick(t)
         self.update_capture()
         self.ch.flush()

@@ -81,6 +81,10 @@ const uint8_t *gr_render_frame(unsigned *seq, int *w, int *h);
 #define OST_BTN_X2      16u
 #define OST_BTN_WHEEL   32u
 #define OST_BTN_HOVER   64u          /* report pointer motion with no button held */
+/* wheel modifiers, the 4th field of "W <delta> <vx> <vy> <mods>" (NOTES 10ag.4) */
+#define OST_WHEEL_CTRL  1u
+#define OST_WHEEL_SHIFT 2u
+#define OST_WHEEL_HORIZ 4u           /* a horizontal wheel/tilt: + = right */
 
 /* bst_vmsg.c */
 bool ost_input_connected(void);

@@ -2803,7 +2803,8 @@ static void rcTryParse(GrSock *s, uint32_t relocBytes, uint8_t *win)
 typedef struct GrInputEv {
     int kind;                        /* 0 = pointer, 1 = key (qnum), 2 = key (evdev),
                                         3 = other mouse button (qnum = OST_BTN_*),
-                                        4 = wheel (qnum = delta, 120 a notch, + = up),
+                                        4 = wheel (qnum = delta, 120 a notch, + = up;
+                                            down = OST_WHEEL_* modifiers),
                                         5 = relative motion while locked (x, y),
                                         6 = focus (down), 7 = orientation (down) */
     int x, y, down;                  /* pointer: 0..0x7fff panel, button 1/0,
@@ -2944,7 +2945,7 @@ static void gr_input_bh(void *opaque)
     }
     case 4:
         if (ost_input_buttons() & OST_BTN_WHEEL) {
-            ost_input_printf("W %d %d %d", e->qnum, e->vx, e->vy);
+            ost_input_printf("W %d %d %d %d", e->qnum, e->vx, e->vy, e->down);
         }
         break;
     case 5:
@@ -3197,10 +3198,15 @@ static bool gr_input_msg(HWND h, UINT m, WPARAM w, LPARAM l)
         gr_button(h, l, 3, b, down);
         return true;
     }
-    case WM_MOUSEWHEEL: {
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) };   /* screen coordinates */
+        WORD ks = GET_KEYSTATE_WPARAM(w);
+        int mods = ((ks & MK_CONTROL) ? OST_WHEEL_CTRL : 0) |
+                   ((ks & MK_SHIFT) ? OST_WHEEL_SHIFT : 0) |
+                   (m == WM_MOUSEHWHEEL ? OST_WHEEL_HORIZ : 0);
         ScreenToClient(h, &p);
-        gr_button(h, MAKELPARAM(p.x, p.y), 4, GET_WHEEL_DELTA_WPARAM(w), 0);
+        gr_button(h, MAKELPARAM(p.x, p.y), 4, GET_WHEEL_DELTA_WPARAM(w), mods);
         return true;
     }
     case WM_SETCURSOR:

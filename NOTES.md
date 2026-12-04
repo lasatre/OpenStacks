@@ -2129,6 +2129,47 @@ different sizes (Android13 816, Pie64 600) switch sizes with the tab, the positi
 `check_window_state`. Not verified: Linux (the snap path), mixed-DPI monitors (none attached),
 restoring a maximized window.
 
+### 10ag.4 Mouse wheel on the native display: scroll and Ctrl+wheel zoom
+
+**What the guest offers.** bstinput takes touch frames only (type 2 on the older kernels, type 5
+multi-touch on Android 13's); there is no scroll event. The only other pointer device is BlueStacks'
+uinput "Bluestacks Mouse Device" (gcall 0x3f8 create, 0x3fd `SendMouseData(action, x, y, wheel)`,
+NativeCursor), which would give real `ACTION_SCROLL` events but turns every click into a mouse click
+and shows a pointer. BlueStacks itself scrolls with its Scroll control (a swipe at the cursor) and
+zooms with MouseZoom (two fingers, Ctrl), kmm_controls.md 3.13/3.14. Decision: the same, as touch
+gestures, for every app where the game controls scheme does not use the wheel.
+
+**QEMU.** The wheel already reached the front-end as `W <delta> <vx> <vy>` when it captured
+`OST_BTN_WHEEL`, else it was dropped. The line now has a 4th field with `OST_WHEEL_CTRL` (1),
+`_SHIFT` (2) and `_HORIZ` (4): Win32 from `GET_KEYSTATE_WPARAM`, plus `WM_MOUSEHWHEEL` (tilt,
++ = right); X11 from the button event's state, plus buttons 6/7 (horizontal). An older front-end
+reads the first three fields as before.
+
+**Front-end** (`controls/wheel.py`, `WheelGestures`, run by the controls engine's 16 ms tick): the
+engine always captures the wheel now; it goes to the scheme as before when an active control binds
+`MouseWheelUp/Down` (Scroll, MouseZoom, SmartScroll, NativeCursor, a key), else to the gestures:
+- wheel: one finger (a free engine contact, 1..15) at the cursor moves 12 % of the view per notch at
+  350 %/s (wheel down = finger up = content down), further notches extend the same swipe, and the
+  finger rests 100 ms before lifting so Android sees no fling: the content stops where the wheel
+  did (one notch up then one down came back to the identical frame). Near an edge the swipe starts
+  further in. Shift+wheel and a horizontal wheel swipe sideways.
+- Ctrl+wheel: two fingers 45 % of the view width apart around the cursor spread (wheel up = zoom in)
+  or pinch by 8 % per notch at 120 %/s, never closer than 30 %, and lift 250 ms after the last notch.
+  Android's `ScaleGestureDetector` ignores spans below `config_minScalingSpan` (27 mm, about 255 px
+  at 240 dpi): the first version (20 % apart, down to 6 %) zoomed in but never out.
+Ctrl itself still reaches the guest (no app reacted to it during the tests). Multi-touch mode
+(BlueStacks' right-button "multi-touch" tool) is not done: the side bar button stays a stub.
+
+**Verified** on Android13 with real wheel input (SendInput) on the embedded screen
+(`work/evidence/backlog-b/wheel_*.png`, `zoom_*.png`): Settings > All apps scrolled 3 notches down,
+6 down, 3 up (the list went back to the top); Gallery (`com.android.gallery3d`) on a pushed grid
+image: Ctrl+4 notches up zoomed in about 4x, Ctrl+2 and 2 more down zoomed out step by step, Ctrl+3
+up in again; Shift+wheel panned the zoomed image sideways; `getevent` shows one tracking id per
+swipe, two for a pinch. Selftest `check_wheel_gestures`. The Linux QEMU build compiles (OpenStacksDev,
+`build_linux_1.log`); X11 wheel modifiers and buttons 6/7 were not run live. Chrome was not used
+(first-run screens); a horizontal tilt wheel was not available (the code path is the Shift one with
+the sign reversed, covered by the selftest).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

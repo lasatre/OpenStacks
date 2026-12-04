@@ -1631,6 +1631,80 @@ def check_window_state() -> None:
             f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge}")
 
 
+def check_wheel_gestures() -> None:
+    """Wheel on the native display (NOTES 10ag.4): a notch down swipes one finger up by AMP and
+    lifts it after resting HOLD_S (no fling), more notches extend the same swipe, Shift and a
+    horizontal wheel swipe sideways, Ctrl+wheel moves two fingers apart / together and never
+    pinches below ZOOM_MIN, a swipe near an edge starts further in; the engine leaves the
+    wheel to a scheme control that binds it."""
+    from .controls import wheel as W
+    ev: list[tuple] = []
+    ids = iter(range(1, 100))
+
+    def down(x, y):
+        i = next(ids)
+        ev.append(("d", i, round(x, 1), round(y, 1)))
+        return i
+    g = W.WheelGestures(down, lambda i, x, y: ev.append(("m", i, round(x, 1), round(y, 1))),
+                        lambda i: ev.append(("u", i)))
+
+    def run(t0, t1):
+        t = t0
+        while t < t1:
+            g.tick(t)
+            t += 0.016
+        return t1
+    g.on_wheel(-120, 0, 50.0, 50.0, 0.0)
+    t = run(0.0, 0.02)
+    g.on_wheel(-120, 0, 50.0, 50.0, t)                   # a second notch extends it
+    run(t, 1.0)
+    moves = [e for e in ev if e[0] == "m"]
+    ok_swipe = (ev[0] == ("d", 1, 50.0, 50.0) and moves[-1][3] == 50.0 - 2 * W.AMP
+                and ev[-1] == ("u", 1) and sum(e[0] == "d" for e in ev) == 1
+                and all(e[2] == 50.0 for e in moves))
+    ev.clear()
+    g.on_wheel(120, 0, 50.0, 97.0, 0.0)                   # up near the bottom edge
+    run(0.0, 1.0)
+    start_low = ev[0][3] <= 100.0 - W.EDGE - W.AMP + 0.1 and ev[-1][0] == "u"
+    ev.clear()
+    g.on_wheel(-120, W.SHIFT, 50.0, 50.0, 0.0)            # Shift+down: content right, finger left
+    run(0.0, 1.0)
+    shift = [e for e in ev if e[0] == "m"][-1][2] == 50.0 - W.AMP
+    ev.clear()
+    g.on_wheel(120, W.HORIZ, 50.0, 50.0, 0.0)             # tilt right: finger left too
+    run(0.0, 1.0)
+    tilt = [e for e in ev if e[0] == "m"][-1][2] == 50.0 - W.AMP
+    ev.clear()
+    g.on_wheel(240, W.CTRL, 50.0, 50.0, 0.0)              # Ctrl + 2 notches up: spread
+    run(0.0, 2.0)
+    d1 = [e for e in ev if e[0] == "d"]
+    m = [e for e in ev if e[0] == "m"]
+    spread = (len(d1) == 2 and abs((d1[1][2] - d1[0][2]) - W.ZOOM_START) < 0.2
+              and abs((m[-1][2] - m[-2][2]) - (W.ZOOM_START + 2 * W.ZOOM_AMP)) < 0.2
+              and ev[-1][0] == "u" and not g.active)
+    ev.clear()
+    g.on_wheel(-1200, W.CTRL, 50.0, 50.0, 0.0)            # 10 notches down: stops at ZOOM_MIN
+    run(0.0, 3.0)
+    m = [e for e in ev if e[0] == "m"]
+    pinch = abs((m[-1][2] - m[-2][2]) - W.ZOOM_MIN) < 0.2 and not g.active
+    # the engine: a Scroll control in the scheme takes the wheel
+    from PySide6.QtCore import QCoreApplication
+    _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841 (sockets, timers)
+    from .controls.engine import Engine
+    from .controls import runtime
+    e = Engine(1)
+    free = not e.wheel_used()
+    sc = runtime.Scroll(e, {"Type": "Scroll"})
+    sc.active = True
+    e.controls = [sc]
+    used = e.wheel_used()
+    e.ch.stop()
+    ok = ok_swipe and start_low and shift and tilt and spread and pinch and free and used
+    _record(PASS if ok else FAIL, "wheel -> scroll swipe / Ctrl+wheel pinch (native display)",
+            f"swipe={ok_swipe} edge={start_low} shift={shift} tilt={tilt} spread={spread} "
+            f"pinch={pinch} scheme-takes-wheel={free and used}")
+
+
 def check_camera_rotation() -> None:
     """Camera frames for a rotated display (NOTES 10ag.2): turned against the rotation (front
     and back alike), then cropped to the guest's size; a landscape display is unchanged. A
@@ -2056,6 +2130,7 @@ def main() -> int:
     check_gamepad_virtual_sdl()
     check_home_rotation()
     check_window_state()
+    check_wheel_gestures()
     check_camera_rotation()
     check_hmp_parse()
     check_clipboard_helpers()

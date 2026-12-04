@@ -247,8 +247,16 @@ static void grx_event(XEvent *e)
         if (b == Button1) {
             g_xMouseDown = down;
             grx_pointer(e->xbutton.x, e->xbutton.y, down);
-        } else if (b == Button4 || b == Button5) {          /* wheel: presses only */
-            if (down) grx_button(4, e->xbutton.x, e->xbutton.y, b == Button4 ? 120 : -120, 0);
+        } else if (b == Button4 || b == Button5 || b == 6 || b == 7) {
+            /* wheel (6/7: horizontal, 7 = right): presses only, with the modifiers */
+            unsigned st = e->xbutton.state;
+            int mods = ((st & ControlMask) ? OST_WHEEL_CTRL : 0) |
+                       ((st & ShiftMask) ? OST_WHEEL_SHIFT : 0) |
+                       (b >= 6 ? OST_WHEEL_HORIZ : 0);
+            if (down) {
+                grx_button(4, e->xbutton.x, e->xbutton.y,
+                           (b == Button4 || b == 7) ? 120 : -120, mods);
+            }
         } else if (b == Button2 || b == Button3 || b == 8 || b == 9) {
             grx_button(3, e->xbutton.x, e->xbutton.y,
                        b == Button3 ? OST_BTN_RIGHT : b == Button2 ? OST_BTN_MIDDLE

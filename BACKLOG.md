@@ -18,9 +18,10 @@ brackets). Move an item to NOTES when it lands.
   which games are opened.
 
 ## Display / UX
-- **Mouse wheel and multi-touch on the native display** - the embedded renderer window only
-  forwards left-button drags (one finger) and keys [10m]. BlueStacks maps the wheel to
-  scroll/zoom and has a multi-touch mode.
+- **Multi-touch mode** - the wheel scrolls and Ctrl+wheel zooms on the native display
+  [10ag.4]; BlueStacks' multi-touch tool (right button as a second finger) is not done, the side
+  bar button is a stub. The VNC display has no wheel at all (RFB 3.x has no wheel event; its
+  pointer buttons 4/5 could carry it).
 - **Keymap editor** (game controls overlay, BlueStacks' signature feature) - the button is a
   stub.
 - **Player window minimum height** - the side bar's buttons keep the player's screen area at

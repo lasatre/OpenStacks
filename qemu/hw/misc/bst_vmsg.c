@@ -57,6 +57,7 @@
 #include "chardev/char-fe.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
+#include "ost_chan_auth.h"
 
 #define TYPE_BST_VMSG "bstvmsg"
 OBJECT_DECLARE_SIMPLE_TYPE(BstVmsgState, BST_VMSG)
@@ -167,7 +168,11 @@ typedef struct BstVmsgState {
      * front-end's key mapping engine over the "input" chardev; contact 0 stays the
      * host pointer. Frames carry every contact (type 2) or every active slot (type 5). */
     CharFrontend input;
-    bool input_open;
+    bool input_open;                /* connected AND authenticated: lines flow both ways */
+    bool input_conn;                /* connected, waiting for "auth <token>" (NOTES 10af.4) */
+    char *tokenfile;
+    char *token;                    /* NULL: no tokenfile given, the channel is open to all */
+    QEMUTimer *auth_timer;          /* drops a connection that does not authenticate */
     char inbuf[VMSG_INBUF_SIZE];
     unsigned inlen;
     bool inover;                    /* the current line outgrew inbuf: dropped at its newline */
@@ -1332,12 +1337,73 @@ static int ost_input_can_read(void *opaque)
     return 4096;
 }
 
+static void ost_input_opened(BstVmsgState *s)
+{
+    s->input_open = true;
+    s->input_conn = false;
+    s->inlen = 0;
+    s->inover = false;
+    s->clip_mode = 0;                /* until the front-end says */
+    fprintf(stderr, "[bstvmsg] game controls connected%s\n",
+            s->token ? " (authenticated)" : "");
+    ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
+    if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
+        ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
+    }
+}
+
+/* Unauthenticated: read nothing more, drop the connection from the timer (not from inside
+ * the chardev's read callback). */
+static void ost_auth_reject(BstVmsgState *s, const char *why)
+{
+    s->input_conn = false;
+    fprintf(stderr, "[bstvmsg] controls connection refused: %s\n", why);
+    timer_mod(s->auth_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+}
+
+static void ost_auth_expire(void *opaque)
+{
+    BstVmsgState *s = opaque;
+
+    if (s->input_open) {
+        return;
+    }
+    if (s->input_conn) {
+        s->input_conn = false;
+        fprintf(stderr, "[bstvmsg] controls connection refused: no auth within %d ms\n",
+                OST_AUTH_TIMEOUT_MS);
+    }
+    qemu_chr_fe_disconnect(&s->input);
+}
+
 static void ost_input_read(void *opaque, const uint8_t *buf, int size)
 {
     BstVmsgState *s = opaque;
 
     for (int i = 0; i < size; i++) {
         char c = (char)buf[i];
+        if (!s->input_open) {               /* the first line must be "auth <token>" */
+            if (!s->input_conn) {
+                return;                     /* refused: the drop is scheduled */
+            }
+            if (c == '\n') {
+                s->inbuf[s->inlen] = 0;
+                if (ost_auth_check(s->token, s->inbuf)) {
+                    timer_del(s->auth_timer);
+                    ost_input_opened(s);    /* the rest of buf is ordinary lines */
+                } else {
+                    ost_auth_reject(s, "wrong first line");
+                    return;
+                }
+            } else if (c != '\r') {
+                if (s->inlen >= OST_TOKEN_MAX + 8) {
+                    ost_auth_reject(s, "overlong first line");
+                    return;
+                }
+                s->inbuf[s->inlen++] = c;
+            }
+            continue;
+        }
         if (c == '\n') {
             if (s->inover) {                     /* too long: dropped whole, never run cut */
                 fprintf(stderr, "[bstvmsg] controls line over %u bytes dropped\n",
@@ -1363,16 +1429,26 @@ static void ost_input_event(void *opaque, QEMUChrEvent ev)
     BstVmsgState *s = opaque;
 
     if (ev == CHR_EVENT_OPENED) {
-        s->input_open = true;
         s->inlen = 0;
         s->inover = false;
-        s->clip_mode = 0;                /* until the front-end says */
-        fprintf(stderr, "[bstvmsg] game controls connected\n");
-        ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
-        if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
-            ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
+        if (!s->token) {
+            ost_input_opened(s);
+            return;
         }
+        /* nothing in or out until the front-end proves it has the token */
+        s->input_open = false;
+        s->input_conn = true;
+        timer_mod(s->auth_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + OST_AUTH_TIMEOUT_MS);
     } else if (ev == CHR_EVENT_CLOSED) {
+        bool was_open = s->input_open;
+
+        s->input_conn = false;
+        if (s->auth_timer) {
+            timer_del(s->auth_timer);
+        }
+        if (!was_open) {
+            return;                         /* never authenticated: nothing to undo */
+        }
         s->input_open = false;
         s->clip_mode = 0;
         ost_out_reset(s);
@@ -1583,6 +1659,16 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     qemu_add_machine_init_done_notifier(&s->init_done);
 
     s->outq = g_string_new(NULL);
+    if (s->tokenfile && *s->tokenfile) {
+        s->token = ost_auth_load(s->tokenfile, "bstvmsg", errp);
+        if (!s->token) {
+            return;
+        }
+    } else if (qemu_chr_fe_backend_connected(&s->input)) {
+        fprintf(stderr, "[bstvmsg] controls channel has no tokenfile: any local process "
+                "may connect\n");
+    }
+    s->auth_timer = timer_new_ms(QEMU_CLOCK_REALTIME, ost_auth_expire, s);
     if (qemu_chr_fe_backend_connected(&s->input)) {
         g_vmsg = s;
         qemu_chr_fe_set_handlers(&s->input, ost_input_can_read, ost_input_read,
@@ -1595,6 +1681,7 @@ static const Property bst_vmsg_props[] = {
     DEFINE_PROP_STRING("propsfile", BstVmsgState, propsfile),
     DEFINE_PROP_BOOL("touch-mt", BstVmsgState, touch_mt, false),
     DEFINE_PROP_CHR("input", BstVmsgState, input),
+    DEFINE_PROP_STRING("tokenfile", BstVmsgState, tokenfile),
 };
 
 static void bst_vmsg_class_init(ObjectClass *klass, const void *data)

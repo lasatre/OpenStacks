@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -477,7 +478,7 @@ class QemuEngine:
                 # mapping engine connects here to inject touches / receive mapped keys
                 argv += ["-chardev", f"socket,id=ostin,host=127.0.0.1,"
                                      f"port={controls_port(inst)},server=on,wait=off,nodelay=on"]
-                opts += ",input=ostin"
+                opts += ",input=ostin" + self._tokenfile_opt(inst, qemu, "bstvmsg", warnings)
                 # HD-Player-style bst.* host props (oem/version/abi_list/adb gate,
                 # graphics, locale...) from bluestacks.conf (dev/NOTES.md 10h/10i)
                 try:
@@ -517,7 +518,8 @@ class QemuEngine:
             argv += ["-chardev", f"socket,id=ostcam,host=127.0.0.1,port={camera_port(inst)},"
                                  "server=on,wait=off,nodelay=on"]
             argv += ["-device", "bstcamera,id=bstcam0,addr=0x0d,chardev=ostcam"
-                                f",shm={qemu_opt_escape(camera_shm_name(inst))}"
+                                + self._tokenfile_opt(inst, qemu, "bstcamera", warnings)
+                                + f",shm={qemu_opt_escape(camera_shm_name(inst))}"
                                 f",camera={'on' if self.camera_effective(inst) else 'off'}"
                                 + ("" if kernel_is_64bit(kernel) else ",bar2-64=off")]
 
@@ -539,6 +541,16 @@ class QemuEngine:
         if g.priority == "high":
             warnings.append("global priority=high not wired yet (needs ProcessPriorityClass)")
         return argv, warnings
+
+    def _tokenfile_opt(self, inst: Instance, qemu: str, dev: str, warnings: list[str]) -> str:
+        """`,tokenfile=<path>` for a device whose front-end channel authenticates (NOTES
+        10af.4), or "" for a QEMU build without the property (the channel then stays open to
+        every local process, as before)."""
+        if "tokenfile" not in qemu_device_props(qemu, dev):
+            warnings.append(f"this QEMU build's {dev} has no channel authentication "
+                            "(tokenfile): any local process can use its channel")
+            return ""
+        return ",tokenfile=" + qemu_opt_escape(str(self.token_path(inst.name)))
 
     @staticmethod
     def share_to_attach(inst: Instance, qemu: str, supported: set, devices: list[str],
@@ -610,6 +622,30 @@ class QemuEngine:
     def pid_path(self, name: str) -> Path:
         return self.logs_dir / f"{name}.pid"
 
+    def token_path(self, name: str) -> Path:
+        """Next to the pidfile: the per-launch secret of the controls and camera channels
+        (NOTES 10af.4). Owner-only; kept while QEMU runs so a restarted front-end can adopt
+        it."""
+        return self.logs_dir / f"{name}.token"
+
+    def channel_token(self, name: str) -> str | None:
+        """The running QEMU's channel token, None when there is none (a QEMU started by an
+        older front-end: its channels take no `auth` line)."""
+        try:
+            tok = self.token_path(name).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return tok if re.fullmatch(r"[0-9a-f]{32,64}", tok) else None
+
+    def _write_token(self, name: str) -> None:
+        write_private(self.token_path(name), secrets.token_hex(16) + "\n")
+
+    def _remove_token(self, name: str) -> None:
+        try:
+            self.token_path(name).unlink()
+        except OSError:
+            pass
+
     def audio_path(self, name: str) -> Path:
         """Next to the pidfile: the -audiodev driver the running QEMU was launched with."""
         return self.logs_dir / f"{name}.audiodrv"
@@ -638,6 +674,12 @@ class QemuEngine:
                                 f"{inst.name} looks already running: port(s) in use "
                                 f"({', '.join(busy)}). Stop the other QEMU first.")
         remove_stale_camera_shm(inst)
+        if any(",tokenfile=" in a for a in argv):
+            try:
+                self._write_token(inst.name)        # new per launch (NOTES 10af.4)
+            except OSError as e:
+                return LaunchResult(False, argv, warnings,
+                                    f"cannot write the channel token file: {e}")
         env = os.environ.copy()
         # Phase-80: the root disk is snapshot=on; QEMU's overlay ("vl.XXXXXX", can grow to
         # GBs) lives in TEMP and is left behind when QEMU is killed. Keep it per instance
@@ -751,6 +793,7 @@ class QemuEngine:
                 self.pid_path(name).unlink()
             except OSError:
                 pass
+            self._remove_token(name)
             # Linux: QEMU's own unlink of its frame file never runs (gr_render leaves through
             # _exit before QEMU's exit notifiers), so the 7 MB /dev/shm file goes here
             remove_stale_camera_shm(Instance(name=name))
@@ -811,6 +854,7 @@ class QemuEngine:
                 self.pid_path(name).unlink()
             except OSError:
                 pass
+            self._remove_token(name)
             remove_stale_camera_shm(Instance(name=name))
         return notes
 
@@ -1068,6 +1112,7 @@ class QemuEngine:
         except OSError:
             pass
         if not _pid_alive(pid):
+            self._remove_token(inst.name)
             remove_stale_camera_shm(inst)
             return True
         return False
@@ -1084,6 +1129,55 @@ class QemuEngine:
 
 
 _STRANDED: set[tuple[int, str]] = set()     # (pid, exe): a gone mount does not come back
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a small secret file only this user can read, replacing any old one. POSIX: mode
+    0600 from the start (O_EXCL after removing the old file, so a file someone else made
+    there is never reused). Windows: created with a protected DACL granting only the owner
+    and SYSTEM (inheriting the folder's ACL would let other accounts read it when the app
+    lives outside the user profile, e.g. D:\\Games\\OpenStacks). The DACL is set at creation
+    (CreateFileW's security attributes), so there is no window with a wider ACL."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    data = text.encode("ascii")
+    if sys.platform != "win32":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        return
+    import ctypes
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class SA(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+    sd = ctypes.c_void_p()
+    # P = protected (no inheritance); OW = OWNER RIGHTS, SY = SYSTEM; FA = full access
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        sa = SA(ctypes.sizeof(SA), sd, False)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        h = k32.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(sa), 1, 0x80, None)
+        if h == wintypes.HANDLE(-1).value or not h:     # GENERIC_WRITE, CREATE_NEW
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            n = wintypes.DWORD()
+            if not k32.WriteFile(h, data, len(data), ctypes.byref(n), None) or n.value != len(data):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            k32.CloseHandle(h)
+    finally:
+        k32.LocalFree(sd)
 
 
 def _path_exists(path: str, timeout: float = 1.0) -> bool | None:

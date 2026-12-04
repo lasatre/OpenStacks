@@ -1770,6 +1770,56 @@ other `adb pull` sites go through `pull_tree` too: drag-out of folders, and doub
 (now also name-checked and never overwriting an existing file in Downloads, via `place`). An unreadable folder exports
 as an empty folder (find lists only the folder itself), as before.
 
+### 10af.4 Controls and camera channels: per-launch token
+
+Both front-end channels (controls/clipboard on monitor port + 2000, camera on + 3000) were plain
+localhost TCP servers: any local process could inject touches, keys and clipboard text, read the
+guest's copies (`C` lines), claim camera frames, or just hold the socket (one client at a time). That
+includes another user's processes and a web page: a cross-origin `fetch` to `http://127.0.0.1:6449`
+delivers its request body as lines.
+
+**Scheme.** Per launch the front-end writes 16 random bytes as hex to `logs/<name>.token`, next to the
+pidfile, and QEMU's `bstvmsg` and `bstcamera` get `tokenfile=<path>` (only the path is in argv). On
+every connection QEMU reads nothing else and sends nothing (no `F`, `N`, `hello`) until the first line
+is exactly `auth <token>` (`qemu/hw/misc/ost_chan_auth.h`: constant-time compare, 32..64 lowercase
+hex). A wrong or overlong first line drops the connection at once, no line within 3 s drops it too
+(so a silent client cannot hold the single slot). A malformed or unreadable tokenfile fails realize:
+QEMU does not start rather than run open. Without `tokenfile` (manual launches, tests) the channels
+stay open as before, with a log line saying so; a QEMU build without the property gets a launch
+warning from the front-end. The front-end (`InputChannel`, `CameraBridge`) reads the token at each
+connect, so a restarted front-end adopting a running QEMU authenticates with the file; the file goes
+away with the pidfile on stop (and on a stranded-QEMU reap).
+
+**Why a file, and its protection.** Decision: a file, not argv and not an environment variable. On
+Linux argv is world-readable (`/proc/<pid>/cmdline`); the environment is same-user only, but
+adoption needs the token on disk anyway, so one mechanism serves both. POSIX: created 0600 with
+O_EXCL after removing any old file. Windows: argv and environment are readable by same-user processes
+only, but the logs folder inherits whatever ACL the app folder has (an app unpacked to e.g. D:\Games
+gives Authenticated Users read), so the file is created by `CreateFileW` with a protected DACL, OWNER
+RIGHTS + SYSTEM full access and nothing inherited (`qemu_engine.write_private`), no window with a
+wider ACL. Processes of the same user can still read it; they can equally drive adb, read the
+instance files or debug QEMU, so that is out of scope.
+
+**Windows QEMU quirk found on the way.** A disconnect QEMU starts itself (`qemu_chr_fe_disconnect`)
+left the TCP connection open on Windows: `closesocket()` returned 0 but no FIN went out, the client
+saw nothing and QEMU's side stayed in CLOSE_WAIT, one leaked socket per refused client (Linux closed
+it properly). A `shutdown()` before the close ends it, so `apply_to_tree.py` now patches
+`tcp_chr_free_connection` in `chardev/char-socket.c` with `qio_channel_shutdown(BOTH)` before
+`qio_channel_close` (`bst-patch: shutdown before close`). Found with a qtest QEMU, netstat and debug
+prints in `qemu_close_wrap` (reverted).
+
+**Verified.** `qemu/tests/chan_auth_qtest.py` (new, run by selftest `check_chan_auth_qtest`) on the
+Windows build and the Linux build in OpenStacksDev, 19/19 each: malformed tokenfile refuses to start;
+per channel: silent client dropped after 3.0 s with 0 bytes, commands without auth / wrong token /
+token minus or plus one character / 4000-byte line: 0 bytes and dropped at once, right token gets
+`F 0` / `hello 1` (CRLF accepted), the token never in QEMU's output. Live on Android13 (front-end
+closed, raw sockets, `work/evidence/backlog-a/rawauth_android13*.txt`): same results, no `clipboard to
+guest` line from the injected `clip`, no CLOSE_WAIT left (netstat). The front-end connected
+"(authenticated)" on both channels after a launch and again after being killed and restarted
+(adoption). Token file ACL checked with icacls (OWNER RIGHTS, SYSTEM only), 0600 on Linux (WSL).
+Selftest `check_channel_token`: private file, new token per launch, strict parsing, argv carries the
+path. Not checked: a Linux desktop session live (WSL only), the packaged app.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

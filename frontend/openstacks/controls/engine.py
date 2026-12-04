@@ -54,9 +54,9 @@ class Engine(QObject):
     changed = Signal()               # controls loaded / aim mode toggled (overlay redraw)
     routing = Signal(str)            # where the gamepads go now (padnative.describe)
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
-        self.ch = InputChannel(port, self)
+        self.ch = InputChannel(port, self, token=token)
         self.ch.line.connect(self._on_line)
         self.ch.connected.connect(self._on_connected)
         self.ch.disconnected.connect(self.release_all)

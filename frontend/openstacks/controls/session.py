@@ -87,7 +87,8 @@ class ControlsSession(QObject):
         self.display = display
         self.package = ""
         self.cfg_path = None
-        self.engine = Engine(controls_port(inst), self)
+        self.engine = Engine(controls_port(inst), self,
+                             token=lambda: ENGINE.channel_token(inst.name))
         self.engine.status.connect(self.status)
         self.engine.text.connect(self._type_text)
         self.engine.changed.connect(lambda: self.overlay.update())

@@ -1,7 +1,9 @@
 """The game-controls channel to QEMU (bstvmsg "input" chardev, docs/keymapping_plan.md).
 
 The channel is a persistent localhost TCP connection carrying one ASCII line per event.
-QEMU is the server, and this side reconnects whenever the instance restarts.
+QEMU is the server, and this side reconnects whenever the instance restarts. The first line
+of every connection is `auth <token>` (the per-launch secret QEMU read from its tokenfile,
+NOTES 10af.4); QEMU drops a connection that starts with anything else.
 """
 from __future__ import annotations
 
@@ -20,9 +22,10 @@ class InputChannel(QObject):
     disconnected = Signal()
     line = Signal(str)               # one event line from QEMU, without the newline
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
         self.port = int(port)
+        self._token = token or (lambda: None)     # read at each connect: a new QEMU, a new one
         self._sock = QTcpSocket(self)
         self._sock.connected.connect(self._on_connected)
         self._sock.disconnected.connect(self._on_disconnected)
@@ -58,6 +61,9 @@ class InputChannel(QObject):
     def _on_connected(self) -> None:
         self._sock.setSocketOption(QAbstractSocket.SocketOption.LowDelayOption, 1)
         self._buf = b""
+        tok = self._token()
+        if tok:                              # before anything else; never logged
+            self._sock.write(f"auth {tok}\n".encode("ascii"))
         self.connected.emit()
 
     def _on_disconnected(self) -> None:

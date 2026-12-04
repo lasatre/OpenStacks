@@ -339,6 +339,10 @@ class CameraBridge(QObject):
     def _on_connected(self) -> None:
         self._sock.setSocketOption(QAbstractSocket.SocketOption.LowDelayOption, 1)
         self._buf = b""
+        from .qemu_engine import ENGINE
+        tok = ENGINE.channel_token(self.inst.name)     # first line (NOTES 10af.4)
+        if tok:
+            self._sock.write(f"auth {tok}\n".encode("ascii"))
         self._hello = False
         self._busy = [0.0, 0.0]
 

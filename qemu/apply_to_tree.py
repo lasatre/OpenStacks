@@ -16,7 +16,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TREE = os.path.normpath(os.path.join(HERE, "..", "deps", "qemu-11.1.0"))
 
-SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h",
+SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h", "ost_chan_auth.h",
            "hvmem.c", "vmmdev.c",
            "vmmdev_shfl.c.inc", "vmmdev_shfl_host.c.inc",
            "gr_render.c", "gr_render.h", "gr_display_x11.c.inc"]
@@ -274,6 +274,32 @@ def main() -> int:
                 with open(dsa, "w", encoding="utf-8", newline="") as f:
                     f.write(src)
                 print("patched audio/dsoundaudio.c (DirectSoundCapture optional)")
+
+    # char-socket: a disconnect QEMU starts itself (bstvmsg/bstcamera dropping a client that
+    # did not authenticate, NOTES 10af.4) left the TCP connection open on Windows:
+    # closesocket() returned 0 but sent no FIN (CLOSE_WAIT forever, one leaked socket per
+    # refused client). A shutdown() first ends it. Harmless elsewhere: the socket is closed
+    # right after, and a peer that already hung up just makes shutdown() fail.
+    cs = os.path.join(tree, "chardev", "char-socket.c")
+    with open(cs, "r", encoding="utf-8", newline="") as f:
+        src = f.read()
+    if "bst-patch: shutdown before close" in src:
+        print("chardev/char-socket.c already patched")
+    else:
+        eol = "\r\n" if "\r\n" in src else "\n"
+        anchor = ("    if (s->ioc) {" + eol + "        qio_channel_close(s->ioc, NULL);" + eol)
+        if src.count(anchor) != 1:
+            print("ERROR: chardev/char-socket.c tcp_chr_free_connection close not found "
+                  "(QEMU version changed?)")
+            return 1
+        src = src.replace(anchor, (
+            "    if (s->ioc) {" + eol +
+            "        /* bst-patch: shutdown before close (Windows sent no FIN) */" + eol +
+            "        qio_channel_shutdown(s->ioc, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);" + eol +
+            "        qio_channel_close(s->ioc, NULL);" + eol))
+        with open(cs, "w", encoding="utf-8", newline="") as f:
+            f.write(src)
+        print("patched chardev/char-socket.c (shutdown before close)")
 
     print("done - now run configure and ninja")
     return 0

@@ -628,6 +628,75 @@ def check_camera_qtest() -> None:
             + ("" if out else f"; {r.stderr[-200:]}"))
 
 
+def check_channel_token() -> None:
+    """Controls/camera channel token (NOTES 10af.4), front-end side: the token file is
+    private (POSIX 0600; Windows a protected owner+SYSTEM DACL), replaced per launch,
+    parsed strictly, and named in argv only by its path (never the token itself)."""
+    import os
+    from . import qemu_engine as qe
+    bad = []
+    with tempfile.TemporaryDirectory(prefix="osttok_") as d:
+        eng = QemuEngine(logs_dir=d)
+        eng._write_token("Tok")
+        t1 = eng.channel_token("Tok")
+        eng._write_token("Tok")
+        t2 = eng.channel_token("Tok")
+        if not t1 or not t2 or t1 == t2 or len(t1) != 32:
+            bad.append(f"tokens {t1!r} {t2!r}")
+        path = eng.token_path("Tok")
+        if sys.platform == "win32":
+            out = subprocess.run(["icacls", str(path)], capture_output=True, text=True,
+                                 errors="replace").stdout
+            body = out.replace(str(path), "")
+            aces = [l.strip() for l in body.splitlines() if ":(" in l]
+            if sorted(aces) != ["NT AUTHORITY\\SYSTEM:(F)", "OWNER RIGHTS:(F)"]:
+                bad.append(f"ACL {aces}")       # exactly these two, nothing inherited
+        elif os.stat(path).st_mode & 0o077:
+            bad.append(f"mode {oct(os.stat(path).st_mode)}")
+        for junk in ("", "XYZ", "ab" * 8, "A" * 32, "0" * 65):
+            path.write_text(junk)
+            if eng.channel_token("Tok") is not None:
+                bad.append(f"accepted {junk!r}")
+        eng._remove_token("Tok")
+        if path.exists() or eng.channel_token("Tok") is not None:
+            bad.append("not removed")
+    qemu = Store().global_settings.resolved_qemu_path()
+    if qemu and "tokenfile" in qe.qemu_device_props(qemu, "bstvmsg"):
+        argv, _ = QemuEngine().build_argv(Instance(name="TokArgv"), GlobalSettings())
+        dev = [a for a in argv if a.startswith("bstvmsg")]
+        if not dev or ",tokenfile=" not in dev[0] or "TokArgv.token" not in dev[0]:
+            bad.append(f"argv {dev}")
+    _record(FAIL if bad else PASS, "channel token file (private, per launch, strict parse, argv)",
+            "; ".join(bad) if bad else "ok")
+
+
+def check_chan_auth_qtest() -> None:
+    """qemu/tests/chan_auth_qtest.py against the configured QEMU when its devices take a
+    tokenfile: raw-socket clients without the token get nothing and are dropped."""
+    from . import qemu_engine as qe
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / "qemu" / "tests" / "chan_auth_qtest.py"
+    qemu = Store().global_settings.resolved_qemu_path()
+    if not script.exists():
+        _record(SKIP, "channel auth qtest", "not a source checkout")
+        return
+    if not qemu or "tokenfile" not in qe.qemu_device_props(qemu, "bstvmsg"):
+        _record(SKIP, "channel auth qtest", "no QEMU build with channel authentication")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), qemu], capture_output=True, text=True,
+                           errors="replace", timeout=180)
+    except subprocess.TimeoutExpired:
+        _record(FAIL, "channel auth qtest", "timed out")
+        return
+    out = r.stdout.splitlines()
+    fails = [l for l in out if l.startswith("[FAIL]")]
+    _record(PASS if r.returncode == 0 else FAIL,
+            "channel auth qtest (controls + camera: no token, wrong token, silent, overlong)",
+            f"{sum(l.startswith('[PASS]') for l in out)} passed" + (f"; {fails[:3]}" if fails else "")
+            + ("" if out else f"; {r.stderr[-200:]}"))
+
+
 def check_shared_folder_argv() -> None:
     """Shared folder setting -> vbox-vmmdev sf0-* options (commas doubled) and the
     bst.shared_folders prop, decided once: BstSharedFolder only when the device really gets
@@ -1381,6 +1450,8 @@ def main() -> int:
                 f"{type(e).__name__}: {e}")
     check_camera_c_test()
     check_camera_qtest()
+    check_channel_token()
+    check_chan_auth_qtest()
     check_camera_bridge_offline()
     check_shared_folder_argv()
     check_import_dest()

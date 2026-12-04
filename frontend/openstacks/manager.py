@@ -33,6 +33,11 @@ from .qemu_engine import ENGINE as qemu_engine
 
 def run_app() -> QApplication:
     """QApplication with the shared QEMU-engine + Store singletons ready."""
+    if QApplication.instance() is None:
+        # Linux: no OpenGL behind the app's back (NOTES 10ad: Qt Multimedia's frame conversion
+        # made a GLX context and Qt aborted when GLX had no driver); set before any window
+        from .camera import cpu_frame_conversion
+        cpu_frame_conversion()
     app = QApplication.instance() or QApplication([])
     app.setOrganizationName("OpenStacks")
     from . import brand

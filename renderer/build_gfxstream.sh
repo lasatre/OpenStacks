@@ -30,15 +30,23 @@ git -C "$SRC" cat-file -e "$GFX_COMMIT" 2>/dev/null || git -C "$SRC" fetch -q --
 if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)" != "$GFX_COMMIT" ]; then
   git -C "$SRC" -c advice.detachedHead=false checkout -q "$GFX_COMMIT"
 fi
-# (patches made on a CRLF Windows checkout apply here with the CRs stripped)
-for p in "$RDIR"/gfxstream-patches/*.patch; do
-  if sed 's/\r$//' "$p" | git -C "$SRC" apply --check - >/dev/null 2>&1; then
+# The series is applied as a whole, recorded by a stamp: later patches change lines of earlier
+# ones (0005 no longer reverse-applies once 0006+ are in), so "is this patch applied?" cannot be
+# asked patch by patch. Another series (a patch added or edited) resets the tree to the pin and
+# applies it from scratch. (Patches made on a CRLF Windows checkout apply with the CRs stripped.)
+stamp="$(git -C "$SRC" rev-parse --git-dir)/ost-patches"
+case "$stamp" in /*) ;; *) stamp="$SRC/$stamp";; esac
+want="$GFX_COMMIT $(cat "$RDIR"/gfxstream-patches/*.patch | sed 's/\r$//' | sha256sum | cut -d' ' -f1)"
+if [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
+  rm -f "$stamp"
+  git -C "$SRC" checkout -q -f "$GFX_COMMIT" -- . && git -C "$SRC" clean -fdq
+  for p in "$RDIR"/gfxstream-patches/*.patch; do
     echo "[gfxstream] applying $(basename "$p")"
-    sed 's/\r$//' "$p" | git -C "$SRC" apply -
-  elif ! sed 's/\r$//' "$p" | git -C "$SRC" apply --reverse --check - >/dev/null 2>&1; then
-    echo "[gfxstream] $(basename "$p") neither applies nor is applied"; exit 1
-  fi
-done
+    sed 's/\r$//' "$p" | git -C "$SRC" apply - \
+      || { echo "[gfxstream] $(basename "$p") does not apply to $GFX_COMMIT"; exit 1; }
+  done
+  echo "$want" > "$stamp"
+fi
 
 if [ ! -f "$BLD/build.ninja" ]; then
   launcher=()

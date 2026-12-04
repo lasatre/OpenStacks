@@ -584,6 +584,7 @@ class QemuEngine:
             return LaunchResult(False, argv, warnings,
                                 "kernel/initramfs missing - fix assets_dir in instances.conf")
         self.logs_dir.mkdir(parents=True, exist_ok=True)
+        warnings = self.reap_stranded(inst.name) + warnings
         # an instance that is already up (e.g. started by another tool) holds
         # its ports; QEMU would exit at once with "address in use"
         busy = [f"{what} {port}" for what, port in
@@ -727,36 +728,49 @@ class QemuEngine:
             found = [pid]
         else:
             found = procs.instance_pids(name)
-        found = [p for p in found if not self._reap_stranded(name, p)]
+        # a stranded QEMU (below) is not adopted; start() reaps it
+        found = [p for p in found if not _stranded(p)]
         return found[0] if found else None
 
-    def _reap_stranded(self, name: str, pid: int) -> bool:
-        """Linux: a QEMU whose executable's file system is gone - started from an AppImage
-        whose front-end has exited, which unmounts /tmp/.mount_*. It cannot be adopted: the
-        next code or library page it has not touched yet faults in from a dead FUSE mount and
-        it dies with SIGBUS (Fedora, 0.4.1-dev: seconds after the front-end died, in
-        libost_renderer recreating its display window; NOTES 10ad). AppImages since then keep
-        their mount while a QEMU runs (AppRun), so this is for older ones. Kill it now (SIGKILL runs none of its code; its disk writes
-        are already in the host page cache) and report it. True when `pid` was such a QEMU."""
-        if paths.WINDOWS or not _stranded(pid):
-            return False
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            return False
-        msg = (f"[openstacks] killed QEMU {pid} of {name}: it was started from an AppImage "
-               "that is no longer mounted (its front-end exited) and could not keep running\n")
-        try:
-            with open(self.qemu_log_path(name), "a", encoding="utf-8") as f:
-                f.write(msg)
-        except OSError:
-            pass
-        try:
-            self.pid_path(name).unlink()
-        except OSError:
-            pass
-        remove_stale_camera_shm(Instance(name=name))
-        return True
+    def reap_stranded(self, name: str) -> list[str]:
+        """Linux: kill this instance's stranded QEMUs - ones whose executable's file system is
+        gone: started from an AppImage that unmounted (/tmp/.mount_*) when its front-end
+        exited. Such a QEMU cannot be adopted and cannot keep running: the next code page it
+        has not used yet faults in from a dead FUSE mount and it dies with SIGBUS (Fedora,
+        0.4.1-dev: seconds after the front-end died, in libost_renderer recreating its display
+        window; NOTES 10ad). AppImages since then keep their mount while a QEMU runs (AppRun),
+        so this is for older ones.
+
+        Called by start(), an explicit user action, not by the status getters: pid() only
+        leaves stranded QEMUs out, and the instance shows as stopped until it is launched
+        (the stranded QEMU still holds its ports, so the launch is when it must go).
+        SIGKILL, no `quit` over the monitor first: a clean shutdown would run teardown code
+        QEMU never ran, from the dead mount, so it most likely SIGBUSes half-way (a core dump
+        and the desktop's crash dialog) and ends the same way; the guest data QEMU already
+        wrote is in the host page cache either way. Returns notes for the launch log."""
+        if paths.WINDOWS:
+            return []
+        notes = []
+        for pid in procs.instance_pids(name):
+            if not _stranded(pid):
+                continue
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                continue
+            for _ in range(20):                    # its ports close when it is gone
+                if not _pid_alive(pid):
+                    break
+                time.sleep(0.1)
+            notes.append(f"killed QEMU {pid} of {name}: it was started from an AppImage that "
+                         "is no longer mounted (its front-end exited) and could not keep running")
+        if notes:
+            try:
+                self.pid_path(name).unlink()
+            except OSError:
+                pass
+            remove_stale_camera_shm(Instance(name=name))
+        return notes
 
     def state(self, name: str) -> str:
         """'stopping' | 'running' | 'stopped' (manager list, player status)."""
@@ -1026,16 +1040,38 @@ class QemuEngine:
             return None
 
 
+_STRANDED: set[tuple[int, str]] = set()     # (pid, exe): a gone mount does not come back
+
+
+def _path_exists(path: str, timeout: float = 1.0) -> bool | None:
+    """os.path.exists that cannot hang the GUI on a hung FUSE/NFS mount (None: no answer)."""
+    out: list[bool] = []
+    t = threading.Thread(target=lambda: out.append(os.path.exists(path)), daemon=True)
+    t.start()
+    t.join(timeout)
+    return out[0] if out else None
+
+
 def _stranded(pid: int) -> bool:
     """Linux: the process's executable lives on a mount that has gone away (the kernel then
     reports the path relative to the detached mount, e.g. /OpenStacks/qemu/qemu-system-x86_64,
-    which does not exist). A binary that was merely replaced reads "... (deleted)" and is still
-    fully backed by its inode: not stranded."""
+    which does not exist), checked in the process's own root (/proc/<pid>/root, its mount
+    namespace). A binary that was merely replaced reads "... (deleted)" and is still fully
+    backed by its inode: not stranded. No answer in time (a hung mount): not stranded."""
+    if sys.platform == "win32":
+        return False
     try:
         exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
         return False
-    return not exe.endswith(" (deleted)") and not os.path.exists(exe)
+    if exe.endswith(" (deleted)"):
+        return False
+    if (pid, exe) in _STRANDED:
+        return True
+    if _path_exists(f"/proc/{pid}/root{exe}") is False:
+        _STRANDED.add((pid, exe))
+        return True
+    return False
 
 
 def _is_qemu(pid: int) -> bool:

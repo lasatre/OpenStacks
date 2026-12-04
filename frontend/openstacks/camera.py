@@ -169,10 +169,16 @@ class _FrameMap:
             import stat
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != SHM_SIZE:
                 raise OSError(f"{name}: not this user's {SHM_SIZE}-byte frame file")
-            # QEMU reserves every page (posix_fallocate): writing into a hole of a tmpfs file
-            # that is full or over quota (Fedora mounts /dev/shm with usrquota) would SIGBUS
+            # every page must be reserved: writing into a hole of a tmpfs file that is full or
+            # over quota (Fedora mounts /dev/shm with usrquota) is SIGBUS. QEMU reserves them
+            # (posix_fallocate); one from before that (an adopted QEMU) left a sparse file:
+            # reserve them here, and only refuse when that fails
             if st.st_blocks * 512 < SHM_SIZE:
-                raise OSError(f"{name}: frame file not allocated (/dev/shm full?)")
+                try:
+                    os.posix_fallocate(fd, 0, SHM_SIZE)
+                except OSError as e:
+                    raise OSError(f"{name}: cannot reserve the {SHM_SIZE >> 20} MB frame file "
+                                  f"({e.strerror}; is {os.path.dirname(name)} full?)") from e
             self._mm = mmap.mmap(fd, SHM_SIZE)
         finally:
             os.close(fd)
@@ -212,7 +218,9 @@ def cpu_frame_conversion() -> None:
     not initialize GLX") and the whole front-end aborts (Fedora 45 + the 0.4.1 AppImage: the
     bundled libstdc++ kept Mesa from loading, NOTES 10ad). We want CPU pixels anyway, so
     toImage's GPU round trip buys nothing; the front-end has no OpenGL widgets for the
-    attribute to affect. Windows keeps its D3D11 path (no qFatal there)."""
+    attribute to affect. Windows keeps its D3D11 path (no qFatal there). manager.run_app sets
+    it before the QApplication exists (all windows alike); the call when a camera opens only
+    covers other entry points and changes nothing when it is already set."""
     if sys.platform == "win32":
         return
     from PySide6.QtCore import QCoreApplication

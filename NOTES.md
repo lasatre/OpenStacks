@@ -1486,8 +1486,8 @@ whole Qt Multimedia closure (plugin, Qt6Multimedia, the Python module and what t
 bundle) and fails on any library that is neither bundled nor on the AppImage excludelist or
 libpulse. Checked in WSL (Ubuntu 22.04 like the runner, no system libva): the check passes with
 libva bundled and fails without it, and the frozen app loads the FFmpeg backend (11 decodable
-formats). Elsewhere in the bundle (not camera): the Wayland client libs and a bundled
-libgbm.so.1 (on the excludelist) are left as they were.
+formats). Elsewhere in the bundle (not camera): the Wayland client libs are left as they were;
+the bundled libgbm.so.1 (on the excludelist) is removed since the GLX-abort fix below.
 
 **Linux crash: front-end abort, then QEMU SIGBUS (Fedora 45, 0.4.1-dev.36a036e).** The PR #32
 AppImage on a Fedora 45 KDE laptop (Ryzen 6900HS, USB2.0 HD UVC webcam): opening the camera
@@ -1505,27 +1505,33 @@ AppImage on a Fedora 45 KDE laptop (Ryzen 6900HS, USB2.0 HD UVC webcam): opening
   and Fedora 45's `libgallium` -> `libSPIRV-Tools.so` needs GLIBCXX_3.4.32
   (`LD_PRELOAD=<bundled libstdc++> python3 -c 'ctypes.CDLL("libGLX_mesa.so.0")'` fails with
   exactly that; libexpat/libzstd from the bundle are harmless). The core has no
-  libGLX_mesa/libgallium mapped; QEMU (own libc++) loaded Mesa fine. The rest of the UI never
-  makes a GL context, so only the camera hit it.
+  libGLX_mesa/libgallium mapped. QEMU loaded Mesa fine: it sees the system's libraries
+  (run_player restores the original LD_LIBRARY_PATH for the QEMU it starts), and
+  libost_renderer.so NEEDs the system libstdc++; only libshadertranslator.so uses the bundled
+  libc++. The rest of the UI never makes a GL context, so only the camera hit it.
 - QEMU: thread `grx_thread` -> `ost_renderer_drop_window` -> ... `EglWindowSurface` dtor,
   SIGBUS BUS_ADRERR with si_addr == pc, inside the r-x mapping of `libost_renderer.so`, whose
   path the core lists as `/OpenStacks/qemu/libost_renderer.so`: the `/tmp/.mount_*` it ran from
   was gone. The AppImage runtime unmounts its squashfs when its child (the front-end) exits;
   QEMU outlives the front-end by design (a restarted front-end adopts it), but under an AppImage
-  any code page it has not touched yet then faults in from a dead FUSE mount. The user restarted
-  OpenStacks, it adopted the old QEMU, re-embedding the window ran never-used renderer code:
-  SIGBUS. The camera mapping (`/dev/shm/openstacks-cam-*`, 0x709000 bytes, mapped in both cores)
+  any code page it has not touched yet then faults in from a dead FUSE mount: here when the
+  display window, destroyed by X with its dead embedder, was dropped/recreated (reproduced
+  live, below: it needs no restart of the front-end). The camera mapping (`/dev/shm/openstacks-cam-*`, 0x709000 bytes, mapped in both cores)
   was not involved.
 
 Fixes: (1) build_linux.sh removes from `_internal` every library its own "left to the system"
-list names (libstdc++, libgcc_s, libexpat, libz, libX11, libX11-xcb, freetype, fontconfig,
-harfbuzz, com_err, uuid, gpg-error); the bundled fontconfig was also what printed
+list names that PyInstaller copied anyway (CI, PR #31 run 47393763682: libstdc++, libgbm,
+libX11, libX11-xcb, libasound, fontconfig, freetype, harfbuzz, com_err, expat, libgcc_s,
+gpg-error, uuid, libz, fribidi; the WSL build lacks libgbm/libasound); the bundled fontconfig was also what printed
 `Fontconfig error: ... invalid attribute 'xsi:nil'` on Fedora. (2) camera.py sets
-`AA_ForceRasterWidgets` (not on Windows) before the first capture, so `toImage()` never makes a
+`AA_ForceRasterWidgets` (not on Windows; manager.run_app before the QApplication exists, the
+camera open only as a fallback for other entry points), so `toImage()` never makes a
 GL context (it falls through to a CPU conversion; the app has no GL widgets); a conversion that
 raises is caught, 5 in a row close the camera with a message and QEMU's black frames take over.
-(3) The AppImage's AppRun no longer `exec`s the front-end: it runs it, then stays (polling
-`/proc/*/exe` every 2 s) until every QEMU started from its mount has exited, so the mount
+(3) The AppImage's AppRun no longer `exec`s the front-end: it runs it, then stays until every
+QEMU started from its mount has exited (stderr: "waiting for N running instance(s) started
+from this AppImage"; one `find /proc/[0-9]*/exe -maxdepth 0 -lname <qemu>` every 5 s), so the
+mount
 outlives a front-end crash and the restarted front-end really can adopt the QEMU. Live on the
 laptop: without it, a SIGKILLed front-end left QEMU stranded (`/proc/<pid>/exe` =
 `/OpenStacks/qemu/qemu-system-x86_64`) and it SIGBUSed by itself 10 s later, in
@@ -1533,16 +1539,34 @@ laptop: without it, a SIGKILLed front-end left QEMU stranded (`/proc/<pid>/exe` 
 QEMU cannot police this itself: any watchdog would run unpaged code from the dead mount, and
 PR_SET_PDEATHSIG is tied to the QThread that spawns QEMU). With it, the same kill left QEMU
 running, it recreated its window, a relaunched front-end adopted it and the camera streamed
-again. (4) qemu_engine: a QEMU whose `/proc/<pid>/exe` path no longer exists (not "(deleted)")
-is stranded (AppImages from before (3)); it is killed (SIGKILL, so none of its code runs)
-instead of adopted, with a line in its qemu log. Stopping an instance now also removes its
+again. Cost of the wait, measured on the laptop (523 processes): the first version (a
+`readlink` per /proc entry every 2 s) used 16.6 s CPU per minute (28% of a core); `find
+/proc -mindepth 2 -maxdepth 2 -name exe` every 5 s 0.59 s per minute (the waiting AppRun,
+from /proc/<pid>/stat); the `/proc/[0-9]*/exe` glob form is 3x cheaper again (8 ms per pass,
+about 0.2%). `trap ':' INT HUP TERM` keeps a terminal's Ctrl+C from ending the wait (':' not
+'', so the front-end still gets the signals). Ctrl+C does not unmount either: the runtime's
+FUSE process puts itself in its own process group (pgid = its pid, AppRun/front-end are in
+the AppImage's), so SIGINT to the terminal's foreground group (simulated with `kill -INT --
+-<pgid>`, twice) left AppRun, the FUSE process, the mount and QEMU running. Still not covered:
+killing the runtime's FUSE process itself (or logging out, which ends the session's
+processes); BACKLOG has the on-disk QEMU copy that would cover that. (4) qemu_engine: a QEMU
+whose executable's path does not exist in its own root (`/proc/<pid>/root` + the
+`/proc/<pid>/exe` link; not "(deleted)"; checked in a thread with a 1 s limit so a hung
+FUSE/NFS mount cannot hang the GUI, no answer = not stranded) is stranded (AppImages from
+before (3)). `pid()` only leaves it out (the instance shows as stopped, nothing is adopted);
+`start()` reaps it explicitly (it still holds the instance's ports) with SIGKILL and a launch
+note in the qemu log. No `quit` over the monitor first: a clean shutdown would run teardown
+code QEMU never ran from the dead mount, most likely SIGBUS half-way (a core and the desktop's
+crash dialog), and end the same way; what QEMU already wrote is in the host page cache.
+Stopping an instance now also removes its
 `/dev/shm` frame files: on Linux gr_render leaves through `_exit` (`gx_fast_exit`, registered
 after QEMU's atexit) so bstcamera's own unlink never ran on a normal quit; they used to stay
 until the next launch. (5) SIGBUS hardening of the frame file although it was not the cause: QEMU reserves
 it with `posix_fallocate` instead of a sparse ftruncate (Fedora's /dev/shm has `usrquota`; a
 hole in a full tmpfs is SIGBUS for the writer), keeps the fd and fstat-checks the size before
-each frame (shrunk: "no host frames", black); the front-end refuses a file whose blocks are not
-allocated. qtest: two new Linux checks (allocated; truncated under QEMU -> alive, logged).
+each frame (shrunk: "no host frames", black); a sparse file from an adopted pre-fix QEMU gets
+its pages reserved by the front-end (`posix_fallocate`, it opens O_RDWR), refused only when
+that fails ("cannot reserve the 7 MB frame file (...; is /dev/shm full?)"). qtest: two new Linux checks (allocated; truncated under QEMU -> alive, logged).
 Selftest: the bridge test now feeds frames (one written + announced; failing conversions close
 the camera with a message), Linux: sparse file refused, allocated accepted, `_stranded` false.
 
@@ -1550,7 +1574,19 @@ Verified on the laptop (AppImage from WSL, same Android11 instance, GrapheneOS C
 `ensureRhi: No RHI backend. Using CPU conversion.`, live preview, 29.5 fps at 1.4 ms per frame
 (640x480 YUYV), no Fontconfig errors, no cores; the front-end-kill/adopt sequence above. Windows:
 Android13 + C920 preview (1280x720 NV12), selftest, camera qtest. Evidence (shows the rooms,
-local only): `work/evidence/camera_linux/`.
+local only): `work/evidence/camera_linux/`. Review round (AppRun wait/trap, explicit reap,
+attribute at startup, front-end fallocate): laptop preview again (27.6 fps), front-end SIGKILL
+-> AppRun printed the waiting line, QEMU recreated its window and kept running, Ctrl+C as above.
+Meanwhile the laptop's owner ran the old 0.4.1-dev.36a036e AppImage: it aborted the same way
+(13:23:36, its QEMU SIGBUS 13:23:57), and twice more after adopting the test build's QEMU
+and opening the camera, which that QEMU survived each time (the new AppRun kept its mount).
+
+Build fix found on the way: renderer/build_gfxstream.sh checked each gfxstream patch with
+`git apply --check` / `--reverse --check`; once 0006+ are applied, 0005 does neither, so a
+second build on the same tree stopped ("neither applies nor is applied"). The series is now
+recorded by a stamp (`.git/ost-patches`: pinned commit + sha256 of the CR-stripped series); a
+different series resets the tree to the pin and applies it all. Checked in WSL: fresh tree
+applies 0001-0011, a second run applies nothing and builds.
 
 Rotation report (portrait instance: the picture turns with the display): ours, not the
 GrapheneOS app's. Confirmed on the laptop (`user_rotation=1`: the scene shows 90 degrees off).

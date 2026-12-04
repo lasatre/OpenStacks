@@ -265,8 +265,10 @@ Behaviour notes:
   O_EXCL|O_NOFOLLOW 0600 after removing a stale one it owns, every page reserved with
   posix_fallocate (a hole in a full or over-quota tmpfs is SIGBUS for whoever touches it),
   mapped read-only by QEMU, which keeps the fd and checks the size before each frame (a shrunk
-  file means no more host frames, never SIGBUS), removed at exit; the front-end checks owner,
-  type, size and allocation before mapping it). The nonce is new per launch
+  file means no more host frames, never SIGBUS); QEMU unlinks it at exit when its exit
+  notifiers run, but on Linux gr_render leaves through `_exit` first, so the front-end removes
+  the instance's frame files when it stops the instance, and before each launch; the front-end
+  checks owner, type and size before mapping it, and reserves the pages of a sparse one). The nonce is new per launch
   (a front-end still holding the previous QEMU's view never collides); QEMU announces the
   name in `hello`, and the front-end opens only its own instance's names of that shape, never
   an arbitrary path from the socket. A half is rewritten only after its `a <k>`, so QEMU never reads

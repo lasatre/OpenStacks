@@ -1329,6 +1329,96 @@ QEMU paused (`-no-reboot -no-shutdown`), so "reboot" means restarting the instan
 `/data/downloads/.config_user.db` is not writable from adb root. Heredocs in this shell
 choke on unbalanced quotes; write files with an editor tool.
 
+## 10ad. Camera (bstcamera, #15 step 4)
+
+Spec: `docs/re/camera_spec.md` (guest driver and HALs per image, the PCI device, HD-Player's
+side, what was built, live checks).
+
+**How BlueStacks does it.** Not a bstvmsg service: its own PCI device 1002:B574. The guest's
+`bstcamera.ko` (loaded on every image, until now with no device to bind) turns it into a V4L2
+`/dev/video0` (YUYV only, two buffers, 64x48..1280x720). BAR0 registers (CTRL bit0 IRQ enable,
+bit1 streaming, read back right after STREAMON; STATUS; WIDTH/HEIGHT; QUEUE slot; MAXW;
+MIRROR), BAR1 `ready[2]`, BAR2 two YUYV frame slots the HAL mmaps. Android 9/13 use a camera3
+HAL (NXP FslCameraHAL with a BstCamera sensor), Android 7/11 the android-x86 HAL1; all list a
+back and a front camera on the same node. HD-Player captures stills with QImageCapture every
+33 ms and refuses sizes the webcam lacks.
+
+**Device (`qemu/hw/misc/bst_camera.c`, helpers in `bst_camera_conv.h`).** The register model
+above, BAR0 0x100 (the Tiramisu64 driver also reads a size table at 0x40..0x58, implemented),
+BAR2 4 MiB 64-bit prefetchable (out of the uncachable hole, as in 10n), INTx only (no MSI
+capability; the driver falls back). Everything the guest writes is checked: STREAMON latches a
+validated size (w 64..1280 even, h 48..720, both slots inside BAR2), QUEUE takes slot 0/1 only
+while streaming and only once each, frames complete in queue order. Frames arrive from the
+front-end as BGRA in a shared mapping and are converted to YUYV with HD-Player's BT.601 formula
+(mirrored when the HAL set MIRROR: back camera) straight into the oldest queued slot; 1.6 ms
+per 720p frame. QOM: `camera` (runtime, default off), read-only `streaming`, `stream-sessions`,
+`host-frames`, `black-frames`.
+
+**Off means black, not refused.** The first version refused STREAMON with the camera off (as
+BlueStacks does without a webcam). Live, that wedges the camera3 HAL: its thread exits with
+`/dev/video0` still open, the app waits forever on a grey placeholder, and every later open fails
+(`Only one IO user allowed`, `Illegal argument to HAL module`) until the provider restarts. Now
+STREAMON is accepted whatever the setting and the guest gets black frames (10 fps) while the
+camera is off, the front-end is away, the camera is opening (500 ms) or has stalled (3 s after
+frames, so a camera at a few fps in dim light never flickers black). With the setting off the
+front-end is never asked to open the host camera; QEMU sends it `blocked` so the player says why
+the picture is black.
+
+**Channel.** Lines on a chardev socket (QEMU server, monitor port + 3000): `hello 1`,
+`start <w> <h>`, `stop`, `a <k>`, `blocked` one way; `f <k> <w> <h>`, `e <text>` the other.
+Frames go through a mapping with two 1280x720 BGRA halves (a half is reused only after its
+`a <k>`): on Windows a pagefile-backed named mapping (no disk writes), on Linux a file in
+`/dev/shm` that QEMU creates (O_EXCL, O_NOFOLLOW, 0600, removed at exit) and the front-end
+checks (owner, type, size). Both sides derive the name from the instance; nothing takes a path
+from the socket. Frames over the socket itself would be 110 MB/s of 4 KiB chardev reads.
+
+**Front-end (`openstacks/camera.py`).** A `CameraBridge` per player tab opens the host camera
+(Qt Multimedia: QCamera + QMediaCaptureSession + QVideoSink; Media Foundation on Windows,
+FFmpeg/V4L2 on Linux) only between `start` and `stop`, picks the smallest format covering the
+size at >= 29 fps, centre-crops to the guest's aspect, scales to exactly the requested size
+(any size works) and writes BGRA (3.8 ms per 720p frame on the GUI thread). Settings:
+`camera` (bool, default off) and `camera_device` (description, "" = system default; a missing
+chosen camera gives black and a message, never another camera). Settings dialog: Off / System
+default / each camera. Applied live through the microphone's qom-set worker, now generic: one
+worker per (instance, property), one monitor lock per instance. Player: a camera rail button
+(slashed / on / red dot), `● cam` on the tab, polled with the microphone every 1.5 s, at least
+2 s per session. The device is attached to every instance whose QEMU has it (not part of the
+`devices` list; existing configs list theirs explicitly), whatever the setting: no restart to
+toggle, a camera list that never changes under Android, as on BlueStacks.
+
+**Evidence** (`work/evidence/camera/`, C920 webcam, Windows camera access for desktop apps on,
+no prompt):
+- Android 13 and Pie64: `/dev/video0`, `bstcamera: Using IRQ 11`, `dumpsys media.camera` 2
+  devices; the Camera app shows the webcam, photos 1280x720 pulled (`a13_back_photo.jpg`,
+  `a13_front_photo.jpg`, `pie_*_photo.jpg`). Back camera mirrored (VFLIP 1), front not (the
+  app mirrors its own preview). About 15 fps: the C920's own rate in this light (same in a bare
+  Qt program); the guest got 2985 of the 2996 frames sent.
+- Indicator: `player_tab_streaming.png` (`Android13 ● cam`), `player_rail_streaming.png`
+  (red dot), both idle again after the app closed (`*_idle.png`).
+- Off: black preview, `stream on ... (camera off: black frames)` and no `host camera requested`
+  in the qemu log, the `blocked` message and no `opened` in the activity log (`*_off_black.png`,
+  `*_qemu_camera.log`); on/off mid-stream switches between the webcam and black.
+- `tools/cam_probe` (CamStress, camera API 1): both cameras x 3 sizes x 2 rounds, 12/12 opens
+  with pictures on Android 13 and Pie64; Android 7 (HAL1, plus 320x180) 8/8 at the webcam rate;
+  Android 11: Camera app preview works (CamStress is refused there by camera policy for its
+  root `android` identity). No panic in any dmesg or serial log.
+- Packaged Windows build: `--smoke` passes and lists the C920; the packaged app streamed into
+  Pie64's Camera app. Windows package +2.3 MB.
+- `qemu/tests/camera_qtest.py` (QEMU `-accel qtest`, the script is driver and front-end):
+  registers, protocol, YUYV bytes vs the Python reference, black frames, stall, hostile slots,
+  sizes and lines; 39/39 on Windows, 40/40 on the Linux build (WSL, incl. `/dev/shm` cleanup).
+  selftest runs it when the configured QEMU has bstcamera, plus the C converter test.
+
+**Linux.** Built and qtest-covered, not live-tested with a webcam (none in WSL). The Linux
+FFmpeg plugin links Qt6Quick/Qt6Qml, which the spec used to drop: the frozen app then had no
+backend at all ("No QtMultimedia backends found"); they are kept on Linux now (+41 MB
+unpacked, +16.6 MB gzipped), and the build machine's libpulse family is not bundled.
+
+**Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
+frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a
+faked Application context like tools/mic_probe (null op package name otherwise). The Camera app
+remembers the last facing; its `CAMERA_FACING` intent extra is ignored.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

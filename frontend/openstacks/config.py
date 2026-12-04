@@ -164,6 +164,8 @@ class Instance:
     volume: int = 100                  # host-side volume 0..100 (player side bar)
     muted: bool = False
     microphone: bool = False           # let the guest record from the host microphone
+    camera: bool = False               # let the guest use a host camera (NOTES 10ad)
+    camera_device: str = ""            # its QCameraDevice description ("" = system default)
     shared_folder: str = ""            # host folder at /mnt/windows/BstSharedFolder ("" = off)
     shared_folder_ro: bool = False     # the guest may only read the shared folder
     gamepad: str = "auto"              # where gamepads go: auto | controls (game controls) | android

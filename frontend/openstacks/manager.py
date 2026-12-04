@@ -166,6 +166,28 @@ class InstanceEditDialog(QDialog):
                                "player shows an indicator while an app is recording.")
         form.addRow("Microphone", self.ck_mic)
 
+        # camera (NOTES 10ad): Off / the system default / one of the host's cameras
+        self.cb_camera = QComboBox()
+        self.cb_camera.addItem("Off", None)
+        try:
+            from .camera import default_camera, list_cameras
+            cams, dflt = list_cameras(), default_camera()
+        except Exception:                     # no Qt Multimedia: only Off / Default
+            cams, dflt = [], ""
+        self.cb_camera.addItem("System default camera" + (f" ({dflt})" if dflt else ""), "")
+        for c in cams:
+            self.cb_camera.addItem(c, c)
+        want = getattr(i, "camera_device", "") or ""
+        if want and want not in cams:
+            self.cb_camera.addItem(f"{want} (not connected)", want)
+        self.cb_camera.setCurrentIndex(
+            max(0, self.cb_camera.findData(want)) if getattr(i, "camera", False) else 0)
+        self.cb_camera.setToolTip(
+            "Off by default. Android apps see a back and a front camera; both show this host "
+            "camera. It is opened only while an app uses it, and the player shows an "
+            "indicator then. Applies at once to a running instance.")
+        form.addRow("Camera", self.cb_camera)
+
         self.cb_gamepad = QComboBox()
         self.cb_gamepad.addItem("Auto: Android for controller games, else game controls",
                                 "auto")
@@ -233,6 +255,10 @@ class InstanceEditDialog(QDialog):
         inst.renderer = self.cb_renderer.currentData()
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
+        cam = self.cb_camera.currentData()
+        inst.camera = cam is not None
+        if cam is not None:                   # Off keeps the last chosen device
+            inst.camera_device = cam
         inst.gamepad = self.cb_gamepad.currentData() or "auto"
         share = self.ed_share.text().strip()
         inst.shared_folder = os.path.normpath(share) if share else ""
@@ -690,8 +716,13 @@ class ManagerWindow(QMainWindow):
             qemu_engine.set_microphone(
                 inst, bool(inst.microphone),
                 lambda ok, msg: None if ok else self.micFailed.emit(msg))
+        if qemu_engine.is_running(inst):
+            qemu_engine.set_camera(
+                inst, bool(inst.camera),
+                lambda ok, msg: None if ok else self.micFailed.emit(msg))
         if self._player is not None:
             self._player.apply_microphone(inst)
+            self._player.apply_camera(inst)
             self._player.apply_gamepad(inst)
             self._player._with_pane("refresh_adb")  # force status text refresh
         self.refresh()

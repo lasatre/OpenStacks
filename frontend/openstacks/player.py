@@ -232,6 +232,8 @@ class PlayerPane(QWidget):
     statusChanged = Signal(str)
     micChanged = Signal(bool, bool)       # (microphone enabled, guest is recording)
     gamepadChanged = Signal()             # where the gamepads go changed (rail tooltip)
+    camChanged = Signal()                 # camera setting / in-use state changed
+    _camResult = Signal(object)           # poll thread -> GUI thread (dict or None)
     _micResult = Signal(object)           # poll thread -> GUI thread (dict or None)
     _micFailed = Signal(str)              # set-microphone worker -> GUI thread
 
@@ -331,6 +333,17 @@ class PlayerPane(QWidget):
         self._mic_hold_until = 0.0        # show the dot at least until then (short captures)
         self._micResult.connect(self._mic_done)
         self._micFailed.connect(self.flash)
+        # camera (NOTES 10ad): the same poll reads bstcamera's camera / streaming /
+        # stream-sessions; the bridge opens the host camera only when QEMU asks for it
+        self._cam_active = False
+        self._cam_sessions = None
+        self._cam_gen = 0
+        self._cam_hold_until = 0.0
+        self._camResult.connect(self._cam_done)
+        from .camera import CameraBridge
+        self.camera = CameraBridge(inst, parent=self)
+        self.camera.message.connect(self.flash)
+        self.camera.start()
         self._mic_timer = QTimer(self)
         self._mic_timer.setInterval(1500)
         self._mic_timer.timeout.connect(self._poll_mic)
@@ -363,6 +376,7 @@ class PlayerPane(QWidget):
     def shutdown(self) -> None:
         self._mic_closed = True
         self._mic_timer.stop()
+        self.camera.stop()               # releases the host camera if it is open
         t, w, b, c, d = (self.vnc_thread, self.input_worker, self.boot_watch,
                          self.console, self.diagnostics)
         if self.notes is not None:
@@ -398,8 +412,10 @@ class PlayerPane(QWidget):
             if pid and pid != self._vol_pid:
                 self._vol_pid = pid
                 self._mic_sessions = None        # the counter restarts at 0 in a new QEMU
+                self._cam_sessions = None
                 self.apply_volume()
                 self.apply_microphone()          # also after a QEMU restart
+                self.apply_camera()
         icon = {"stopped": "○", "starting": "◍", "offline": "◌",
                 "unauthorized": "⊙", "adb-online": "◐", "ready": "●"
                 }.get(state, "○")
@@ -503,16 +519,25 @@ class PlayerPane(QWidget):
             if self._mic_active or self._mic_hold_until:
                 self._mic_active, self._mic_hold_until = False, 0.0
                 self.micChanged.emit(bool(self.inst.microphone), False)
+            self._cam_sessions = None
+            if self._cam_active or self._cam_hold_until:
+                self._cam_active, self._cam_hold_until = False, 0.0
+                self.camChanged.emit()
             return
         self._mic_busy = True
-        inst, gen = self.inst, self._mic_gen
+        inst, gen, cgen = self.inst, self._mic_gen, self._cam_gen
 
         def job():
             try:
                 r = qemu_engine.poll_microphone(inst)
             except Exception:
                 r = None
-            self._micResult.emit((gen, r))
+            try:
+                c = qemu_engine.poll_camera(inst)
+            except Exception:
+                c = None
+            self._camResult.emit((cgen, c))
+            self._micResult.emit((gen, r))       # last: it clears _mic_busy
         threading.Thread(target=job, daemon=True).start()
 
     def _mic_done(self, res) -> None:
@@ -536,6 +561,38 @@ class PlayerPane(QWidget):
     def _mic_expire(self) -> None:
         if not self._mic_closed and time.monotonic() >= self._mic_hold_until:
             self.micChanged.emit(bool(self.inst.microphone), self._mic_shown())
+
+    # -- camera (NOTES 10ad) ------------------------------------------------------------------
+    def apply_camera(self) -> None:
+        """Push the camera setting to the running bstcamera (qom-set, no restart); a device
+        change while an app streams reopens the host camera."""
+        self._cam_gen += 1
+        self.camChanged.emit()
+        qemu_engine.set_camera(
+            self.inst, qemu_engine.camera_effective(self.inst),
+            lambda ok, msg: None if ok else self._micFailed.emit(msg))
+        self.camera.device_changed()
+
+    def cam_shown(self) -> bool:
+        """Red dot: an app streams from the host camera (or a stream ended < 2 s ago)."""
+        return self._cam_active or time.monotonic() < self._cam_hold_until
+
+    def _cam_done(self, res) -> None:
+        gen, r = res
+        if self._mic_closed or r is None:
+            return
+        want = qemu_engine.camera_effective(self.inst)
+        if r["camera"] != want and gen == self._cam_gen:
+            self.flash("camera: device out of step with the setting, re-sending")
+            self.apply_camera()
+        if self._cam_sessions is not None and r["sessions"] > self._cam_sessions:
+            self._cam_hold_until = time.monotonic() + 2.0
+            QTimer.singleShot(2100, lambda: None if self._mic_closed else self.camChanged.emit())
+        self._cam_sessions = r["sessions"]
+        changed = self._cam_active != r["active"]
+        self._cam_active = r["active"]
+        if changed or self.cam_shown():
+            self.camChanged.emit()
 
     def _set_adb_state(self, text: str) -> None:
         self._adb_state = text
@@ -998,6 +1055,8 @@ class PlayerWindow(QMainWindow):
                                lambda _=False: self._volume_popup())
         self._mic_btn = button("mic", "mic_off", "Microphone", "",
                                lambda _=False: self._toggle_mic())
+        self._cam_btn = button("cam", "cam_off", "Camera", "",
+                               lambda _=False: self._toggle_cam())
         # VNC display only: switch input between VNC and adb
         b = button("input_mode", "input", "Input: VNC (click to switch to ADB)", "",
                    lambda _=False: self._toggle_input_mode())
@@ -1130,6 +1189,33 @@ class PlayerWindow(QMainWindow):
         pane.apply_microphone()
         pane.flash("microphone " + ("on" if pane.inst.microphone else "off"))
 
+    def _toggle_cam(self) -> None:
+        pane = self.current_pane()
+        if pane is None:
+            self.statusBar().showMessage("No instance tab focused.", 3000)
+            return
+        pane.inst.camera = not pane.inst.camera
+        self.store.update(pane.inst)
+        pane.apply_camera()
+        dev = pane.inst.camera_device or "system default camera"
+        pane.flash("camera " + (f"on ({dev})" if pane.inst.camera else "off"))
+
+    def _show_cam(self) -> None:
+        """Rail button: slashed camera = off, camera = on, camera + red dot = in use."""
+        from .icons import icon
+        pane = self.current_pane()
+        if pane is None:
+            return
+        on, live = bool(pane.inst.camera), pane.cam_shown()
+        name = "cam_live" if live else "cam" if on else "cam_off"
+        act = self._cam_btn.defaultAction()
+        act.setProperty("ostIcon", name)
+        act.setIcon(icon(name))
+        dev = pane.inst.camera_device or "system default"
+        act.setToolTip(f"Camera: in use by an app ({dev}; click to turn off)" if live else
+                       f"Camera: on, idle ({dev}; click to turn off)" if on else
+                       "Camera: off (click to let apps use the host camera)")
+
     def _show_gamepad(self) -> None:
         """The game-controls button's tooltip carries where the gamepads go right now."""
         pane = self.current_pane()
@@ -1171,6 +1257,7 @@ class PlayerWindow(QMainWindow):
         self._with_pane("refresh_adb")
         pane = self.current_pane()
         self._show_mic()
+        self._show_cam()
         if pane is not None and pane.controls is not None:
             from .controls import gamepad
             gamepad.claim(pane.controls.engine)      # the pads follow the tab in front
@@ -1291,6 +1378,7 @@ class PlayerWindow(QMainWindow):
         pane.statusChanged.connect(
             lambda text: self.statusBar().showMessage(text))
         pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
+        pane.camChanged.connect(lambda p=pane: self._on_mic_changed(p))
         pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)
         i = self.tabs.addTab(pane, QIcon(), inst.name)
         self.tabs.setTabToolTip(i, f"{inst.name}: adb {inst.adb_port}, "
@@ -1309,6 +1397,13 @@ class PlayerWindow(QMainWindow):
                 w.inst.microphone = inst.microphone
                 w.apply_microphone()
 
+    def apply_camera(self, inst: Instance) -> None:
+        """Manager-facing: the instance's camera setting changed."""
+        for p in self._panes():
+            if p.inst.name == inst.name:
+                p.inst.camera, p.inst.camera_device = inst.camera, inst.camera_device
+                p.apply_camera()
+
     def apply_gamepad(self, inst: Instance) -> None:
         """Manager-facing: the instance's gamepad setting changed."""
         for i in range(self.tabs.count()):
@@ -1319,10 +1414,12 @@ class PlayerWindow(QMainWindow):
 
     def _on_mic_changed(self, pane: PlayerPane) -> None:
         i = self.tabs.indexOf(pane)
-        if i >= 0:      # recording: a dot on the tab so it shows even from another tab
-            self.tabs.setTabText(i, pane.inst.name + ("  ● mic" if pane._mic_shown() else ""))
+        if i >= 0:      # recording / filming: a dot on the tab so it shows from another tab
+            marks = [m for m, on in (("mic", pane._mic_shown()), ("cam", pane.cam_shown())) if on]
+            self.tabs.setTabText(i, pane.inst.name + ("  ● " + " ".join(marks) if marks else ""))
         if pane is self.current_pane():
             self._show_mic()
+            self._show_cam()
 
     def close_quietly(self) -> None:
         """Close without asking (the manager is exiting and stops every instance itself)."""

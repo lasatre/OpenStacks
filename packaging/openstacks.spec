@@ -35,14 +35,29 @@ a = Analysis(
     # image patches (patches/*.py) are loaded from disk at install time and import these
     hiddenimports=["gzip", "hashlib", "urllib.request", "zipfile", "importlib.util", "truststore"],
     excludes=["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
-              "PySide6.Qt3DCore", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimedia",
+              "PySide6.Qt3DCore", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimediaWidgets",
               "PySide6.QtCharts", "PySide6.QtDataVisualization", "PySide6.QtPdf"],
     noarchive=False,
 )
 # Qt pieces the UI never loads (software OpenGL, Quick/QML, PDF, translations):
 # about 45 MB.
-_DROP = ("opengl32sw.dll", "qt6quick", "qt6qml", "qt6pdf", "qpdf.dll", "qt6virtualkeyboard",
-         "qt6opengl.dll", "qt6svgwidgets")   # not qt6network: controls/channel.py uses QtNetwork
+_DROP = ("opengl32sw.dll", "qt6pdf", "qpdf.dll", "qt6virtualkeyboard",
+         "qt6opengl.dll", "qt6svgwidgets",   # not qt6network: controls/channel.py uses QtNetwork
+         "qt6multimediaquick", "qt6multimediawidgets")
+# Camera (frontend/openstacks/camera.py, NOTES 10ad): Qt Multimedia with one backend per OS.
+# Windows uses Media Foundation (plugins/multimedia/windowsmediaplugin.dll), so the FFmpeg
+# backend and its libraries (about 20 MB) stay out. Linux keeps FFmpeg (its V4L2 cameras),
+# which links Qt6Quick and Qt6Qml (+QmlModels/QmlMeta/QmlWorkerScript, about 17 MB): without
+# them the plugin fails to load ("No QtMultimedia backends found"). The GStreamer plugin, which
+# would need the system's GStreamer, stays out.
+if sys.platform == "win32":
+    _DROP += ("qt6quick", "qt6qml", "ffmpegmediaplugin", "avcodec-", "avformat-", "avutil-",
+              "swscale-", "swresample-")
+else:
+    # Qt6Multimedia links libpulse: use the desktop's (as QEMU does, build_linux.sh), not the
+    # build machine's copy and its codec libraries
+    _DROP += ("libgstreamermediaplugin", "libpulse", "libsndfile", "libflac", "libogg", "libopus",
+              "libvorbis", "libasyncns", "libapparmor")
 a.binaries = [b for b in a.binaries if not any(d in b[0].lower().replace("\\", "/").split("/")[-1]
                                                  for d in _DROP)]
 a.datas = [d for d in a.datas if "/translations/" not in d[0].replace("\\", "/").lower()]

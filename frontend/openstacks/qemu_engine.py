@@ -34,6 +34,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -93,6 +94,20 @@ def controls_port(inst: Instance) -> int:
     """Port of the game-controls channel (bstvmsg "input" chardev, controls/channel.py):
     the monitor port + 2000, so every instance's differs without a new config key."""
     return int(inst.monitor_port) + 2000
+
+
+def camera_port(inst: Instance) -> int:
+    """Port of the camera channel (bstcamera "chardev", camera.py): the monitor port + 3000."""
+    return int(inst.monitor_port) + 3000
+
+
+def camera_shm_name(inst: Instance) -> str:
+    """The frame mapping bstcamera and camera.py share (NOTES 10ad): a pagefile-backed mapping
+    name on Windows, a file in /dev/shm (RAM) elsewhere; both sides derive it from the name."""
+    if paths.WINDOWS:
+        return f"Local\\openstacks-cam-{inst.name}"
+    base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    return os.path.join(base, f"openstacks-cam-{os.getuid()}-{inst.name}")
 
 
 def disk_format(path: Path) -> str:
@@ -190,6 +205,7 @@ def qemu_device_map(qemu_path: str, timeout: float = 30.0) -> dict[str, str]:
 
 
 MIC_DEV = "/machine/peripheral/bstaudio0"
+CAM_DEV = "/machine/peripheral/bstcam0"
 
 # Shared folder (vmmdev VBoxSharedFolders service, NOTES 10ab): one share, under the name
 # BlueStacks uses, so the image's own mountsf mounts it at /mnt/windows/BstSharedFolder.
@@ -274,7 +290,8 @@ class QemuEngine:
     """Builds argv and owns the running QemuInstance objects."""
 
     def __init__(self, logs_dir: str | Path | None = None):
-        self._mic: dict[str, dict] = {}
+        self._mic: dict[tuple[str, str], dict] = {}     # (instance, property key) -> setter state
+        self._mon_locks: dict[str, threading.Lock] = {}  # one monitor client per instance
         self._audio_drv: dict[str, str] = {}      # instance name -> audiodev driver it started with
         self._mic_lock = threading.Lock()
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
@@ -421,6 +438,20 @@ class QemuEngine:
                          f",sf0-ro={'on' if inst.shared_folder_ro else 'off'}")
             argv += ["-device", f"{dev}{opts}"]
 
+        # camera (NOTES 10ad): bstcamera is not part of the `devices` list (older configs list
+        # their devices explicitly); it is attached whenever the build has it, whatever the
+        # setting, and the setting gates the host camera at run time (`camera` property).
+        # Slot 0x0d: its INTx shares bstpgaipc's line (slot 5), never bstaudio's (slot 0x0c,
+        # whose ISR logs every foreign IRQ).
+        if "bstcamera" in supported:
+            from .images import kernel_is_64bit
+            argv += ["-chardev", f"socket,id=ostcam,host=127.0.0.1,port={camera_port(inst)},"
+                                 "server=on,wait=off,nodelay=on"]
+            argv += ["-device", "bstcamera,id=bstcam0,addr=0x0d,chardev=ostcam"
+                                f",shm={qemu_opt_escape(camera_shm_name(inst))}"
+                                f",camera={'on' if self.camera_effective(inst) else 'off'}"
+                                + ("" if kernel_is_64bit(kernel) else ",bar2-64=off")]
+
         # Debug-boot behaviour of the proven shells: freeze the console at a
         # panic instead of re-booting, and keep QEMU on screen after death.
         argv += ["-no-reboot", "-no-shutdown", "-display", "none"]
@@ -529,7 +560,8 @@ class QemuEngine:
         # its ports; QEMU would exit at once with "address in use"
         busy = [f"{what} {port}" for what, port in
                 (("monitor", inst.monitor_port), ("adb", inst.adb_port),
-                 ("vnc", inst.vnc_port), ("game controls", controls_port(inst)))
+                 ("vnc", inst.vnc_port), ("game controls", controls_port(inst)),
+                 ("camera", camera_port(inst)))
                 if _port_in_use(int(port))]
         if busy:
             return LaunchResult(False, argv, warnings,
@@ -709,10 +741,19 @@ class QemuEngine:
     # -- microphone (bstaudio `mic` / `capture-active` / `capture-sessions`, NOTES 10aa) -----
     # One serialized worker per instance: the monitor takes a single client, the latest
     # request wins, and a request made before the monitor listens is retried.
-    def _mic_state(self, name: str) -> dict:
+    # The camera's `camera` property (NOTES 10ad) goes through the same worker: one state per
+    # (instance, property), one monitor lock per instance shared by all of them.
+    def _prop_state(self, name: str, key: str) -> dict:
         with self._mic_lock:
-            return self._mic.setdefault(name, {"lock": threading.Lock(), "want": None,
-                                               "thread": None, "inst": None, "done": None})
+            lock = self._mon_locks.setdefault(name, threading.Lock())
+            dev, prop, label = {"mic": (MIC_DEV, "mic", "microphone"),
+                                "camera": (CAM_DEV, "camera", "camera")}[key]
+            return self._mic.setdefault((name, key), {
+                "lock": lock, "want": None, "thread": None, "inst": None, "done": None,
+                "dev": dev, "prop": prop, "label": label})
+
+    def _mic_state(self, name: str) -> dict:
+        return self._prop_state(name, "mic")
 
     def audio_driver_for(self, inst: Instance) -> str:
         """The -audiodev driver this instance was launched with: the record written at launch
@@ -733,7 +774,9 @@ class QemuEngine:
         """Make the running device's `mic` equal `on` (and the sound backend allows it),
         whatever windows are open. `done(ok, message)` is called from the worker."""
         on = bool(on) and self.audio_driver_for(inst) != "none"
-        st = self._mic_state(inst.name)
+        self._set_prop(self._mic_state(inst.name), inst, on, done)
+
+    def _set_prop(self, st: dict, inst: Instance, on: bool, done=None) -> None:
         with self._mic_lock:
             st["want"], st["inst"], st["done"] = on, inst, done
             if st["thread"] is not None:
@@ -779,12 +822,15 @@ class QemuEngine:
                 try:
                     with st["lock"]:
                         o = self.monitor_many(inst, [
-                            f"qom-set {MIC_DEV} mic {'on' if want else 'off'}",
-                            f"qom-get {MIC_DEV} mic"], timeout=5.0)
+                            f"qom-set {st['dev']} {st['prop']} {'on' if want else 'off'}",
+                            f"qom-get {st['dev']} {st['prop']}"], timeout=5.0)
                     if hmp_value(o[1]) is want:
                         ok, err = True, ""
                         break
                     err = "the device did not take the setting"
+                    if "not found" in o[1]:          # a QEMU build without the device
+                        ok, err = False, "this QEMU build has no such device"
+                        break
                 except Exception as e:               # OSError: monitor not up / busy; others: log it
                     err = f"monitor: {e!r}"
                 with self._mic_lock:
@@ -795,7 +841,7 @@ class QemuEngine:
                 newer = st["want"] is not None
             if not newer and done is not None:
                 try:
-                    done(ok, "" if ok else f"microphone setting not applied ({err})")
+                    done(ok, "" if ok else f"{st['label']} setting not applied ({err})")
                 except Exception:
                     pass
 
@@ -822,6 +868,36 @@ class QemuEngine:
         if not isinstance(mic, bool) or not isinstance(act, bool):
             return None
         return {"mic": mic, "active": act, "sessions": ses if isinstance(ses, int) else 0}
+
+    # -- camera (bstcamera `camera` / `streaming` / `stream-sessions`, NOTES 10ad) -----------
+    @staticmethod
+    def camera_effective(inst: Instance) -> bool:
+        return bool(getattr(inst, "camera", False))
+
+    def set_camera(self, inst: Instance, on: bool, done=None) -> None:
+        """Make the running bstcamera's `camera` equal `on` (qom-set, no restart)."""
+        self._set_prop(self._prop_state(inst.name, "camera"), inst, bool(on), done)
+
+    def poll_camera(self, inst: Instance) -> dict | None:
+        """{'camera', 'active', 'sessions'} from bstcamera, or None (unreachable, no device,
+        or a set request pending)."""
+        st = self._prop_state(inst.name, "camera")
+        if self._mic_set_pending(st) or not st["lock"].acquire(blocking=False):
+            return None
+        try:
+            o = self.monitor_many(inst, [f"qom-get {CAM_DEV} camera",
+                                         f"qom-get {CAM_DEV} streaming",
+                                         f"qom-get {CAM_DEV} stream-sessions"], timeout=2.0)
+        except OSError:
+            return None
+        finally:
+            st["lock"].release()
+        if self._mic_set_pending(st):
+            return None
+        cam, act, ses = (hmp_value(x) for x in o)
+        if not isinstance(cam, bool) or not isinstance(act, bool):
+            return None
+        return {"camera": cam, "active": act, "sessions": ses if isinstance(ses, int) else 0}
 
     def send_key(self, inst: Instance, qcode: str) -> None:
         """Press+release one key on the guest PS/2 keyboard (instant, no adb).

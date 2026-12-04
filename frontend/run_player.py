@@ -35,7 +35,7 @@ def smoke(report: str = "") -> int:
     import importlib
     lines, ok = [], True
     for m in ("config", "paths", "brand", "checks", "images", "magisk", "adb", "files",
-              "qemu_engine", "native", "notify", "manager", "player", "settings"):
+              "qemu_engine", "native", "notify", "manager", "player", "settings", "camera"):
         try:
             importlib.import_module("openstacks." + m)
             lines.append(f"ok   import openstacks.{m}")
@@ -70,6 +70,24 @@ def smoke(report: str = "") -> int:
     ok &= not leaked
     lines.append(f"{'FAIL' if leaked else 'ok  '} Signal.emit keeps True alive "
                  f"(Python {sys.version.split()[0]})")
+    # camera (NOTES 10ad): Qt Multimedia and the backend plugin camera.py selects are bundled
+    try:
+        from pathlib import Path
+        from PySide6.QtCore import QLibraryInfo
+        from PySide6 import QtMultimedia                      # noqa: F401
+        backend = os.environ.get("QT_MEDIA_BACKEND", "")
+        plug = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)) / "multimedia"
+        found = [p.name for p in plug.glob(f"*{backend}mediaplugin*")] if backend else []
+        ok &= bool(found)
+        lines.append(f"{'ok  ' if found else 'FAIL'} Qt Multimedia backend {backend!r}: "
+                     f"{found or 'missing in ' + str(plug)}")
+        from PySide6.QtCore import QCoreApplication
+        _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841
+        from openstacks.camera import list_cameras
+        lines.append(f"info cameras seen: {list_cameras() or 'none'}")   # CI runners have none
+    except Exception as e:
+        ok = False
+        lines.append(f"FAIL Qt Multimedia: {e!r}")
     seven = find_7z()
     lines.append(f"{'ok  ' if seven else 'FAIL'} 7-Zip: {seven}")
     ok &= bool(seven)

@@ -23,6 +23,8 @@ What is covered:
      snapshot() reports a clean stop/starting state, connect_with_retry
      respects its deadline, wait_boot returns False on timeout.
   8. TailBuffer: backfill, append-poll, counter line filter, truncation.
+  Later additions (see each check's docstring): microphone, camera (argv, pure helpers, the
+  C converter and qemu/tests/camera_qtest.py), shared folder, gamepad.
 """
 
 from __future__ import annotations
@@ -281,6 +283,153 @@ def check_microphone_worker() -> None:
     ok = stale and len(calls) == 8 and got and got[0][0] is False and st["thread"] is None
     _record(PASS if ok else FAIL, "microphone worker (stale poll, exceptions, unregister)",
             f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
+
+
+def check_camera_argv(store: Store | None = None) -> None:
+    """Camera setting -> bstcamera camera=on|off (default off), always attached when the
+    build has it, with its chardev on monitor+3000 and the shared frame mapping."""
+    from dataclasses import replace
+    from . import qemu_engine as qe
+    store = store or Store()
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
+    if src is None:
+        _record(SKIP, "camera argv", "no instances in conf")
+        return
+    eng = QemuEngine()
+    try:
+        res = {}
+        for on in (False, True):
+            inst = replace(src, camera=on)
+            argv, _w = eng.build_argv(inst, store.global_settings)
+            res[on] = (next((a for a in argv if a.startswith("bstcamera")), ""),
+                       next((a for a in argv if a.startswith("socket,id=ostcam")), ""))
+    except Exception as e:
+        _record(SKIP, "camera argv", f"cannot build: {e}")
+        return
+    if not res[False][0]:
+        if "bstcamera" in qe.qemu_device_map(store.global_settings.resolved_qemu_path() or ""):
+            _record(FAIL, "camera argv", "QEMU has bstcamera but it was not attached")
+        else:
+            _record(SKIP, "camera argv", "this QEMU build has no bstcamera")
+        return
+    port = qe.camera_port(src)
+    ok = (Instance().camera is False and Instance().camera_device == ""
+          and "camera=off" in res[False][0] and "camera=on" in res[True][0]
+          and "chardev=ostcam" in res[True][0] and "id=bstcam0" in res[True][0]
+          and "shm=" in res[True][0] and f"port={port}," in res[True][1]
+          and "server=on,wait=off" in res[True][1])
+    _record(PASS if ok else FAIL, "camera argv (default off, camera=on|off, chardev, shm)",
+            f"off: {res[False][0]}; on: {res[True][0]}")
+
+
+def check_camera_helpers() -> None:
+    """Pure-Python camera helpers: crop to the guest's aspect, format choice, the `start`
+    parser's bounds, and the BGRA -> YUYV reference against known BT.601 values."""
+    from .camera import bgra_to_yuyv, crop_rect, parse_start, pick_format
+    crops = {
+        (1920, 1080, 640, 480): (240, 0, 1440, 1080),
+        (640, 480, 1280, 720): (0, 60, 640, 360),
+        (640, 480, 640, 480): (0, 0, 640, 480),
+        (1280, 720, 320, 240): (160, 0, 960, 720),
+        (480, 640, 640, 480): (0, 140, 480, 360),
+        (1, 1, 1280, 720): (0, 0, 1, 1),
+    }
+    bad = [f"{k}->{crop_rect(*k)}" for k, v in crops.items() if crop_rect(*k) != v]
+    for sw, sh, tw, th in ((1920, 1080, 64, 48), (640, 480, 1280, 720), (333, 777, 320, 180)):
+        x, y, w, h = crop_rect(sw, sh, tw, th)
+        if not (0 <= x and 0 <= y and w >= 1 and h >= 1 and x + w <= sw and y + h <= sh
+                and abs(w / h - tw / th) < 0.02):
+            bad.append(f"crop {sw}x{sh}->{tw}x{th} = {(x, y, w, h)}")
+    fmts = [(160, 120, 30, False), (640, 480, 30, False), (640, 480, 30, True),
+            (1280, 720, 10, False), (1280, 720, 30, True), (1920, 1080, 30, True)]
+    picks = {(640, 480): 1, (320, 240): 1, (1280, 720): 4, (64, 48): 0, (1280, 960): 5}
+    bad += [f"pick {k}={pick_format(fmts, *k)}" for k, v in picks.items()
+            if pick_format(fmts, *k) != v]
+    if pick_format([], 640, 480) != -1 or pick_format([(320, 240, 15, False)], 640, 480) != 0:
+        bad.append("pick fallback")
+    starts = {"start 640 480": (640, 480), "start 1280 720": (1280, 720), "start 64 48": (64, 48),
+              "start 1282 720": None, "start 640": None, "start -1 5": None, "start a b": None,
+              "stop": None}
+    bad += [f"parse {k!r}" for k, v in starts.items() if parse_start(k) != v]
+    # BT.601 limited: black, white, red, green, blue (+-1 for the fixed-point rounding)
+    colours = [((0, 0, 0), (16, 128, 128)), ((255, 255, 255), (235, 128, 128)),
+               ((0, 0, 255), (82, 90, 240)), ((0, 255, 0), (145, 54, 34)),
+               ((255, 0, 0), (41, 240, 110))]
+    for (b, g, r), (y, u, v) in colours:
+        o = bgra_to_yuyv(bytes([b, g, r, 0] * 2), 2, 1)
+        if max(abs(o[0] - y), abs(o[1] - u), abs(o[2] - y), abs(o[3] - v)) > 1:
+            bad.append(f"yuyv {(b, g, r)} -> {tuple(o)}")
+    m = bgra_to_yuyv(bytes([255] * 8 + [0] * 8), 4, 1, mirror=True)
+    if not (m[0] < 20 and m[2] < 20 and m[4] > 230 and m[6] > 230):
+        bad.append(f"mirror {tuple(m)}")
+    _record(FAIL if bad else PASS, "camera helpers (crop, format pick, start bounds, YUYV)",
+            "; ".join(bad[:6]) if bad else f"{len(crops)} crops, {len(picks)} picks, colours")
+
+
+def check_camera_c_test() -> None:
+    """qemu/tests/camera_conv_test.c (guest size/slot validation, converter) when a C compiler
+    is around, and its converter output byte-for-byte against camera.bgra_to_yuyv."""
+    import os
+    import shutil
+    from .camera import bgra_to_yuyv
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / "qemu" / "tests" / "camera_conv_test.c"
+    if not src.exists():
+        _record(SKIP, "camera C test", "not a source checkout")
+        return
+    msys_gcc = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
+    gcc = shutil.which("gcc") or (str(msys_gcc) if msys_gcc.exists() else None)
+    if not gcc:
+        _record(SKIP, "camera C test", "no gcc")
+        return
+    env = dict(os.environ)
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="ostcam_") as d:
+        exe = Path(d) / ("camera_conv_test" + (".exe" if sys.platform == "win32" else ""))
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            _record(FAIL, "camera C test", "compile failed: " + cc.stderr[-300:])
+            return
+        r = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=120)
+        tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
+        same = []
+        for w, h, mirror in ((6, 3, 0), (64, 48, 1), (10, 2, 1)):
+            px = bytes(((p * 37 + i * 91 + 13) & 255) for p in range(w * h) for i in range(4))
+            out = subprocess.run([str(exe), "dump", str(w), str(h), str(mirror)],
+                                 capture_output=True, text=True, env=env, timeout=60)
+            same.append(out.stdout.strip() == bgra_to_yuyv(px, w, h, bool(mirror)).hex())
+        ok = r.returncode == 0 and all(same)
+        _record(PASS if ok else FAIL, "camera C test (sizes, slots, converter == Python)",
+                "; ".join(tail[-4:]) + f"; C==Python {same}")
+
+
+def check_camera_qtest() -> None:
+    """qemu/tests/camera_qtest.py against the configured QEMU when it has bstcamera: the device
+    model, the front-end protocol and hostile input, with no guest (QEMU -accel qtest)."""
+    from . import qemu_engine as qe
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / "qemu" / "tests" / "camera_qtest.py"
+    qemu = Store().global_settings.resolved_qemu_path()
+    if not script.exists():
+        _record(SKIP, "camera qtest", "not a source checkout")
+        return
+    if not qemu or "bstcamera" not in qe.qemu_device_map(qemu):
+        _record(SKIP, "camera qtest", "no QEMU build with bstcamera")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), qemu], capture_output=True, text=True,
+                           errors="replace", timeout=180)
+    except subprocess.TimeoutExpired:
+        _record(FAIL, "camera qtest", "timed out")
+        return
+    out = r.stdout.splitlines()
+    fails = [l for l in out if l.startswith("[FAIL]")]
+    _record(PASS if r.returncode == 0 else FAIL,
+            "camera qtest (registers, protocol, YUYV bytes, black frames, hostile input)",
+            f"{sum(l.startswith('[PASS]') for l in out)} passed" + (f"; {fails[:3]}" if fails else "")
+            + ("" if out else f"; {r.stderr[-200:]}"))
 
 
 def check_shared_folder_argv() -> None:
@@ -759,6 +908,10 @@ def main() -> int:
     check_microphone_none_backend()
     check_adopted_audio_driver()
     check_microphone_worker()
+    check_camera_argv()
+    check_camera_helpers()
+    check_camera_c_test()
+    check_camera_qtest()
     check_shared_folder_argv()
     check_import_dest()
     check_transfer_host_side()

@@ -82,10 +82,9 @@ brackets). Move an item to NOTES when it lands.
   bstcamera is on IRQ 11) [10ad].
 
 ## Peripherals
-- **Gamepad: physical controllers** - the passthrough (NOTES 10ac) was only checked with SDL's
-  virtual joystick. Try a real Xbox, DualShock/DualSense and Switch Pro pad (wired and
-  Bluetooth) on Windows and Linux (the Linux build is untested live), including hot-plug and
-  several pads at once.
+- **Gamepad: several pads at once** - physical pads work on Windows and Linux, hot-plug
+  included (owner's testing, NOTES 10af). Not reported yet: two or more pads at once, and
+  which models/connections (Bluetooth, DualSense, Switch Pro) were covered.
 - **Gamepad: rumble** - the guest device has no EV_FF, so Android apps cannot rumble. HD-Player
   vibrates from its controls engine (`bst.enable_gamepad_vibration`); OpenStacks does not.
   Would need either that (SDL_GameControllerRumble from control events) or an EV_FF device.
@@ -112,8 +111,8 @@ brackets). Move an item to NOTES when it lands.
   RESOLVE_BENEATH) and a share-relative READLINK would fix it. chmod is ignored. A read-only
   share is still mounted "rw" by mountsf (writes fail per call with EROFS); answering the first
   rw mount attempt with an error would make mountsf retry ro. One share only (BlueStacks also
-  offers Documents/Pictures read-only). Removing a drive while it is mounted and Android 11 are
-  untested. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
+  offers Documents/Pictures read-only). Removing a USB drive while it is shared works (the
+  mount goes away cleanly, NOTES 10af); a share on Android 11 has not been reported on. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
 - **Shared folder: asynchronous HGCM (phase 2)** - calls complete in the port write on the
   issuing vCPU (without the BQL, NOTES 10ab). A host operation that hangs (dead network share,
   stuck USB device) blocks that vCPU, and anything that pauses all vCPUs (reset, `stop`,
@@ -146,12 +145,10 @@ brackets). Move an item to NOTES when it lands.
   processes) still unmounts under a running QEMU, which then dies with SIGBUS. Covering that
   needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
   e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
-- **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
+- **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: no host input device choice / input volume (Linux `pa`/PipeWire capture confirmed, NOTES 10af).
 - **Shared clipboard gaps** - text works both ways on the native display (NOTES 10ae). Open:
   the VNC display mode has no clipboard (the bridge rides the controls channel, which only the
-  native display opens; vnc.py already parses ServerCutText); Linux is built but not
-  live-tested (Wayland's `ownsClipboard()` is unreliable, the text comparison covers it); no
-  images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
+  native display opens; vnc.py already parses ServerCutText); no images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
   (BlueStacks too); the output queue's short-write path and the 8 KiB line drop were only
   reviewed, not stress-tested with a slow reader.
 - **Controls socket has no authentication** - the game-controls / clipboard channel

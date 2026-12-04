@@ -1673,6 +1673,21 @@ which the text comparison covers, and password-manager hints are matched by name
 mode has no clipboard. The slow-reader short-write path of the output queue and the overlong-line
 drop were reviewed, not driven with a stalled front-end.
 
+## 10af. Backlog batch A (shutdown, thumbnails, export names, controls token, Guide, fd limit, camera worker)
+
+Small BACKLOG items, one commit each on `backlog-a`. Evidence in `work/evidence/backlog-a/`.
+
+### 10af.0 Owner-confirmed peripherals
+
+The owner tested and confirmed, outside the agent runs: physical gamepads on Windows and Linux,
+hot-plug included (10ac had only SDL's virtual pad); the Linux build live on Fedora 45 with the
+microphone through PipeWire (`-audiodev pa`, 10aa), the clipboard (10ae), the shared folder (10ab),
+a gamepad and the camera after the GLX fix (10ad); the clipboard on Android 11 (Rvc64) and Android 7
+(Nougat64); removing a USB drive while it is shared (the guest mount disappears cleanly, 10ab);
+Stardew Valley's own controller support with the pad routed to Android (which routing setting was
+used was not reported; Auto sends the pad to Android when the scheme has no gamepad binding, 10ac). BACKLOG entries reworded accordingly; still
+open there: several pads at once, which pad models/connections were covered, a share on Android 11.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

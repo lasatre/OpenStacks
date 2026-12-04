@@ -378,10 +378,12 @@ class Adb:
         self.shell("rm", "-rf", path)
 
     def media_scan(self, path: str) -> None:
-        """Tell MediaStore about a pushed file so Gallery/Files apps see it."""
+        """Tell MediaStore about a pushed file so Gallery/Files apps see it. The file:// URI
+        is percent-encoded (a name with # % ? would otherwise be cut)."""
+        import urllib.parse
         try:
             self.shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
-                       "-d", "file://" + path, timeout=15)
+                       "-d", "file://" + urllib.parse.quote(path, safe="/"), timeout=15)
         except AdbError:
             pass
 

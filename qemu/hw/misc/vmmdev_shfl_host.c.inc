@@ -118,6 +118,7 @@
 #define SHFL_MAX_PATH_BYTES  4095
 #define SHFL_MAX_COMP_BYTES  255
 #define SHFL_MAX_DEPTH       256
+#define SHFL_DIRBUF          8192   /* one directory batch (Windows), freed at the end */
 
 typedef struct ShflPath {
     char *buf;                     /* the path, separators replaced by NUL */
@@ -558,27 +559,143 @@ static void shfl_strip_bs(wchar_t *p)
     }
 }
 
+/* ---- NT relative opens (ntdll, resolved at run time) ----------------------------- */
+
+typedef LONG SHFL_NTSTATUS;
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } SHFL_USTR;
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    SHFL_USTR *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+} SHFL_OBJATTR;
+typedef struct {
+    union { SHFL_NTSTATUS Status; PVOID Pointer; } u;
+    ULONG_PTR Information;
+} SHFL_IOSB;
+typedef SHFL_NTSTATUS (NTAPI *ShflNtCreateFileFn)(PHANDLE, ACCESS_MASK, SHFL_OBJATTR *,
+                                                  SHFL_IOSB *, PLARGE_INTEGER, ULONG, ULONG,
+                                                  ULONG, ULONG, PVOID, ULONG);
+typedef ULONG (NTAPI *ShflNtStatusToDosFn)(SHFL_NTSTATUS);
+
+#define SHFL_FILE_OPEN                 1
+#define SHFL_FILE_CREATE               2
+#define SHFL_FILE_DIRECTORY_FILE       0x00000001
+#define SHFL_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020
+#define SHFL_FILE_NON_DIRECTORY_FILE   0x00000040
+#define SHFL_FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
+#define SHFL_FILE_OPEN_REPARSE_POINT   0x00200000
+#define SHFL_OBJ_CASE_INSENSITIVE      0x00000040
+
+/* The verified parent: no FILE_SHARE_DELETE, so nobody can rename or move it (and so
+ * swap a junction in its place) while an operation runs relative to it. */
+#define SHFL_SHARE_PARENT (FILE_SHARE_READ | FILE_SHARE_WRITE)
+#define SHFL_PARENT_ACCESS (FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | \
+                            SYNCHRONIZE)
+
 /*
- * Resolve a validated path to the host path of the target, with every component
- * but the last resolved and checked against the root. *full is malloc'ed: the
- * root's own final path (n == 0) or <final parent>\<last>. Never follows the
- * last component (callers open it with FILE_FLAG_OPEN_REPARSE_POINT).
+ * Open `name` (one validated component; NULL or "" = `dir` itself) relative to the
+ * directory handle `dir`, never through a path string: the object is looked up in the
+ * directory the handle refers to, wherever that directory is now. The last component is
+ * never followed (FILE_OPEN_REPARSE_POINT). opts adds FILE_DIRECTORY_FILE /
+ * FILE_NON_DIRECTORY_FILE.
  */
-static int shfl_win_resolve(const char *root, const ShflPath *p, wchar_t **full)
+static int shfl_nt_open(HANDLE dir, const wchar_t *name, ACCESS_MASK access, ULONG share,
+                        ULONG disp, ULONG opts, HANDLE *out)
 {
-    wchar_t *root_w, *rootf = NULL, *rootcmp = NULL, *parent = NULL, *parentf = NULL;
-    wchar_t *name = NULL;
+    static ShflNtCreateFileFn ntcreate;
+    static ShflNtStatusToDosFn ntdos;
+    SHFL_USTR us;
+    SHFL_OBJATTR oa;
+    SHFL_IOSB io;
+    SHFL_NTSTATUS st;
+    size_t l = name ? wcslen(name) : 0;
+
+    *out = INVALID_HANDLE_VALUE;
+    if (!ntcreate) {
+        HMODULE m = GetModuleHandleW(L"ntdll.dll");
+        ntdos = m ? (ShflNtStatusToDosFn)(void *)GetProcAddress(m, "RtlNtStatusToDosError")
+                  : NULL;
+        ntcreate = m ? (ShflNtCreateFileFn)(void *)GetProcAddress(m, "NtCreateFile") : NULL;
+        if (!ntcreate || !ntdos) {
+            ntcreate = NULL;
+            return SHFL_VERR_NOT_SUPPORTED;
+        }
+    }
+    if (l > 32767) {
+        return SHFL_VERR_FILENAME_TOO_LONG;
+    }
+    us.Length = us.MaximumLength = (USHORT)(l * sizeof(wchar_t));
+    us.Buffer = (PWSTR)(name ? name : L"");
+    memset(&oa, 0, sizeof(oa));
+    oa.Length = sizeof(oa);
+    oa.RootDirectory = dir;
+    oa.ObjectName = &us;
+    oa.Attributes = SHFL_OBJ_CASE_INSENSITIVE;
+    memset(&io, 0, sizeof(io));
+    st = ntcreate(out, access | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, share, disp,
+                  opts | SHFL_FILE_SYNCHRONOUS_IO_NONALERT | SHFL_FILE_OPEN_FOR_BACKUP_INTENT |
+                  SHFL_FILE_OPEN_REPARSE_POINT, NULL, 0);
+    if (st < 0) {
+        *out = INVALID_HANDLE_VALUE;
+        return shfl_err_win(ntdos(st));
+    }
+    return SHFL_VINF_SUCCESS;
+}
+
+typedef struct ShflWinTarget {
+    HANDLE parent;          /* verified directory: the share root or the target's parent */
+    wchar_t *name;          /* last component; NULL = the target is `parent` itself */
+    wchar_t *rootcmp;       /* the root's final path, no trailing '\' */
+    DWORD vflags;           /* VOLUME_NAME_DOS or _GUID (whichever the root has) */
+} ShflWinTarget;
+
+static void shfl_win_target_free(ShflWinTarget *t)
+{
+    if (t->parent && t->parent != INVALID_HANDLE_VALUE) {
+        CloseHandle(t->parent);
+    }
+    free(t->name);
+    free(t->rootcmp);
+    memset(t, 0, sizeof(*t));
+}
+
+/* the object behind h still lies at or below the share root */
+static bool shfl_win_handle_inside(const ShflWinTarget *t, HANDLE h)
+{
+    wchar_t *f = shfl_win_final(h, t->vflags);
+    bool ok;
+    if (!f) {
+        return false;
+    }
+    shfl_strip_bs(f);
+    ok = shfl_win_under(f, t->rootcmp);
+    free(f);
+    return ok;
+}
+
+/*
+ * Resolve a validated path: open (and keep open) the directory that holds the target,
+ * check with GetFinalPathNameByHandleW that it is under the root's final path, and hold
+ * it without FILE_SHARE_DELETE. Every later step works relative to that handle
+ * (shfl_nt_open), so renaming or swapping directories by path cannot redirect it.
+ */
+static int shfl_win_resolve(const char *root, const ShflPath *p, ShflWinTarget *t)
+{
+    wchar_t *root_w = NULL, *parent = NULL;
     HANDLE h;
     BY_HANDLE_FILE_INFORMATION bhi;
-    DWORD vflags = VOLUME_NAME_DOS;
     int rc = SHFL_VINF_SUCCESS;
 
-    *full = NULL;
+    memset(t, 0, sizeof(*t));
+    t->parent = INVALID_HANDLE_VALUE;
     root_w = shfl_win_root_path(root);
     if (!root_w) {
         return SHFL_VERR_PATH_NOT_FOUND;
     }
-    h = CreateFileW(root_w, FILE_READ_ATTRIBUTES, SHFL_SHARE_ALL, NULL, OPEN_EXISTING,
+    h = CreateFileW(root_w, SHFL_PARENT_ACCESS, SHFL_SHARE_PARENT, NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         rc = shfl_err_win(GetLastError());
@@ -593,49 +710,40 @@ static int shfl_win_resolve(const char *root, const ShflPath *p, wchar_t **full)
         rc = SHFL_VERR_PATH_NOT_FOUND;
         goto out;
     }
-    rootf = shfl_win_final(h, VOLUME_NAME_DOS);
-    if (!rootf) {                 /* e.g. a volume without a drive letter */
-        vflags = VOLUME_NAME_GUID;
-        rootf = shfl_win_final(h, vflags);
+    t->vflags = VOLUME_NAME_DOS;
+    t->rootcmp = shfl_win_final(h, t->vflags);
+    if (!t->rootcmp) {                 /* e.g. a volume without a drive letter */
+        t->vflags = VOLUME_NAME_GUID;
+        t->rootcmp = shfl_win_final(h, t->vflags);
     }
-    CloseHandle(h);
-    if (!rootf) {
+    if (!t->rootcmp) {
+        CloseHandle(h);
         rc = SHFL_VERR_PATH_NOT_FOUND;
         goto out;
     }
-    rootcmp = shfl_wcat(rootf, NULL, NULL);
-    if (!rootcmp) {
-        rc = SHFL_VERR_NO_MEMORY;
-        goto out;
-    }
-    shfl_strip_bs(rootcmp);
-    if (p->n == 0) {
-        *full = rootf;            /* keeps "X:\" for a drive root ("X:" is the volume) */
-        rootf = NULL;
-        goto out;
-    }
-
-    if (p->n == 1) {
-        parentf = shfl_wcat(rootcmp, NULL, NULL);
+    shfl_strip_bs(t->rootcmp);
+    if (p->n <= 1) {
+        t->parent = h;
     } else {
+        CloseHandle(h);
         parent = shfl_wcat(root_w, NULL, NULL);
         for (int i = 0; parent && i < p->n - 1; i++) {
-            wchar_t *c = shfl_w_from_utf8(p->comp[i]), *t;
+            wchar_t *c = shfl_w_from_utf8(p->comp[i]), *n2;
             if (!c) {
                 rc = SHFL_VERR_INVALID_NAME;
                 goto out;
             }
-            t = shfl_wcat(parent, wcslen(parent) && parent[wcslen(parent) - 1] == L'\\'
-                          ? NULL : L"\\", c);
+            n2 = shfl_wcat(parent, wcslen(parent) && parent[wcslen(parent) - 1] == L'\\'
+                           ? NULL : L"\\", c);
             free(c);
             free(parent);
-            parent = t;
+            parent = n2;
         }
         if (!parent) {
             rc = SHFL_VERR_NO_MEMORY;
             goto out;
         }
-        h = CreateFileW(parent, FILE_READ_ATTRIBUTES, SHFL_SHARE_ALL, NULL, OPEN_EXISTING,
+        h = CreateFileW(parent, SHFL_PARENT_ACCESS, SHFL_SHARE_PARENT, NULL, OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
         if (h == INVALID_HANDLE_VALUE) {
             rc = shfl_err_win(GetLastError());
@@ -644,46 +752,47 @@ static int shfl_win_resolve(const char *root, const ShflPath *p, wchar_t **full)
             }
             goto out;
         }
+        t->parent = h;
         if (!GetFileInformationByHandle(h, &bhi) ||
             !(bhi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            CloseHandle(h);
             rc = SHFL_VERR_PATH_NOT_FOUND;
             goto out;
         }
-        parentf = shfl_win_final(h, vflags);
-        CloseHandle(h);
-        if (!parentf) {
-            rc = SHFL_VERR_ACCESS_DENIED;
-            goto out;
-        }
-        shfl_strip_bs(parentf);
-        if (!shfl_win_under(parentf, rootcmp)) {
+        if (!shfl_win_handle_inside(t, h)) {
             /* a junction / symlink / mount point leads outside the share */
             rc = SHFL_VERR_ACCESS_DENIED;
             goto out;
         }
     }
-    if (!parentf) {
-        rc = SHFL_VERR_NO_MEMORY;
-        goto out;
-    }
-    name = shfl_w_from_utf8(p->comp[p->n - 1]);
-    if (!name) {
-        rc = SHFL_VERR_INVALID_NAME;
-        goto out;
-    }
-    *full = shfl_wcat(parentf, L"\\", name);
-    if (!*full) {
-        rc = SHFL_VERR_NO_MEMORY;
+    if (p->n >= 1) {
+        t->name = shfl_w_from_utf8(p->comp[p->n - 1]);
+        if (!t->name) {
+            rc = SHFL_VERR_INVALID_NAME;
+        }
     }
 out:
     free(root_w);
-    free(rootf);
-    free(rootcmp);
     free(parent);
-    free(parentf);
-    free(name);
+    if (rc) {
+        shfl_win_target_free(t);
+    }
     return rc;
+}
+
+/* Open the target itself relative to its verified parent and re-check where it is. */
+static int shfl_win_open_target(const ShflWinTarget *t, ACCESS_MASK access, ULONG disp,
+                                ULONG opts, HANDLE *out)
+{
+    int rc = shfl_nt_open(t->parent, t->name, access, SHFL_SHARE_ALL, disp, opts, out);
+    if (rc) {
+        return rc;
+    }
+    if (!shfl_win_handle_inside(t, *out)) {
+        CloseHandle(*out);
+        *out = INVALID_HANDLE_VALUE;
+        return SHFL_VERR_ACCESS_DENIED;
+    }
+    return SHFL_VINF_SUCCESS;
 }
 
 static int64_t shfl_ft_ns(int64_t ft)
@@ -751,14 +860,19 @@ static int shfl_win_stat_handle(HANDLE h, ShflInfo *info)
     return SHFL_VINF_SUCCESS;
 }
 
-/* lstat-like: open the object itself (never through a link) and stat it */
-static int shfl_win_lstat(const wchar_t *full, ShflInfo *info)
+static void shfl_host_close(ShflObj *o);
+
+/* lstat-like: the object itself (never through a link), relative to the verified parent */
+static int shfl_win_lstat(const ShflWinTarget *t, ShflInfo *info)
 {
-    HANDLE h = CreateFileW(full, FILE_READ_ATTRIBUTES, SHFL_SHARE_ALL, NULL, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    HANDLE h;
     int rc;
-    if (h == INVALID_HANDLE_VALUE) {
-        return shfl_err_win(GetLastError());
+    if (!t->name) {
+        return shfl_win_stat_handle(t->parent, info);
+    }
+    rc = shfl_win_open_target(t, FILE_READ_ATTRIBUTES, SHFL_FILE_OPEN, 0, &h);
+    if (rc) {
+        return rc;
     }
     rc = shfl_win_stat_handle(h, info);
     CloseHandle(h);
@@ -768,47 +882,27 @@ static int shfl_win_lstat(const wchar_t *full, ShflInfo *info)
 static bool shfl_root_ok(const char *root)
 {
     ShflPath p = { 0 };
-    wchar_t *full;
+    ShflWinTarget t;
     ShflInfo i;
-    int rc = shfl_win_resolve(root, &p, &full);
+    int rc = shfl_win_resolve(root, &p, &t);
     if (rc) {
         return false;
     }
-    rc = shfl_win_lstat(full, &i);
-    free(full);
+    rc = shfl_win_lstat(&t, &i);
+    shfl_win_target_free(&t);
     return rc == 0 && (i.mode & SHFL_RTFS_TYPE_MASK) == SHFL_RTFS_TYPE_DIRECTORY;
 }
 
 static int shfl_host_lookup(const char *root, const ShflPath *p, ShflInfo *info)
 {
-    wchar_t *full;
-    int rc = shfl_win_resolve(root, p, &full);
+    ShflWinTarget t;
+    int rc = shfl_win_resolve(root, p, &t);
     if (rc) {
         return rc;
     }
-    rc = shfl_win_lstat(full, info);
-    free(full);
+    rc = shfl_win_lstat(&t, info);
+    shfl_win_target_free(&t);
     return rc;
-}
-
-static int shfl_win_open_full(const wchar_t *full, bool dir, DWORD access, DWORD disp,
-                              ShflObj **out)
-{
-    ShflObj *o;
-    HANDLE h = CreateFileW(full, access | SYNCHRONIZE, SHFL_SHARE_ALL, NULL, disp,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        return shfl_err_win(GetLastError());
-    }
-    o = shfl_obj_new();
-    if (!o) {
-        CloseHandle(h);
-        return SHFL_VERR_NO_MEMORY;
-    }
-    o->h = h;
-    o->is_dir = dir;
-    *out = o;
-    return SHFL_VINF_SUCCESS;
 }
 
 static int shfl_host_truncate(ShflObj *o, uint64_t size);
@@ -820,17 +914,20 @@ static int shfl_host_truncate(ShflObj *o, uint64_t size);
 static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32_t cf,
                             ShflObj **out, ShflInfo *info, uint32_t *result)
 {
-    wchar_t *full;
+    ShflWinTarget t;
     ShflInfo cur;
+    HANDLE h = INVALID_HANDLE_VALUE;
     int rc;
-    bool exists, want_dir;
+    bool exists, is_dir = false;
     uint32_t if_exists = cf & SHFL_CF_ACT_MASK_IF_EXISTS, if_new = cf & SHFL_CF_ACT_MASK_IF_NEW;
     bool wr = (cf & (SHFL_CF_ACCESS_WRITE | SHFL_CF_ACCESS_APPEND)) != 0;
-    DWORD access;
+    bool trunc = if_exists == SHFL_CF_ACT_REPLACE_IF_EXISTS ||
+                 if_exists == SHFL_CF_ACT_OVERWRITE_IF_EXISTS;
+    ACCESS_MASK access;
 
     *out = NULL;
     *result = SHFL_NO_RESULT;
-    rc = shfl_win_resolve(root, p, &full);
+    rc = shfl_win_resolve(root, p, &t);
     if (rc == SHFL_VERR_PATH_NOT_FOUND) {
         *result = SHFL_PATH_NOT_FOUND;
         return SHFL_VINF_SUCCESS;
@@ -838,7 +935,7 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
     if (rc) {
         return rc;
     }
-    rc = shfl_win_lstat(full, &cur);
+    rc = shfl_win_lstat(&t, &cur);
     if (rc && rc != SHFL_VERR_FILE_NOT_FOUND) {
         if (rc == SHFL_VERR_PATH_NOT_FOUND) {
             *result = SHFL_PATH_NOT_FOUND;
@@ -850,9 +947,7 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
     rc = SHFL_VINF_SUCCESS;
 
     /* VBox semantics: anything that may modify the share needs a writable share */
-    if (ro && (if_exists == SHFL_CF_ACT_REPLACE_IF_EXISTS ||
-               if_exists == SHFL_CF_ACT_OVERWRITE_IF_EXISTS ||
-               if_new == SHFL_CF_ACT_CREATE_IF_NEW || wr ||
+    if (ro && (trunc || if_new == SHFL_CF_ACT_CREATE_IF_NEW || wr ||
                (cf & SHFL_CF_ACCESS_ATTR_WRITE))) {
         rc = SHFL_VERR_WRITE_PROTECT;
         goto out;
@@ -864,8 +959,8 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
             rc = SHFL_VERR_ACCESS_DENIED;          /* never open through a link */
             goto out;
         }
-        want_dir = type == SHFL_RTFS_TYPE_DIRECTORY;
-        if ((cf & SHFL_CF_DIRECTORY) && !want_dir) {
+        is_dir = type == SHFL_RTFS_TYPE_DIRECTORY;
+        if ((cf & SHFL_CF_DIRECTORY) && !is_dir) {
             rc = SHFL_VERR_NOT_A_DIRECTORY;
             goto out;
         }
@@ -874,82 +969,107 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
             *result = SHFL_FILE_EXISTS;
             goto out;
         }
-        if (want_dir) {
-            access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+        if (is_dir) {
+            access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
             if (cf & SHFL_CF_ACCESS_ATTR_WRITE) {
                 access |= FILE_WRITE_ATTRIBUTES;
             }
         } else {
             access = FILE_READ_ATTRIBUTES;
             if ((cf & SHFL_CF_ACCESS_READ) || !wr) {
-                access |= GENERIC_READ;
+                access |= FILE_GENERIC_READ;
             }
-            if (wr || if_exists == SHFL_CF_ACT_REPLACE_IF_EXISTS ||
-                if_exists == SHFL_CF_ACT_OVERWRITE_IF_EXISTS) {
-                access |= GENERIC_WRITE;
+            if (wr || trunc) {
+                access |= FILE_GENERIC_WRITE;
             }
             if (cf & SHFL_CF_ACCESS_ATTR_WRITE) {
                 access |= FILE_WRITE_ATTRIBUTES;
             }
         }
-        rc = shfl_win_open_full(full, want_dir, access, OPEN_EXISTING, out);
+        rc = shfl_win_open_target(&t, access, SHFL_FILE_OPEN,
+                                  is_dir ? SHFL_FILE_DIRECTORY_FILE : SHFL_FILE_NON_DIRECTORY_FILE,
+                                  &h);
         if (rc) {
             goto out;
         }
-        if (!want_dir && (if_exists == SHFL_CF_ACT_REPLACE_IF_EXISTS ||
-                          if_exists == SHFL_CF_ACT_OVERWRITE_IF_EXISTS)) {
-            rc = shfl_host_truncate(*out, 0);
-            if (rc) {
-                goto fail_close;
-            }
-            *result = SHFL_FILE_REPLACED;
-        } else {
-            *result = SHFL_FILE_EXISTS;
+        /* decide on the object actually opened (it may have changed since the lstat) */
+        rc = shfl_win_stat_handle(h, &cur);
+        if (rc || (cur.mode & SHFL_RTFS_TYPE_MASK) == SHFL_RTFS_TYPE_SYMLINK) {
+            rc = rc ? rc : SHFL_VERR_ACCESS_DENIED;
+            goto fail;
         }
+        *result = SHFL_FILE_EXISTS;
     } else {
         if (if_new == SHFL_CF_ACT_FAIL_IF_NEW) {
             *result = SHFL_FILE_NOT_FOUND;
             goto out;
         }
-        if (p->n == 0) {
+        if (!t.name) {
             *result = SHFL_PATH_NOT_FOUND;
             goto out;
         }
         if (cf & SHFL_CF_DIRECTORY) {
-            if (!CreateDirectoryW(full, NULL)) {
-                rc = shfl_err_win(GetLastError());
-                goto out;
-            }
-            access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
-            rc = shfl_win_open_full(full, true, access, OPEN_EXISTING, out);
+            is_dir = true;
+            access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
+                     FILE_WRITE_ATTRIBUTES | DELETE;
+            rc = shfl_nt_open(t.parent, t.name, access, SHFL_SHARE_ALL, SHFL_FILE_CREATE,
+                              SHFL_FILE_DIRECTORY_FILE, &h);
         } else {
-            access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | GENERIC_WRITE;
+            access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_GENERIC_WRITE | DELETE;
             if ((cf & SHFL_CF_ACCESS_READ) || !wr) {
-                access |= GENERIC_READ;
+                access |= FILE_GENERIC_READ;
             }
-            /* CREATE_NEW + OPEN_REPARSE_POINT: never creates through a link */
-            rc = shfl_win_open_full(full, false, access, CREATE_NEW, out);
+            rc = shfl_nt_open(t.parent, t.name, access, SHFL_SHARE_ALL, SHFL_FILE_CREATE,
+                              SHFL_FILE_NON_DIRECTORY_FILE, &h);
         }
         if (rc) {
             goto out;
         }
+        if (!shfl_win_handle_inside(&t, h)) {
+            /* cannot happen with the parent held; undo rather than leave it outside */
+            FILE_DISPOSITION_INFO d = { TRUE };
+            SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof(d));
+            rc = SHFL_VERR_ACCESS_DENIED;
+            goto fail;
+        }
         *result = SHFL_FILE_CREATED;
+    }
+    *out = shfl_obj_new();
+    if (!*out) {
+        rc = SHFL_VERR_NO_MEMORY;
+        goto fail;
+    }
+    (*out)->h = h;
+    (*out)->is_dir = is_dir;
+    h = INVALID_HANDLE_VALUE;
+    if (!is_dir && *result == SHFL_FILE_EXISTS && trunc) {
+        rc = shfl_host_truncate(*out, 0);
+        if (rc) {
+            shfl_host_close(*out);
+            *out = NULL;
+            *result = SHFL_NO_RESULT;
+            goto out;
+        }
+        *result = SHFL_FILE_REPLACED;
     }
     rc = shfl_win_stat_handle((*out)->h, info);
     if (rc) {
-        goto fail_close;
+        shfl_host_close(*out);
+        *out = NULL;
+        *result = SHFL_NO_RESULT;
+        goto out;
     }
-    (*out)->can_write = !ro && !(*out)->is_dir &&
+    (*out)->can_write = !ro && !is_dir &&
                         (wr || *result == SHFL_FILE_CREATED || *result == SHFL_FILE_REPLACED);
     (*out)->append = (cf & SHFL_CF_ACCESS_APPEND) != 0;
     goto out;
-fail_close:
-    CloseHandle((*out)->h);
-    free(*out);
-    *out = NULL;
+fail:
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
     *result = SHFL_NO_RESULT;
 out:
-    free(full);
+    shfl_win_target_free(&t);
     return rc;
 }
 
@@ -1091,7 +1211,7 @@ static int shfl_host_dir_peek(ShflObj *o, bool restart, ShflDirEnt *e)
         o->dlen = o->dpos = 0;
     }
     if (!o->dbuf) {
-        o->dbuf = malloc(64 * 1024);
+        o->dbuf = malloc(SHFL_DIRBUF);
         if (!o->dbuf) {
             return SHFL_VERR_NO_MEMORY;
         }
@@ -1103,19 +1223,27 @@ static int shfl_host_dir_peek(ShflObj *o, bool restart, ShflDirEnt *e)
             if (o->dend) {
                 return SHFL_VERR_NO_MORE_FILES;
             }
+            if (!o->dbuf) {
+                o->dbuf = malloc(SHFL_DIRBUF);
+                if (!o->dbuf) {
+                    return SHFL_VERR_NO_MEMORY;
+                }
+            }
             if (!GetFileInformationByHandleEx(o->h, o->dfirst ? FileIdBothDirectoryRestartInfo
                                                              : FileIdBothDirectoryInfo,
-                                              o->dbuf, 64 * 1024)) {
+                                              o->dbuf, SHFL_DIRBUF)) {
                 DWORD err = GetLastError();
                 o->dlen = o->dpos = 0;
                 if (err == ERROR_NO_MORE_FILES) {
                     o->dend = true;
+                    free(o->dbuf);           /* listing done: give the buffer back */
+                    o->dbuf = NULL;
                     return SHFL_VERR_NO_MORE_FILES;
                 }
                 return shfl_err_win(err);
             }
             o->dfirst = false;
-            o->dlen = 64 * 1024;
+            o->dlen = SHFL_DIRBUF;
             o->dpos = 0;
         }
         d = (FILE_ID_BOTH_DIR_INFO *)(o->dbuf + o->dpos);
@@ -1158,27 +1286,21 @@ static void shfl_host_dir_next(ShflObj *o)
     }
 }
 
-/* Open the object itself (not through a link) for deletion or rename. */
-static int shfl_win_open_for_change(const wchar_t *full, HANDLE *ph)
+/* Open the target itself (not through a link) for deletion or rename, relative to its
+ * verified parent. */
+static int shfl_win_open_for_change(const ShflWinTarget *t, HANDLE *ph)
 {
-    HANDLE h = CreateFileW(full, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
-                           SYNCHRONIZE, SHFL_SHARE_ALL, NULL, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        h = CreateFileW(full, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHFL_SHARE_ALL,
-                        NULL, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    int rc = shfl_win_open_target(t, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                                  SHFL_FILE_OPEN, 0, ph);
+    if (rc == SHFL_VERR_ACCESS_DENIED) {
+        rc = shfl_win_open_target(t, DELETE | FILE_READ_ATTRIBUTES, SHFL_FILE_OPEN, 0, ph);
     }
-    if (h == INVALID_HANDLE_VALUE) {
-        return shfl_err_win(GetLastError());
-    }
-    *ph = h;
-    return SHFL_VINF_SUCCESS;
+    return rc;
 }
 
 static int shfl_host_remove(const char *root, bool ro, const ShflPath *p, uint32_t flags)
 {
-    wchar_t *full;
+    ShflWinTarget t;
     ShflInfo cur;
     HANDLE h;
     int rc;
@@ -1190,62 +1312,72 @@ static int shfl_host_remove(const char *root, bool ro, const ShflPath *p, uint32
     if (p->n == 0) {
         return SHFL_VERR_ACCESS_DENIED;
     }
-    rc = shfl_win_resolve(root, p, &full);
+    rc = shfl_win_resolve(root, p, &t);
     if (rc) {
         return rc;
     }
-    rc = shfl_win_lstat(full, &cur);
+    rc = shfl_win_open_for_change(&t, &h);
     if (rc) {
         goto out;
+    }
+    rc = shfl_win_stat_handle(h, &cur);        /* the object we will actually delete */
+    if (rc) {
+        goto close;
     }
     type = cur.mode & SHFL_RTFS_TYPE_MASK;
     if (type == SHFL_RTFS_TYPE_DIRECTORY && !(flags & SHFL_REMOVE_DIR)) {
         rc = SHFL_VERR_IS_A_DIRECTORY;
-        goto out;
+        goto close;
     }
     if (type == SHFL_RTFS_TYPE_FILE && !(flags & SHFL_REMOVE_FILE)) {
         rc = SHFL_VERR_NOT_A_DIRECTORY;
-        goto out;
-    }
-    rc = shfl_win_open_for_change(full, &h);
-    if (rc) {
-        goto out;
+        goto close;
     }
     {
         SHFL_FILE_DISPOSITION_INFO_EX dx = {
             FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
         if (!SetFileInformationByHandle(h, SHFL_FileDispositionInfoEx, &dx, sizeof(dx))) {
-            /* FAT/exFAT and older Windows: classic delete, read-only bit cleared first */
+            /* FAT/exFAT and older Windows: classic delete, read-only bit cleared first and
+             * put back if the delete still fails */
             FILE_DISPOSITION_INFO d = { TRUE };
-            DWORD err;
+            FILE_BASIC_INFO b;
+            bool cleared = false;
             if (cur.mode & SHFL_RTFS_DOS_READONLY) {
-                FILE_BASIC_INFO b;
                 DWORD keep = (cur.mode >> SHFL_RTFS_DOS_SHIFT) &
                              (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
                               FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
                 memset(&b, 0, sizeof(b));            /* zero times = unchanged */
                 b.FileAttributes = keep ? keep : FILE_ATTRIBUTE_NORMAL;
-                SetFileInformationByHandle(h, FileBasicInfo, &b, sizeof(b));
+                cleared = SetFileInformationByHandle(h, FileBasicInfo, &b, sizeof(b));
             }
             if (!SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof(d))) {
-                err = GetLastError();
-                rc = shfl_err_win(err);
+                rc = shfl_err_win(GetLastError());
+                if (cleared) {
+                    memset(&b, 0, sizeof(b));
+                    b.FileAttributes = ((cur.mode >> SHFL_RTFS_DOS_SHIFT) & 0x7fff) &
+                                       ~FILE_ATTRIBUTE_DIRECTORY;
+                    if (!b.FileAttributes) {
+                        b.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+                    }
+                    SetFileInformationByHandle(h, FileBasicInfo, &b, sizeof(b));
+                }
             }
         }
     }
+close:
     CloseHandle(h);
 out:
-    free(full);
+    shfl_win_target_free(&t);
     return rc;
 }
 
 static int shfl_host_rename(const char *root, bool ro, const ShflPath *src,
                             const ShflPath *dst, uint32_t flags)
 {
-    wchar_t *sfull = NULL, *dfull = NULL;
+    ShflWinTarget s, d;
     ShflInfo cur, dcur;
-    HANDLE h;
+    HANDLE h = INVALID_HANDLE_VALUE;
     int rc;
     size_t dl, sz;
     uint8_t *ri = NULL;
@@ -1257,58 +1389,76 @@ static int shfl_host_rename(const char *root, bool ro, const ShflPath *src,
     if (src->n == 0 || dst->n == 0) {
         return SHFL_VERR_ACCESS_DENIED;
     }
-    rc = shfl_win_resolve(root, src, &sfull);
+    rc = shfl_win_resolve(root, src, &s);
+    if (rc) {
+        return rc;
+    }
+    rc = shfl_win_resolve(root, dst, &d);
+    if (rc) {
+        shfl_win_target_free(&s);
+        return rc;
+    }
+    rc = shfl_win_open_for_change(&s, &h);
     if (rc) {
         goto out;
     }
-    rc = shfl_win_lstat(sfull, &cur);
+    rc = shfl_win_stat_handle(h, &cur);
     if (rc) {
         goto out;
     }
-    rc = shfl_win_resolve(root, dst, &dfull);
-    if (rc) {
-        goto out;
-    }
-    if (!replace && shfl_win_lstat(dfull, &dcur) == 0 &&
+    if (!replace && shfl_win_lstat(&d, &dcur) == 0 &&
         !(dcur.inode == cur.inode && dcur.dev == cur.dev)) {   /* case-only rename is fine */
         rc = SHFL_VERR_ALREADY_EXISTS;
         goto out;
     }
-    rc = shfl_win_open_for_change(sfull, &h);
-    if (rc) {
-        goto out;
-    }
     /* FILE_RENAME_INFO: union{BOOLEAN ReplaceIfExists; DWORD Flags}, HANDLE RootDirectory,
-       DWORD FileNameLength, WCHAR FileName[] */
-    dl = wcslen(dfull) * sizeof(wchar_t);
+     * DWORD FileNameLength, WCHAR FileName[]: the new name is relative to the verified
+     * destination parent, never a path string */
+    dl = wcslen(d.name) * sizeof(wchar_t);
     sz = sizeof(FILE_RENAME_INFO) + dl + sizeof(wchar_t);
     ri = calloc(1, sz);
     if (!ri) {
-        CloseHandle(h);
         rc = SHFL_VERR_NO_MEMORY;
         goto out;
     }
     {
         FILE_RENAME_INFO *r = (FILE_RENAME_INFO *)ri;
         DWORD *pflags = (DWORD *)ri;              /* the Ex variant's Flags overlay */
-        r->RootDirectory = NULL;
+        r->RootDirectory = d.parent;
         r->FileNameLength = (DWORD)dl;
-        memcpy(r->FileName, dfull, dl);
+        memcpy(r->FileName, d.name, dl);
+        /* NtSetInformationFile: the Win32 wrapper rejects a RootDirectory-relative name */
+        typedef SHFL_NTSTATUS (NTAPI *SetInfoFn)(HANDLE, SHFL_IOSB *, PVOID, ULONG, int);
+        typedef ULONG (NTAPI *ToDosFn)(SHFL_NTSTATUS);
+        HMODULE m = GetModuleHandleW(L"ntdll.dll");
+        SetInfoFn setinfo = m ? (SetInfoFn)(void *)GetProcAddress(m, "NtSetInformationFile")
+                              : NULL;
+        ToDosFn todos = m ? (ToDosFn)(void *)GetProcAddress(m, "RtlNtStatusToDosError") : NULL;
+        SHFL_IOSB io;
+        SHFL_NTSTATUS st;
+        if (!setinfo || !todos) {
+            rc = SHFL_VERR_NOT_SUPPORTED;
+            goto out;
+        }
         *pflags = FILE_RENAME_FLAG_POSIX_SEMANTICS |
                   (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
-        if (!SetFileInformationByHandle(h, SHFL_FileRenameInfoEx, ri, (DWORD)sz)) {
+        st = setinfo(h, &io, ri, (ULONG)sz, 65 /* FileRenameInformationEx */);
+        if (st < 0) {
             *pflags = 0;
             r->ReplaceIfExists = replace ? TRUE : FALSE;
-            if (!SetFileInformationByHandle(h, FileRenameInfo, ri, (DWORD)sz)) {
-                rc = shfl_err_win(GetLastError());
+            st = setinfo(h, &io, ri, (ULONG)sz, 10 /* FileRenameInformation */);
+            if (st < 0) {
+                rc = shfl_err_win(todos(st));
             }
         }
     }
-    CloseHandle(h);
 out:
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
     free(ri);
-    free(sfull);
-    free(dfull);
+    shfl_win_target_free(&s);
+    shfl_win_target_free(&d);
     return rc;
 }
 
@@ -1771,8 +1921,11 @@ static int shfl_host_dir_peek(ShflObj *o, bool restart, ShflDirEnt *e)
     if (!o->is_dir) {
         return SHFL_VERR_INVALID_HANDLE;
     }
+    if (o->dend && !restart) {
+        return SHFL_VERR_NO_MORE_FILES;       /* the DIR was already released */
+    }
     if (!o->dir) {
-        int fd2 = dup(o->fd);
+        int fd2 = fcntl(o->fd, F_DUPFD_CLOEXEC, 0);
         if (fd2 < 0) {
             return shfl_err_errno(errno);
         }
@@ -1787,6 +1940,9 @@ static int shfl_host_dir_peek(ShflObj *o, bool restart, ShflDirEnt *e)
         rewinddir(o->dir);
         o->pend_valid = false;
         o->dend = false;
+    }
+    if (o->dend) {
+        return SHFL_VERR_NO_MORE_FILES;
     }
     if (o->pend_valid) {
         e->name = o->name_utf8;
@@ -1808,6 +1964,8 @@ static int shfl_host_dir_peek(ShflObj *o, bool restart, ShflDirEnt *e)
                 return shfl_err_errno(errno);
             }
             o->dend = true;
+            closedir(o->dir);           /* listing done: release the fd and the buffer */
+            o->dir = NULL;
             return SHFL_VERR_NO_MORE_FILES;
         }
         if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) {

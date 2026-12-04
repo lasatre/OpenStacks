@@ -7,26 +7,37 @@ The shared folder (instance setting ``shared_folder``) is mounted by the image a
 in /sdcard; the share only replaces the slow adb transfer, the way BlueStacks' own
 "Import from Windows" works:
 
-  import: host files -> <share>/Bst-<ms>/ (hard link, else copy) -> guest ``cp`` into
-          /sdcard/... -> media scan -> the staging folder is removed
-  export: guest ``cp`` into /mnt/windows/BstSharedFolder/Bst-<ms>/ -> host moves the
-          files to the chosen folder -> the staging folder is removed
+  import: host files are COPIED (never hard-linked: the share is writable by the guest,
+          and a link would let it change the user's original) into
+          <share>/Bst-<ms>-<rand>/<n>/, the guest copies each item to Pictures/OpenStacks,
+          Movies/OpenStacks, Music or Download under a free name ("x (1).jpg" like
+          Android), then a media scan
+  export: the guest copies each item into <share>/Bst-.../<n>/, the host moves it into the
+          chosen folder under a free name (never overwriting)
 
-The staging folder doubles as the check that the guest's mount is this host folder (a
-setting changed while the instance runs only applies after a restart). Every failure
-of the share path falls back to adb push / pull.
+Each item is handled on its own: an item that fails through the share is retried over
+adb, items already done are not redone. The staging folder doubles as the check that the
+guest's mount is this host folder (a setting changed while the instance runs only applies
+after a restart); it is removed afterwards (read-only copies included), and staging
+folders older than an hour (a crash) are swept on the next use.
 
 No Qt here: the player and the Files window call these from worker threads, and
-selftest exercises them headlessly.
+selftest exercises the host-side parts headlessly.
 """
 from __future__ import annotations
 
 import mimetypes
 import os
 import posixpath
+import re
+import secrets
 import shlex
 import shutil
+import stat
+import sys
+import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -40,6 +51,11 @@ DEST_IMAGES = "/sdcard/Pictures/OpenStacks"
 DEST_VIDEO = "/sdcard/Movies/OpenStacks"
 DEST_AUDIO = "/sdcard/Music"
 DEST_OTHER = "/sdcard/Download"
+
+STAGE_RE = re.compile(r"^Bst-\d+(-[0-9a-f]{8})?$")
+STALE_AFTER_S = 3600
+
+Log = Optional[Callable[[str], None]]
 
 
 class ShareUnavailable(Exception):
@@ -61,32 +77,110 @@ def import_dest(path: str | os.PathLike) -> str:
     return DEST_OTHER
 
 
-def _link_or_copy(src: Path, dst: Path) -> str:
-    """Hard link when src and the share are on the same volume, else copy. Returns how."""
-    try:
-        os.link(src, dst)
-        return "link"
-    except OSError:
-        shutil.copy2(src, dst)
-        return "copy"
-
-
-def _stage_tree(src: Path, dst: Path) -> None:
-    """Copy a folder into the staging area, hard-linking files where possible."""
-    def copy_fn(s, d):
-        _link_or_copy(Path(s), Path(d))
-        return d
-    shutil.copytree(src, dst, copy_function=copy_fn)
-
-
 def _q(p: str) -> str:
     return shlex.quote(p)
+
+
+def rmtree(path: Path) -> None:
+    """Remove a tree, read-only files and folders included (clear the bit and retry)."""
+    def again(func, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            func(p)
+        except OSError:
+            pass
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=again)
+    else:
+        shutil.rmtree(path, onerror=again)
+
+
+def _copy_item(src: Path, dst: Path) -> None:
+    """A real copy (never a hard link) of a file or folder."""
+    if src.is_dir():
+        shutil.copytree(src, dst, copy_function=shutil.copy2)
+    else:
+        shutil.copy2(src, dst)
+
+
+def _name_candidates(name: str, is_dir: bool):
+    """name, then "name (2)" / "stem (2).ext" ... (folder names keep their dots)."""
+    yield name
+    if is_dir:
+        stem, ext = name, ""
+    else:
+        stem, ext = os.path.splitext(name)
+        if not stem:                      # ".bashrc"
+            stem, ext = name, ""
+    for i in range(2, 100000):
+        yield f"{stem} ({i}){ext}"
+
+
+def place(src: Path, dest_dir: Path) -> Path:
+    """Move src (file or folder) into dest_dir under a name nobody has: the target is
+    reserved atomically first (O_EXCL create / mkdir), so an existing file is never
+    replaced, even by a concurrent writer."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    is_dir = src.is_dir()
+    for name in _name_candidates(src.name, is_dir):
+        cand = dest_dir / name
+        try:
+            if is_dir:
+                os.mkdir(cand)
+            else:
+                os.close(os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                                 | getattr(os, "O_BINARY", 0)))
+        except FileExistsError:
+            continue
+        if is_dir:
+            for child in list(src.iterdir()):
+                shutil.move(str(child), str(cand / child.name))
+            rmtree(src)
+        else:
+            try:
+                os.replace(src, cand)                 # same volume: rename onto our file
+            except OSError:
+                shutil.copy2(src, cand)               # another volume: fill our file
+                os.unlink(src)
+        return cand
+    raise OSError(f"no free name for {src.name} in {dest_dir}")
+
+
+def _guest_unique_script(dest: str, name: str, is_dir: bool, action: str, marker: str) -> str:
+    """Shell that picks a free name in the guest folder ("x (1).jpg", as Android names it),
+    runs `action` with $t set to it and prints <marker><path> on success."""
+    if is_dir:
+        stem, ext = name, ""
+    else:
+        stem, ext = os.path.splitext(name)
+        if not stem:
+            stem, ext = name, ""
+    return (f"d={_q(dest)}; mkdir -p \"$d\" || exit 1; t=\"$d\"/{_q(name)}; i=1; "
+            f"while [ -e \"$t\" ] || [ -L \"$t\" ]; do t=\"$d\"/{_q(stem)}\" ($i)\"{_q(ext)}; "
+            f"i=$((i+1)); done; {action} && echo \"{marker}$t\"")
+
+
+def _marker() -> str:
+    return "OST_" + secrets.token_hex(6) + ":"
+
+
+def _parse_marker(out: str, marker: str) -> Optional[str]:
+    for line in out.splitlines():
+        line = line.rstrip("\r")
+        if line.startswith(marker):
+            return line[len(marker):]
+    return None
 
 
 class SharedFolder:
     """The instance's shared folder as seen from both sides."""
 
-    def __init__(self, adb: Adb, host_folder: str, log: Optional[Callable[[str], None]] = None):
+    def __init__(self, adb: Adb, host_folder: str, log: Log = None):
         self.adb = adb
         self.host = Path(host_folder) if host_folder else None
         self.log = log or (lambda s: None)
@@ -103,8 +197,26 @@ class SharedFolder:
                 return "ro" if "ro" in f[3].split(",") else "rw"
         return None
 
-    def _stage(self, need_guest_write: bool = False) -> tuple[Path, str]:
-        """Create <share>/Bst-<ms>/ and check that the guest sees it there."""
+    def sweep(self) -> None:
+        """Remove staging folders left behind (a crash) more than an hour ago."""
+        if self.host is None:
+            return
+        try:
+            entries = list(self.host.iterdir())
+        except OSError:
+            return
+        now = time.time()
+        for e in entries:
+            try:
+                if STAGE_RE.match(e.name) and e.is_dir() and \
+                        now - e.stat().st_mtime > STALE_AFTER_S:
+                    rmtree(e)
+                    self.log(f"removed stale staging folder {e.name}")
+            except OSError:
+                pass
+
+    def stage(self, need_guest_write: bool = False) -> tuple[Path, str]:
+        """Create <share>/Bst-<ms>-<rand>/ and check that the guest sees it there."""
         if self.host is None or not self.host.is_dir():
             raise ShareUnavailable("no shared folder configured / folder missing")
         mode = self.guest_mount()
@@ -113,110 +225,119 @@ class SharedFolder:
                                    "(restart the instance after changing the setting)")
         if need_guest_write and mode != "rw":
             raise ShareUnavailable("the shared folder is read-only")
-        name = f"Bst-{int(time.time() * 1000)}"
+        self.sweep()
+        name = f"Bst-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
         hdir = self.host / name
         hdir.mkdir()
         gdir = f"{GUEST_SHARE}/{name}"
+        mark = _marker()
         try:     # (echo, not the exit status: old adbd shells do not return it)
-            ok = "OST_YES" in self.adb.shell("sh", "-c", f"test -d {_q(gdir)} && echo OST_YES",
-                                             timeout=15)
+            ok = mark in self.adb.shell("sh", "-c", f"test -d {_q(gdir)} && echo {mark}",
+                                        timeout=15)
         except AdbError:
             ok = False
         if not ok:
-            shutil.rmtree(hdir, ignore_errors=True)
+            rmtree(hdir)
             raise ShareUnavailable("the guest's mount is not this folder "
                                    "(restart the instance after changing the setting)")
         return hdir, gdir
 
-    # -- host -> guest ---------------------------------------------------------------
-    def push(self, items: Iterable[str], dest_for: Callable[[str], str]) -> list[str]:
-        """Copy host files/folders into the guest via the share; returns the guest paths
-        of the copied files (folders expanded)."""
-        items = [str(p) for p in items]
-        hdir, gdir = self._stage()
-        try:
-            how = set()
-            plan: list[tuple[str, str, str]] = []      # (staged name, guest dest dir, kind)
-            for i, p in enumerate(items):
-                src = Path(p)
-                # one sub-folder per item keeps equal names from colliding
-                slot = hdir / str(i)
-                slot.mkdir()
-                if src.is_dir():
-                    _stage_tree(src, slot / src.name)
-                    how.add("tree")
-                else:
-                    how.add(_link_or_copy(src, slot / src.name))
-                plan.append((f"{i}/{src.name}", dest_for(p), "dir" if src.is_dir() else "file"))
-            self.log(f"staged {len(items)} item(s) in {hdir.name} ({'/'.join(sorted(how))})")
-            script = []
-            for staged, dest, _kind in plan:
-                script.append(f"mkdir -p {_q(dest)} && cp -r {_q(gdir + '/' + staged)} "
-                              f"{_q(dest + '/')}")
-            out = self.adb.shell("sh", "-c", " && ".join(script) + " && echo OST_OK",
-                                 timeout=3600)
-            if "OST_OK" not in out:
-                raise AdbError(out.strip()[-300:])
-            return self._guest_files([posixpath.join(d, posixpath.basename(s))
-                                      for s, d, _k in plan])
-        finally:
-            shutil.rmtree(hdir, ignore_errors=True)
 
-    def _guest_files(self, paths: list[str]) -> list[str]:
-        """Expand guest folders into the files inside (for the media scan)."""
-        files: list[str] = []
-        for p in paths:
+def _guest_files(adb: Adb, paths: list[str]) -> list[str]:
+    """Expand guest folders into the files inside (for the media scan)."""
+    files: list[str] = []
+    for p in paths:
+        try:
+            out = adb.shell("find", p, "-type", "f", timeout=60)
+            files += [l.strip() for l in out.splitlines() if l.strip().startswith("/")]
+        except AdbError:
+            files.append(p)
+    return files
+
+
+def media_scan(adb: Adb, files: list[str]) -> None:
+    """Tell MediaStore about files under /sdcard: one shell for all of them, file:// URIs
+    percent-encoded (a name with # % ? or spaces is otherwise cut or mangled)."""
+    files = [f for f in files if f.startswith(("/sdcard", "/storage"))]
+    for i in range(0, len(files), 40):
+        cmds = ["am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "
+                + _q("file://" + urllib.parse.quote(f, safe="/")) + " >/dev/null"
+                for f in files[i:i + 40]]
+        try:
+            adb.shell("sh", "-c", "; ".join(cmds), timeout=120)
+        except AdbError:
+            pass
+
+
+def _push_one(adb: Adb, share: Optional[tuple[Path, str]], idx: int, src: str, dest: str,
+              log) -> tuple[str, str]:
+    """Copy one host item into guest folder `dest` under a free name; returns
+    (guest path, how). Through the share when staged, else (or on failure) adb."""
+    p = Path(src)
+    if share is not None:
+        hdir, gdir = share
+        try:
+            slot = hdir / str(idx)
+            slot.mkdir()
+            _copy_item(p, slot / p.name)
+            mark = _marker()
+            staged = f"{gdir}/{idx}/{p.name}"
+            out = adb.shell("sh", "-c", _guest_unique_script(
+                dest, p.name, p.is_dir(), f"cp -r {_q(staged)} \"$t\"", mark), timeout=3600)
+            got = _parse_marker(out, mark)
+            if got:
+                return got, "shared folder"
+            log(f"{p.name}: copy through the shared folder failed ({out.strip()[-200:]}); "
+                "using adb")
+        except (OSError, AdbError) as e:
+            log(f"{p.name}: shared folder not used ({e}); using adb")
+    mark = _marker()
+    out = adb.shell("sh", "-c", _guest_unique_script(dest, p.name, p.is_dir(), "true", mark),
+                    timeout=60)
+    target = _parse_marker(out, mark)
+    if not target:
+        raise AdbError(f"no free name for {p.name} in {dest}")
+    adb.push(str(p), target)
+    return target, "adb"
+
+
+def _push_many(adb: Adb, host_folder: str, paths: list[str], dest_for, log) -> tuple[list, list]:
+    """Per-item import/upload; returns ([(src, guest path, how)], [(src, error)])."""
+    done, failed = [], []
+    share = None
+    sf = SharedFolder(adb, host_folder, log)
+    try:
+        share = sf.stage()
+    except (ShareUnavailable, OSError) as e:
+        log(f"shared folder not used ({e}); copying over adb")
+    try:
+        for i, p in enumerate(paths):
             try:
-                out = self.adb.shell("find", p, "-type", "f", timeout=60)
-                files += [l.strip() for l in out.splitlines() if l.strip().startswith("/")]
-            except AdbError:
-                files.append(p)
-        return files
-
-    # -- guest -> host -------------------------------------------------------------------
-    def pull(self, remotes: Iterable[str], local_dir: str) -> list[Path]:
-        """Copy guest files/folders into local_dir via the share."""
-        remotes = list(remotes)
-        hdir, gdir = self._stage(need_guest_write=True)
-        try:
-            script = [f"cp -r {_q(r)} {_q(gdir + '/')}" for r in remotes]
-            out = self.adb.shell("sh", "-c", " && ".join(script) + " && echo OST_OK",
-                                 timeout=3600)
-            if "OST_OK" not in out:
-                raise AdbError(out.strip()[-300:])
-            dest = Path(local_dir)
-            dest.mkdir(parents=True, exist_ok=True)
-            done = []
-            for r in remotes:
-                name = posixpath.basename(r.rstrip("/"))
-                src = hdir / name
-                target = _unique(dest / name)
-                shutil.move(str(src), str(target))
-                done.append(target)
-            return done
-        finally:
-            shutil.rmtree(hdir, ignore_errors=True)
+                target, how = _push_one(adb, share, i, p, dest_for(p), log)
+                done.append((p, target, how))
+            except (OSError, AdbError) as e:
+                failed.append((p, str(e)))
+                log(f"{os.path.basename(p)}: failed ({e})")
+    finally:
+        if share is not None:
+            rmtree(share[0])
+    return done, failed
 
 
-def _unique(p: Path) -> Path:
-    """p, or "name (2).ext" etc. if p exists (never overwrite the user's files)."""
-    if not p.exists():
-        return p
-    for i in range(2, 10000):
-        q = p.with_name(f"{p.stem} ({i}){p.suffix}")
-        if not q.exists():
-            return q
-    return p
+def _summary(verb: str, done: list, failed: list, extra: str = "") -> str:
+    via = sorted({d[2] for d in done})
+    s = f"{verb} {len(done)} of {len(done) + len(failed)} item(s)"
+    if via:
+        s += f" via {' and '.join(via)}"
+    if extra:
+        s += " " + extra
+    if failed:
+        s += "; failed: " + ", ".join(os.path.basename(str(f[0]).rstrip("/")) or str(f[0])
+                                      for f in failed)
+    return s
 
 
-def _scan(adb: Adb, files: list[str]) -> None:
-    for f in files:
-        if f.startswith(("/sdcard", "/storage")):
-            adb.media_scan(f)
-
-
-def import_files(adb: Adb, host_folder: str, paths: list[str],
-                 log: Optional[Callable[[str], None]] = None) -> str:
+def import_files(adb: Adb, host_folder: str, paths: list[str], log: Log = None) -> str:
     """Import host files so gallery/file pickers see them (images -> Pictures/OpenStacks,
     videos -> Movies/OpenStacks, audio -> Music, the rest -> Download). Returns a summary."""
     log = log or (lambda s: None)
@@ -224,62 +345,85 @@ def import_files(adb: Adb, host_folder: str, paths: list[str],
     if not paths:
         return "nothing to import"
     t0 = time.monotonic()
-    try:
-        files = SharedFolder(adb, host_folder, log).push(paths, import_dest)
-        via = "shared folder"
-    except (ShareUnavailable, OSError, AdbError) as e:
-        log(f"shared folder not used ({e}); copying over adb")
-        files = []
-        for p in paths:
-            dest = import_dest(p)
-            adb.mkdir(dest)
-            adb.push(p, dest + "/")
-            name = posixpath.join(dest, os.path.basename(p))
-            files += SharedFolder(adb, "", log)._guest_files([name]) if os.path.isdir(p) \
-                else [name]
-        via = "adb"
-    _scan(adb, files)
-    dests = sorted({import_dest(p) for p in paths})
-    return (f"imported {len(paths)} item(s) ({len(files)} file(s)) via {via} in "
-            f"{time.monotonic() - t0:.1f}s to {', '.join(dests)}")
+    done, failed = _push_many(adb, host_folder, paths, import_dest, log)
+    for _src, target, _how in done:
+        log(f"-> {target}")
+    media_scan(adb, _guest_files(adb, [d[1] for d in done]))
+    return _summary("imported", done, failed, f"in {time.monotonic() - t0:.1f}s")
 
 
-def upload(adb: Adb, host_folder: str, paths: list[str], dest: str,
-           log: Optional[Callable[[str], None]] = None) -> str:
-    """Files-window upload into one guest folder: share first, adb as the fallback."""
+def upload(adb: Adb, host_folder: str, paths: list[str], dest: str, log: Log = None) -> str:
+    """Files-window upload into one guest folder (free names, like Android): share first,
+    adb as the fallback, per item."""
     log = log or (lambda s: None)
     paths = [p for p in paths if os.path.exists(p)]
-    try:
-        files = SharedFolder(adb, host_folder, log).push(paths, lambda _p: dest)
-        via = "shared folder"
-    except (ShareUnavailable, OSError, AdbError) as e:
-        log(f"shared folder not used ({e}); copying over adb")
-        files = []
-        for p in paths:
-            adb.push(p, dest + "/")
-            if os.path.isfile(p):
-                files.append(posixpath.join(dest, os.path.basename(p)))
-        via = "adb"
-    _scan(adb, files)
-    return f"uploaded {len(paths)} item(s) to {dest} via {via}"
+    if not paths:
+        return "nothing to upload"
+    done, failed = _push_many(adb, host_folder, paths, lambda _p: dest, log)
+    media_scan(adb, _guest_files(adb, [d[1] for d in done]))
+    return _summary("uploaded", done, failed, f"to {dest}")
 
 
 def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
-                 log: Optional[Callable[[str], None]] = None, read_only: bool = False) -> str:
-    """Copy guest files/folders to a host folder: share first, adb pull as the fallback.
-    read_only: the share was attached read-only (the guest still mounts it "rw": mountsf
-    only falls back to ro when the rw mount fails), so go straight to adb."""
+                 log: Log = None, read_only: bool = False) -> str:
+    """Copy guest files/folders into a host folder, never overwriting (free names). Share
+    first, adb pull per item as the fallback. read_only: the share was attached read-only
+    (the guest still mounts it "rw": mountsf only falls back to ro when the rw mount
+    fails), so go straight to adb."""
     log = log or (lambda s: None)
     t0 = time.monotonic()
+    dest = Path(local_dir)
+    done, failed = [], []
+    share = None
+    if not read_only:
+        try:
+            share = SharedFolder(adb, host_folder, log).stage(need_guest_write=True)
+        except (ShareUnavailable, OSError) as e:
+            log(f"shared folder not used ({e}); copying over adb")
+    else:
+        log("the shared folder is read-only; copying over adb")
     try:
-        if read_only:
-            raise ShareUnavailable("the shared folder is read-only")
-        SharedFolder(adb, host_folder, log).pull(remotes, local_dir)
-        via = "shared folder"
-    except (ShareUnavailable, OSError, AdbError) as e:
-        log(f"shared folder not used ({e}); copying over adb")
-        for r in remotes:
-            adb.pull(r, local_dir)
-        via = "adb"
-    return (f"exported {len(remotes)} item(s) to {local_dir} via {via} in "
-            f"{time.monotonic() - t0:.1f}s")
+        for i, r in enumerate(remotes):
+            name = posixpath.basename(r.rstrip("/"))
+            if not name or name in (".", ".."):
+                failed.append((r, "not a file or folder name"))
+                continue
+            how = None
+            if share is not None:
+                hdir, gdir = share
+                mark = _marker()
+                try:
+                    out = adb.shell("sh", "-c",
+                                    f"mkdir {_q(f'{gdir}/{i}')} && cp -r {_q(r)} "
+                                    f"{_q(f'{gdir}/{i}/')} && echo {mark}", timeout=3600)
+                    src = hdir / str(i) / name
+                    if mark in out and os.path.lexists(src):
+                        target = place(src, dest)
+                        how = "shared folder"
+                    else:
+                        log(f"{name}: copy through the shared folder failed "
+                            f"({out.strip()[-200:]}); using adb")
+                except (OSError, AdbError) as e:
+                    log(f"{name}: shared folder not used ({e}); using adb")
+            if how is None:
+                tmp = Path(tempfile.mkdtemp(prefix="ost_export_"))
+                try:
+                    adb.pull(r, tmp)
+                    src = tmp / name
+                    if not os.path.lexists(src):
+                        raise OSError(f"adb pull produced no {name}")
+                    target = place(src, dest)
+                    how = "adb"
+                except (OSError, AdbError) as e:
+                    failed.append((r, str(e)))
+                    log(f"{name}: failed ({e})")
+                    continue
+                finally:
+                    rmtree(tmp)
+            done.append((r, target, how))
+            log(f"{name} -> {target}")
+    finally:
+        if share is not None:
+            rmtree(share[0])
+    return _summary("exported", done, failed,
+                    f"to {local_dir} in {time.monotonic() - t0:.1f}s")

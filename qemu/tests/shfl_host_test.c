@@ -520,6 +520,139 @@ static void test_fs(void)
     }
 }
 
+#ifdef _WIN32
+/*
+ * Junction-swap races (review finding H1, adapted from the reviewers' race3/race2 PoCs):
+ * a concurrent actor renames a real directory away and puts a junction to the outside
+ * in its place, between the parent check and the operation. The parent is now held open
+ * (no FILE_SHARE_DELETE) and every operation is relative to that handle, so the swap
+ * either cannot happen or lands somewhere the operation never looks.
+ */
+#include <process.h>
+static wchar_t g_wd[1300], g_wd2[1300], g_wj[1300];
+static volatile LONG g_stop;
+
+static unsigned __stdcall flipper(void *arg)
+{
+    (void)arg;
+    while (!g_stop) {
+        MoveFileW(g_wd, g_wd2);   /* d (real) -> d2 */
+        MoveFileW(g_wj, g_wd);    /* J (junction to outside) -> d */
+        MoveFileW(g_wd, g_wj);
+        MoveFileW(g_wd2, g_wd);
+    }
+    return 0;
+}
+
+static void test_races(void)
+{
+    char base[1100], share[1300], outside[1300], p1[1400], cmd[4000];
+    ShflPath p;
+    ShflWinTarget t;
+    HANDLE h;
+    int rc, moved_d, moved_j;
+    char *secs = getenv("SHFL_RACE_SECONDS");
+    DWORD dur = (secs ? atoi(secs) : 5) * 1000u, t0;
+    unsigned long it = 0;
+    int escapes = 0, opened = 0;
+
+    jp(base, sizeof(base), g_root, "race");
+    jp(share, sizeof(share), base, "share");
+    jp(outside, sizeof(outside), base, "outside");
+    host_mkdir(base);
+    host_mkdir(share);
+    host_mkdir(outside);
+    jp(p1, sizeof(p1), share, "d");
+    host_mkdir(p1);
+    jp(p1, sizeof(p1), outside, "secret.txt");
+    host_write(p1, "TOPSECRET");
+    snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\\J\" \"%s\" >NUL 2>&1", share, outside);
+    if (system(cmd) != 0) {
+        skip("race tests (cannot create a junction)");
+        return;
+    }
+    swprintf(g_wd, 1300, L"%hs\\d", share);
+    swprintf(g_wd2, 1300, L"%hs\\d2", share);
+    swprintf(g_wj, 1300, L"%hs\\J", share);
+
+    /* deterministic: the swap placed exactly between the check and the open (race3) */
+    shfl_path_parse("d/secret.txt", 12, &p);
+    rc = shfl_win_resolve(share, &p, &t);
+    moved_d = MoveFileW(g_wd, g_wd2);
+    moved_j = moved_d ? MoveFileW(g_wj, g_wd) : 0;
+    check(rc == 0 && !moved_d && !moved_j,
+          "race3: the verified parent cannot be renamed while held (swap refused)");
+    rc = shfl_win_open_target(&t, FILE_GENERIC_READ | FILE_GENERIC_WRITE, SHFL_FILE_OPEN, 0, &h);
+    if (rc == 0) {
+        CloseHandle(h);
+    }
+    check(rc == SHFL_VERR_FILE_NOT_FOUND,
+          "race3: open after the swap attempt looks only in the real d (rc=%d)", rc);
+    shfl_win_target_free(&t);
+    shfl_path_free(&p);
+    if (moved_j) {                       /* undo, should the swap ever succeed */
+        MoveFileW(g_wd, g_wj);
+    }
+    if (moved_d) {
+        MoveFileW(g_wd2, g_wd);
+    }
+
+    /* live: a thread flips d <-> junction while lookups, opens, creates, renames run */
+    g_stop = 0;
+    HANDLE th = (HANDLE)_beginthreadex(NULL, 0, flipper, NULL, 0, NULL);
+    t0 = GetTickCount();
+    while (GetTickCount() - t0 < dur) {
+        ShflObj *o = NULL;
+        ShflInfo info;
+        uint32_t result;
+        it++;
+        shfl_path_parse("d/secret.txt", 12, &p);
+        rc = shfl_host_create(share, false, &p, SHFL_CF_ACT_OPEN_IF_EXISTS |
+                              SHFL_CF_ACT_FAIL_IF_NEW | SHFL_CF_ACCESS_READ |
+                              SHFL_CF_ACCESS_WRITE, &o, &info, &result);
+        shfl_path_free(&p);
+        if (rc == 0 && o) {
+            char buf[32] = { 0 };
+            uint32_t got = 0;
+            shfl_host_pread(o, 0, buf, sizeof(buf) - 1, &got);
+            opened++;
+            if (strstr(buf, "TOPSECRET")) {
+                escapes++;
+            }
+            shfl_host_close(o);
+        }
+        shfl_path_parse("d/created.txt", 13, &p);
+        rc = shfl_host_create(share, false, &p, SHFL_CF_ACT_OPEN_IF_EXISTS |
+                              SHFL_CF_ACT_CREATE_IF_NEW | SHFL_CF_ACCESS_WRITE, &o, &info,
+                              &result);
+        if (rc == 0 && o) {
+            shfl_host_close(o);
+        }
+        shfl_host_remove(share, false, &p, SHFL_REMOVE_FILE);
+        shfl_path_free(&p);
+        shfl_path_parse("d/secret.txt", 12, &p);
+        {
+            ShflPath q;
+            shfl_path_parse("stolen.txt", 10, &q);
+            shfl_host_rename(share, false, &p, &q, SHFL_RENAME_FILE);
+            shfl_path_free(&q);
+        }
+        shfl_path_free(&p);
+    }
+    g_stop = 1;
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    jp(p1, sizeof(p1), outside, "created.txt");
+    {
+        char p2[1400];
+        jp(p2, sizeof(p2), outside, "secret.txt");
+        check(escapes == 0 && !host_exists(p1) && host_exists(p2),
+              "live race (%lu iterations, %d opens): no read of the outside file, nothing "
+              "created, removed or renamed outside", it, opened);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -529,6 +662,9 @@ int main(int argc, char **argv)
     snprintf(g_root, sizeof(g_root), "%s", argv[1]);
     test_parse();
     test_fs();
+#ifdef _WIN32
+    test_races();
+#endif
     printf("\nsummary: %d passed, %d skipped, %d failed\n", g_pass, g_skip, g_fail);
     return g_fail ? 1 : 0;
 }

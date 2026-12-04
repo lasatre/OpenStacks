@@ -15,10 +15,11 @@
  * GET_HOST_VERSION (type 4) reports 6.1.36 r152435 with features 0xF:
  *   PHYS_PAGE_LIST | EMBEDDED_BUFFERS | CONTIGUOUS_PAGE_LIST | NO_BOUNCE_PAGE_LIST.
  * So the guest passes buffers as guest-physical page lists or embedded in the
- * request; LinAddr (guest-virtual, read through the current vCPU's page tables) is
- * kept only as a fallback. All buffer kinds go through one accessor (hgcm_buf*),
- * which bounds-checks every offset against the request and the buffer, and only
- * touches guest RAM (never MMIO).
+ * request. LinAddr (guest-virtual) parameters are refused: with these features
+ * vboxguest converts every one, kernel or user buffer, to a page list, and reading
+ * guest-virtual memory would bypass the RAM-only rule. All buffer kinds go through one
+ * accessor (hgcm_buf*), which bounds-checks every offset against the request and the
+ * buffer, and only touches guest RAM (never MMIO).
  *
  * HGCM services (one client table, per-client state, cleared on reset):
  *   VBoxGuestPropSvc  - GET/ENUM from a fixed table, SET/DEL ignored (below).
@@ -55,15 +56,6 @@
 #include "system/memory.h"
 #include "system/address-spaces.h"
 
-/*
- * Guest-LINEAR address access (LinAddr params carry guest kernel virtual
- * addresses). hw/core/cpu.h cannot be included from a device in this build, so
- * declare only what is needed; the signatures match QEMU's own.
- */
-typedef struct CPUState CPUState;
-extern __thread CPUState *current_cpu;
-extern int cpu_memory_rw_debug(CPUState *cpu, uint64_t addr, void *ptr,
-                               size_t len, bool is_write);
 
 #define TYPE_VMMDEV "vbox-vmmdev"
 OBJECT_DECLARE_SIMPLE_TYPE(VMMDevState, VMMDEV)
@@ -232,24 +224,23 @@ static bool vmmdev_phys_rw(hwaddr pa, void *buf, uint32_t n, bool is_write)
     return true;
 }
 
-/* guest LINEAR addresses through the current vCPU's page tables (LinAddr fallback) */
-static uint64_t hgcm_gva_rw(uint64_t gva, void *buf, uint32_t cb, bool is_write)
+/*
+ * Guest strings in log lines: control characters, DEL and backslashes become \xNN, so a
+ * guest cannot forge log lines (notify.py parses "[bstvmsg] notification" lines).
+ */
+static const char *vmmdev_esc(const char *s, char *buf, size_t n)
 {
-    CPUState *cpu = current_cpu;
-    uint64_t done = 0;
-
-    if (cpu == NULL || cb == 0) {
-        return 0;
-    }
-    while (done < cb) {
-        uint64_t togo = 4096 - ((gva + done) & 0xfff);
-        size_t len = (size_t)MIN(togo, (uint64_t)(cb - done));
-        if (cpu_memory_rw_debug(cpu, gva + done, (uint8_t *)buf + done, len, is_write) < 0) {
-            break;
+    size_t o = 0;
+    for (; *s && o + 5 < n; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == 0x7f || c == '\\') {
+            o += (size_t)snprintf(buf + o, n - o, "\\x%02x", c);
+        } else {
+            buf[o++] = (char)c;
         }
-        done += len;
     }
-    return done;
+    buf[o] = 0;
+    return buf;
 }
 
 /* bounded hexdump of guest memory for the log (VMMDEV_DUMP_HGCM=1) */
@@ -296,12 +287,11 @@ typedef struct HgcmCtx {
     uint8_t *req;          /* host snapshot of the whole request */
 } HgcmCtx;
 
-enum { HB_LIN, HB_EMB, HB_PAGES, HB_CONTIG };
+enum { HB_EMB, HB_PAGES, HB_CONTIG };
 
 typedef struct HgcmBuf {
     int kind;
     uint32_t size;         /* bytes the guest offers */
-    uint64_t lin;          /* HB_LIN: guest-virtual address */
     uint32_t emb_off;      /* HB_EMB: offset in the request */
     hwaddr base;           /* HB_CONTIG: page-aligned first page */
     uint32_t first;        /* page lists: offset in the first page */
@@ -369,13 +359,22 @@ static int hgcm_buf(HgcmCtx *c, uint32_t i, HgcmBuf *b)
     switch (t) {
     case HP_LINADDR:
     case HP_LINADDR_IN:
-    case HP_LINADDR_OUT:
-        b->kind = HB_LIN;
-        b->size = ldl_le_p(p + 4);
-        b->lin = c->f64 ? ldq_le_p(p + 8) : ldl_le_p(p + 8);
-        break;
+    case HP_LINADDR_OUT: {
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "[vmmdev] LinAddr (guest-virtual) parameter refused\n");
+        }
+        return -2;
+    }
     case HP_EMBEDDED: {
         uint32_t w = ldl_le_p(p + 4), off = w >> 8, cb = ldl_le_p(p + 8);
+        if (cb == 0) {                    /* nothing to transfer: offset irrelevant */
+            b->kind = HB_EMB;
+            b->emb_off = 0;
+            b->size = 0;
+            break;
+        }
         if (off < c->parms_end || (uint64_t)off + cb > c->size) {
             return -2;
         }
@@ -388,6 +387,10 @@ static int hgcm_buf(HgcmCtx *c, uint32_t i, HgcmBuf *b)
     case HP_CONTIG_PAGES:
     case HP_NO_BOUNCE: {
         uint32_t size = ldl_le_p(p + 4), off = ldl_le_p(p + 8), first, np;
+        if (size == 0) {                  /* VBox's guest library sends offset 0 then */
+            b->kind = HB_PAGES;
+            break;
+        }
         if (off < c->parms_end || (uint64_t)off + 8 > c->size) {
             return -2;
         }
@@ -433,8 +436,6 @@ static bool hgcm_buf_rw(HgcmCtx *c, const HgcmBuf *b, uint32_t off, void *data, 
         return true;
     }
     switch (b->kind) {
-    case HB_LIN:
-        return hgcm_gva_rw(b->lin + off, data, n, is_write) == n;
     case HB_EMB:
         if (!is_write) {     /* from the snapshot: the guest cannot change it under us */
             memcpy(d, c->req + b->emb_off + off, n);
@@ -688,6 +689,7 @@ static const char *hgcm_ptype_name(uint32_t t)
 static int hgcm_do_guestprop(HgcmCtx *c, uint32_t client, uint32_t func)
 {
     static uint8_t gprop_seen;
+    char esc[GPROP_PAT_MAX * 4 + 8];
     uint8_t seen_bit = (uint8_t)(c->f64 ? 0x20 : 0x10) | (uint8_t)(func & 0x0f);
     bool detail = (gprop_seen & seen_bit) == 0;
 
@@ -730,14 +732,15 @@ static int hgcm_do_guestprop(HgcmCtx *c, uint32_t client, uint32_t func)
         }
         e = gprop_find(name);
         if (e == NULL) {
-            fprintf(stderr, "[vmmdev] gprop GET '%s' -> NOT_FOUND\n", name);
+            fprintf(stderr, "[vmmdev] gprop GET '%s' -> NOT_FOUND\n",
+                    vmmdev_esc(name, esc, sizeof(esc)));
             return GP_VERR_NOT_FOUND;
         }
         need = (uint32_t)strlen(e->value) + 1 + (uint32_t)strlen(GPROP_FLAGS_STR) + 1;
         if (bo.size < need) {
             hgcm_set_u32(c, 3, need);
             fprintf(stderr, "[vmmdev] gprop GET '%s' -> OVERFLOW (need=%u have=%u)\n",
-                    name, need, bo.size);
+                    vmmdev_esc(name, esc, sizeof(esc)), need, bo.size);
             return GP_VERR_BUFFER_OVERFLOW;
         }
         memset(rep, 0, sizeof(rep));
@@ -749,7 +752,7 @@ static int hgcm_do_guestprop(HgcmCtx *c, uint32_t client, uint32_t func)
         hgcm_set_u64(c, 2, g_gprop_ts);
         hgcm_set_u32(c, 3, need);
         fprintf(stderr, "[vmmdev] gprop GET '%s' -> '%s' (%u B written, rc=0)\n",
-                name, e->value, need);
+                vmmdev_esc(name, esc, sizeof(esc)), e->value, need);
         return GP_VINF_SUCCESS;
     }
 
@@ -794,7 +797,7 @@ static int hgcm_do_guestprop(HgcmCtx *c, uint32_t client, uint32_t func)
             return GP_VERR_INVALID_PARAMETER;
         }
         fprintf(stderr, "[vmmdev] gprop ENUM '%s' -> matched=%u total=%u B rc=%d\n",
-                pats, nm, total, rc);
+                vmmdev_esc(pats, esc, sizeof(esc)), nm, total, rc);
         return rc;
     }
 
@@ -882,6 +885,16 @@ static void hgcm_do_connect(VMMDevState *s, AddressSpace *as, hwaddr gp, uint32_
     if (!strcmp(name, "VBoxGuestPropSvc")) {
         slot->svc = SVC_GUESTPROP;
     } else if (!strcmp(name, "VBoxSharedFolders")) {
+        int n = 0;
+        for (int i = 0; i < VMMDEV_MAX_CLIENTS; i++) {
+            n += s->clients[i].id && s->clients[i].svc == SVC_SHFL;
+        }
+        if (n >= SHFL_MAX_CLIENTS) {
+            memset(slot, 0, sizeof(*slot));
+            fprintf(stderr, "[vmmdev] HGCMConnect VBoxSharedFolders: %d clients already\n", n);
+            hgcm_complete(as, gp, -8 /* VERR_NO_MEMORY */);
+            return;
+        }
         slot->svc = SVC_SHFL;
         slot->shfl = shfl_client_new();
     } else {
@@ -958,6 +971,20 @@ static void hgcm_do_call(VMMDevState *s, AddressSpace *as, hwaddr gp, uint32_t s
     g_free(c.req);
 }
 
+/* smallest request of each type whose fields we read or write (VMMDev.h) */
+static uint32_t vmmdev_min_size(uint32_t type)
+{
+    switch (type) {
+    case VREQ_GET_HOST_VERSION:   return HV_SIZE;
+    case VREQ_ACKNOWLEDGE_EVENTS: return 0x1c;            /* + u32 events */
+    case VREQ_HGCM_CONNECT:       return HC_OFF_CLIENT + 4;
+    case VREQ_HGCM_DISCONNECT:    return HD_OFF_CLIENT + 4;
+    case VREQ_HGCM_CALL32:
+    case VREQ_HGCM_CALL64:        return VC_OFF_PARMS;
+    default:                      return 0x18;            /* the generic header */
+    }
+}
+
 /* ---------------------- generic request submit -------------------- */
 static void vmmdev_submit(VMMDevState *s, hwaddr gp)
 {
@@ -975,7 +1002,8 @@ static void vmmdev_submit(VMMDevState *s, hwaddr gp)
     s->nsubmit++;
     /* HGCM calls are logged by their service (shared-folder I/O is frequent) */
     quiet = (type == VREQ_HGCM_CALL32 || type == VREQ_HGCM_CALL64) && s->nsubmit > 64;
-    if (size < 0x18 || size > HGCM_MAX_REQ || !vmmdev_gpa_ok(gp, size, true)) {
+    if (size < vmmdev_min_size(type) || size > HGCM_MAX_REQ ||
+        !vmmdev_gpa_ok(gp, size, true)) {
         fprintf(stderr, "[vmmdev] submit #%lu gp=0x%llx: bad size=%u type=%u "
                 "(not touching payload)\n", s->nsubmit, (unsigned long long)gp, size, type);
         gp_write_u32(as, gp + VMMDEV_REQ_RC_OFF, (uint32_t)-2);

@@ -282,50 +282,122 @@ def check_microphone_worker() -> None:
             f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
 
 
-def check_shared_folder_argv(store: Store | None = None) -> None:
+def check_shared_folder_argv() -> None:
     """Shared folder setting -> vbox-vmmdev sf0-* options (commas doubled) and the
-    bst.shared_folders prop: only BstSharedFolder when attached, empty otherwise (also when
-    the folder is missing, e.g. an unplugged drive)."""
-    from dataclasses import replace
-    store = store or Store()
-    src = (store.get_instance(store.default_name()) if store.default_name()
-           else (store.instances()[0] if store.instances() else None))
-    if src is None:
-        _record(SKIP, "shared folder argv", "no instances in conf")
-        return
-    eng = QemuEngine()
-
-    def run(**kw):
-        inst = replace(src, name="selftest_sf", **kw)
-        argv, warn = eng.build_argv(inst, store.global_settings)
-        dev = next((a for a in argv if a.startswith("vbox-vmmdev")), "")
-        props = eng.serial_log_path(inst).with_name("selftest_sf.bst.props")
-        text = props.read_text(encoding="utf-8") if props.exists() else ""
-        line = next((l for l in text.splitlines() if l.startswith("bst.shared_folders=")), None)
-        return dev, warn, line
-
+    bst.shared_folders prop, decided once: BstSharedFolder only when the device really gets
+    the share; empty when off, missing (unplugged drive), not a full path, or when the QEMU
+    build has no sf0-path. Runs on a default instance with a temporary logs folder and a
+    simulated QEMU property list (the real instances.conf and logs/ are not touched)."""
+    from . import qemu_engine as qe
+    gs = GlobalSettings()
+    orig = qe.qemu_device_props
+    results = {}
     try:
-        with tempfile.TemporaryDirectory(prefix="ost share,x ") as d:
-            off_dev, _w, off_prop = run(shared_folder="")
-            on_dev, _w, on_prop = run(shared_folder=d, shared_folder_ro=False)
-            ro_dev, _w, _p = run(shared_folder=d, shared_folder_ro=True)
-        miss_dev, miss_warn, miss_prop = run(shared_folder=d)       # deleted by now
+        with tempfile.TemporaryDirectory(prefix="ostsf_") as logs, \
+                tempfile.TemporaryDirectory(prefix="ost share,x ") as d:
+            eng = QemuEngine(logs_dir=logs)
+
+            def run(sf, ro=False, props="sf0-path=<str>"):
+                qe.qemu_device_props = lambda *_a, **_k: props
+                inst = Instance(name="selftest_sf", shared_folder=sf, shared_folder_ro=ro)
+                argv, warn = eng.build_argv(inst, gs)
+                dev = next((a for a in argv if a.startswith("vbox-vmmdev")), "")
+                pf = Path(logs) / "selftest_sf.bst.props"
+                text = pf.read_text(encoding="utf-8") if pf.exists() else ""
+                line = next((l for l in text.splitlines()
+                             if l.startswith("bst.shared_folders=")), None)
+                return dev, warn, line
+
+            results["off"] = run("")
+            results["on"] = run(d)
+            results["ro"] = run(d, ro=True)
+            results["noprop"] = run(d, props="addr=<str>")
+            results["bare"] = run(d[:2] if sys.platform == "win32" else "relative/dir")
+            esc = d.replace(",", ",,")
+        results["missing"] = run(d)                      # the folder is gone by now
     except Exception as e:
-        _record(SKIP, "shared folder argv", f"cannot build: {e}")
+        _record(SKIP, "shared folder argv", f"cannot build (qemu missing?): {e}")
         return
-    if not off_dev:
-        _record(SKIP, "shared folder argv", "instance has no vbox-vmmdev")
-        return
-    esc = d.replace(",", ",,")
-    ok_off = "sf0-" not in off_dev and off_prop == "bst.shared_folders="
-    ok_on = (f",sf0-name=BstSharedFolder,sf0-path={esc},sf0-ro=off" in on_dev
-             and on_prop == "bst.shared_folders=BstSharedFolder")
-    ok_ro = "sf0-ro=on" in ro_dev
-    ok_miss = ("sf0-" not in miss_dev and miss_prop == "bst.shared_folders="
-               and any("not found" in w for w in miss_warn))
-    ok = ok_off and ok_on and ok_ro and ok_miss and Instance().shared_folder == ""
-    _record(PASS if ok else FAIL, "shared folder argv/props (off, on, ro, missing, commas)",
-            f"off={ok_off} on={ok_on} ro={ok_ro} missing={ok_miss}; on: {on_dev}")
+    finally:
+        qe.qemu_device_props = orig
+    empty = "bst.shared_folders="
+    ok = {
+        "off": "sf0-" not in results["off"][0] and results["off"][2] == empty,
+        "on": f",sf0-name=BstSharedFolder,sf0-path={esc},sf0-ro=off" in results["on"][0]
+              and results["on"][2] == "bst.shared_folders=BstSharedFolder",
+        "ro": "sf0-ro=on" in results["ro"][0],
+        "missing": "sf0-" not in results["missing"][0] and results["missing"][2] == empty
+                   and any("not found" in w for w in results["missing"][1]),
+        "no sf0-path in QEMU": "sf0-" not in results["noprop"][0]
+                               and results["noprop"][2] == empty
+                               and any("no shared-folder support" in w
+                                       for w in results["noprop"][1]),
+        "bare drive / relative": "sf0-" not in results["bare"][0]
+                                 and results["bare"][2] == empty,
+        "default off": Instance().shared_folder == "",
+    }
+    bad = [k for k, v in ok.items() if not v]
+    _record(FAIL if bad else PASS, "shared folder argv/props (off, on, ro, missing, no "
+            "sf0-path, bare drive, commas)", f"failed: {bad}" if bad else results["on"][0])
+
+
+def check_transfer_host_side() -> None:
+    """transfer.py host-side guarantees: imports are copies (a change to the staged copy
+    never reaches the original), place() never overwrites (files, folders with dots, many
+    collisions), read-only staging trees are removed, stale staging folders are swept."""
+    import os
+    import stat as _stat
+    from . import transfer
+    with tempfile.TemporaryDirectory(prefix="osttr_") as d:
+        root = Path(d)
+        src = root / "src"
+        src.mkdir()
+        orig = src / "photo.jpg"
+        orig.write_bytes(b"ORIGINAL")
+        staged = root / "staged.jpg"
+        transfer._copy_item(orig, staged)
+        staged.write_bytes(b"CHANGED BY THE GUEST")
+        copy_ok = orig.read_bytes() == b"ORIGINAL"
+
+        dest = root / "dest"
+        dest.mkdir()
+        (dest / "a.txt").write_text("keep")
+        names = []
+        for i in range(3):
+            f = root / f"t{i}"
+            f.mkdir()
+            (f / "a.txt").write_text(f"new{i}")
+            names.append(transfer.place(f / "a.txt", dest).name)
+        files_ok = (names == ["a (2).txt", "a (3).txt", "a (4).txt"]
+                    and (dest / "a.txt").read_text() == "keep")
+        (dest / "v1.2").mkdir()
+        dsrc = root / "dsrc" / "v1.2"
+        dsrc.mkdir(parents=True)
+        (dsrc / "x").write_text("x")
+        placed = transfer.place(dsrc, dest)
+        dir_ok = placed.name == "v1.2 (2)" and (placed / "x").exists()
+
+        ro = root / "Bst-1-0badc0de"
+        (ro / "0").mkdir(parents=True)
+        rf = ro / "0" / "ro.txt"
+        rf.write_text("r")
+        os.chmod(rf, _stat.S_IREAD)
+        os.chmod(ro / "0", _stat.S_IREAD | _stat.S_IEXEC)
+        transfer.rmtree(ro)
+        rm_ok = not ro.exists()
+
+        stale = root / "Bst-12345-deadbeef"
+        fresh = root / "Bst-99999-cafef00d"
+        stale.mkdir()
+        fresh.mkdir()
+        old = time.time() - 2 * transfer.STALE_AFTER_S
+        os.utime(stale, (old, old))
+        transfer.SharedFolder(None, str(root)).sweep()
+        sweep_ok = not stale.exists() and fresh.exists()
+    ok = copy_ok and files_ok and dir_ok and rm_ok and sweep_ok
+    _record(PASS if ok else FAIL, "transfer: copies not links, never overwrite, read-only "
+            "cleanup, stale sweep", f"copy={copy_ok} files={files_ok}({names}) dir={dir_ok} "
+            f"readonly-rm={rm_ok} sweep={sweep_ok}")
 
 
 def check_import_dest() -> None:
@@ -501,6 +573,7 @@ def main() -> int:
     check_microphone_worker()
     check_shared_folder_argv()
     check_import_dest()
+    check_transfer_host_side()
     check_shfl_host_c_test()
     check_hmp_parse()
     check_serial_path_alignment()

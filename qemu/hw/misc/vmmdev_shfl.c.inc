@@ -46,7 +46,11 @@
 #define SHFL_LAST_FN_REPORTED       24
 
 #define SHFL_HANDLE_NIL             UINT64_MAX
-#define SHFL_MAX_HANDLES            4096
+#define SHFL_MAX_HANDLES            1024    /* per client */
+#define SHFL_MAX_HANDLES_TOTAL      1536    /* all clients: host fds/handles are finite */
+#define SHFL_MAX_CLIENTS            8       /* vboxsf uses one; the rest are tools */
+
+static unsigned g_shfl_open_handles;
 
 #define SHFL_INFO_SET               0x1
 #define SHFL_INFO_SIZE              0x4
@@ -79,6 +83,7 @@ static void shfl_handle_free(gpointer p)
     ShflHandleEnt *e = p;
     shfl_host_close(e->obj);
     g_free(e);
+    g_shfl_open_handles--;
 }
 
 static ShflClient *shfl_client_new(void)
@@ -100,9 +105,11 @@ static uint64_t shfl_handle_add(ShflClient *cl, uint32_t root, ShflObj *o)
 {
     ShflHandleEnt *e;
 
-    if (g_hash_table_size(cl->handles) >= SHFL_MAX_HANDLES) {
+    if (g_hash_table_size(cl->handles) >= SHFL_MAX_HANDLES ||
+        g_shfl_open_handles >= SHFL_MAX_HANDLES_TOTAL) {
         return SHFL_HANDLE_NIL;
     }
+    g_shfl_open_handles++;
     e = g_new0(ShflHandleEnt, 1);
     do {
         e->id = ++cl->next_id;
@@ -258,6 +265,7 @@ static void shfl_put_info(uint8_t *b, const ShflInfo *i)
 
 static int shfl_fn_map_folder(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *log, size_t ln)
 {
+    char esc[300];
     char *name;
     size_t len;
     int rc;
@@ -269,19 +277,21 @@ static int shfl_fn_map_folder(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *
     if (rc) {
         return rc;
     }
-    snprintf(log, ln, "name='%s'", name);
+    snprintf(log, ln, "name='%s'", vmmdev_esc(name, esc, sizeof(esc)));
     rc = SHFL_VERR_FILE_NOT_FOUND;           /* "share not found" (guest: -ENXIO) */
     for (uint32_t i = 0; i < VMMDEV_SF_SLOTS; i++) {
         if (s->sf_name[i] && s->sf_name[i][0] && s->sf_path[i] &&
             g_ascii_strcasecmp(s->sf_name[i], name) == 0) {
             if (!shfl_root_ok(s->sf_path[i])) {
                 /* configured but missing (unplugged removable drive) */
-                fprintf(stderr, "[vmmdev] shfl MAP '%s': host folder missing\n", name);
+                fprintf(stderr, "[vmmdev] shfl MAP '%s': host folder missing\n",
+                        vmmdev_esc(name, esc, sizeof(esc)));
                 break;
             }
             cl->map_refs[i]++;
             hgcm_set_u32(c, 1, i);
-            snprintf(log, ln, "name='%s' -> root=%u%s", name, i, s->sf_ro[i] ? " (ro)" : "");
+            snprintf(log, ln, "name='%s' -> root=%u%s", vmmdev_esc(name, esc, sizeof(esc)), i,
+                     s->sf_ro[i] ? " (ro)" : "");
             rc = SHFL_VINF_SUCCESS;
             break;
         }
@@ -348,8 +358,10 @@ static int shfl_fn_create(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *log,
             g_string_append_c(g, '/');
             g_string_append(g, path.comp[i]);
         }
+        char *esc = g_malloc(g->len * 4 + 8);
         snprintf(log, ln, "root=%u '%s' flags=%#x -> result=%u handle=%#" PRIx64, root,
-                 g->len ? g->str : "/", cf, result, handle);
+                 g->len ? vmmdev_esc(g->str, esc, g->len * 4 + 8) : "/", cf, result, handle);
+        g_free(esc);
         g_string_free(g, true);
     }
     shfl_path_free(&path);

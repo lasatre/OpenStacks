@@ -345,11 +345,10 @@ class FileTransferDialog(QDialog):
             return
 
         def job():
-            transfer.upload(self.adb, self.shared_folder, paths, dest)
-            return len(paths)
+            return transfer.upload(self.adb, self.shared_folder, paths, dest)
 
-        def done(n):
-            self.status.setText(f"Uploaded {n} item(s) to {dest}")
+        def done(msg):
+            self.status.setText(msg[:1].upper() + msg[1:])
             if dest == self.cwd:
                 self.refresh()
         name = os.path.basename(paths[0]) + (f" + {len(paths) - 1} more" if len(paths) > 1 else "")

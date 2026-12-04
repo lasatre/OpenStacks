@@ -11,6 +11,7 @@ Run via:  python -m openstacks.manager
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -174,7 +175,8 @@ class InstanceEditDialog(QDialog):
         b_clear = QPushButton("Off")
         b_clear.setToolTip("Stop sharing a folder")
         b_clear.clicked.connect(lambda: self.ed_share.setText(""))
-        self.ck_share_ro = QCheckBox("Read-only (Android can read but not change the files)")
+        self.ck_share_ro = QCheckBox("Read-only for Android: apps can open the files but "
+                                     "not change, add or delete them")
         self.ck_share_ro.setChecked(bool(getattr(i, "shared_folder_ro", False)))
         share_row = QHBoxLayout()
         share_row.addWidget(self.ed_share, 1)
@@ -202,7 +204,7 @@ class InstanceEditDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, "Folder to share with Android",
                                              self.ed_share.text().strip())
         if d:
-            self.ed_share.setText(str(Path(d)))
+            self.ed_share.setText(os.path.normpath(d))
 
     def apply_to(self, inst: Instance) -> None:
         inst.name = self.ed_name.text().strip()
@@ -219,7 +221,8 @@ class InstanceEditDialog(QDialog):
         inst.renderer = self.cb_renderer.currentData()
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
-        inst.shared_folder = self.ed_share.text().strip()
+        share = self.ed_share.text().strip()
+        inst.shared_folder = os.path.normpath(share) if share else ""
         inst.shared_folder_ro = self.ck_share_ro.isChecked()
         if self.cb_image.isEnabled():
             inst.image = self.cb_image.currentData()
@@ -644,6 +647,13 @@ class ManagerWindow(QMainWindow):
         errs = work.validate()
         if errs:
             QMessageBox.critical(self, "Invalid", "\n".join(errs))
+            return
+        from .qemu_engine import shared_folder_valid
+        if work.shared_folder and not shared_folder_valid(work.shared_folder):
+            QMessageBox.critical(self, "Shared folder",
+                                 f"{work.shared_folder!r} is not a full folder path.\n"
+                                 "Use something like D:\\ or C:\\Users\\me\\Shared "
+                                 "(a bare drive letter such as D: is not enough).")
             return
         if work.shared_folder and not Path(work.shared_folder).is_dir():
             ans = QMessageBox.question(

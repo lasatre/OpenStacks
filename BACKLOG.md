@@ -96,6 +96,11 @@ brackets). Move an item to NOTES when it lands.
   rw mount attempt with an error would make mountsf retry ro. One share only (BlueStacks also
   offers Documents/Pictures read-only). Removing a drive while it is mounted and Android 11 are
   untested. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
+- **Shared folder: asynchronous HGCM (phase 2)** - calls complete in the port write on the
+  issuing vCPU (without the BQL, NOTES 10ab). A host operation that hangs (dead network share,
+  stuck USB device) blocks that vCPU, and anything that pauses all vCPUs (reset, `stop`,
+  `quit`) waits for it. VINF_HGCM_ASYNC_EXECUTE + a worker + the HGCM event/IRQ would fix it
+  (spec section 3.6).
 - **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).

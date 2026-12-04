@@ -35,8 +35,9 @@ side `frontend/openstacks/transfer.py`, `qemu_engine.py`, `manager.py`, `player.
 * Before this work our vmmdev answered every SHFL call with stubs, so each mount failed with
   `vboxsf: could not stat root of share: -2` (seen in the guest log). [C]
 * **[built]** vmmdev now serves a real **VBoxSharedFolders** service: the SHFL functions the
-  guest calls, the three buffer kinds (embedded, page list, contiguous page list, plus LinAddr
-  as a fallback), a handle table per client and host file I/O confined to the chosen folder.
+  guest calls, the three buffer kinds (embedded, page list, contiguous page list; LinAddr is
+  refused, the guest never sends it with features 0xF), a handle table per client and host
+  file I/O confined to the chosen folder.
   One share, `BstSharedFolder`, mounts at `/mnt/windows/BstSharedFolder` on Android 9 and 13
   (verified), from any host folder or drive.
 * **Import/Export (gcall 0x3f5/0x3f6)** in BlueStacks: HD-Player hard-links/copies the picked
@@ -331,12 +332,17 @@ The plan below (3.1-3.7) was followed with these differences:
   main loop (display, audio, network, monitor) stalled up to 1.42 s; after, monitor round
   trips stayed under 2 ms during the same 1 GiB copy. Phase 2 (async + IRQ) is no longer
   needed for responsiveness; it would only let other guest threads use that vCPU meanwhile.
-* **Links (revises 3.4.5).** Windows: the target's parent is resolved by path and its
+* **Links (revises 3.4.5).** Windows: the target's parent is opened by path and its
   `GetFinalPathNameByHandleW` must lie under the root's final path (junctions, symlinks, mount
   points, 8.3 names in the middle are resolved by then; one that stays inside the share is
-  allowed); the last component is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, files are created
-  with `CREATE_NEW` + `OPEN_REPARSE_POINT` and truncated through the handle afterwards, so
-  nothing is ever created or truncated through a link. Linux: the parent is opened component by
+  allowed). That handle stays open without FILE_SHARE_DELETE and every step is relative to it:
+  `NtCreateFile(RootDirectory = parent, bare name, FILE_OPEN_REPARSE_POINT)` for lookup, open,
+  create (`FILE_CREATE`) and mkdir, delete through the opened handle, rename with
+  `NtSetInformationFile(FileRenameInformation[Ex])` and a name relative to the destination
+  parent's handle (the Win32 `SetFileInformationByHandle` rejects that form); the final path of
+  each opened object is checked again. A path string is never reopened after the check (the
+  first version did, which a concurrent junction swap could exploit). Files are truncated
+  through the handle, so nothing is ever created or truncated through a link. Linux: the parent is opened component by
   component with `O_PATH|O_NOFOLLOW` and any symlink on the way is refused (stricter than
   `RESOLVE_BENEATH`, which would allow links that stay inside); the last component uses `*at()`
   calls with `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`; FIFOs, sockets and devices are never opened.
@@ -353,6 +359,10 @@ The plan below (3.1-3.7) was followed with these differences:
   modification times; the mount's dmode/fmode decide what the guest sees), READLINK/SYMLINK,
   COPY_FILE_PART (lastFn stays 24), QUERY_MAPPINGS/QUERY_MAP_NAME (the Linux guest never asks),
   LOCK, wildcard LIST filters (`VERR_NOT_SUPPORTED`; Linux guests never send one).
+* **Limits.** 1024 open handles per client, 1536 in all, 8 shared-folder clients; 8 KiB
+  directory batches freed at the end of a listing. Each request type has a minimum size
+  before its fields are touched; LinAddr parameters are refused (the guest-virtual read could
+  hit MMIO). Guest strings in log lines are escaped.
 * **Logging.** The first 400 SHFL calls are logged one line each; after that only errors (first
   400) and calls that set a new per-function duration maximum above 20 ms
   (`[vmmdev] shfl slow call: ...`). `VMMDEV_TRACE_SHFL=1` logs every call; file contents are
@@ -671,11 +681,18 @@ Agent path (Tiramisu BstCommandProcessor only, newer than our HD-Player 5.21.550
 
 **[built]** `frontend/openstacks/transfer.py`, as planned in points 1, 2 and Export, with:
 the share is used only when `/proc/mounts` shows the vboxsf mount and a freshly created
-`<share>/Bst-<ms>/` is visible in the guest (so a setting changed while the instance runs, or
-a missing drive, falls back to adb instead of copying into the wrong folder); each item gets
-its own numbered sub-folder in the staging area (equal names do not collide); folders are
-staged with hard links where possible; export needs a read/write mount; the staging folder is
-always removed; exported names never overwrite an existing host file (`name (2).ext`). The
+`<share>/Bst-<ms>-<rand>/` is visible in the guest (so a setting changed while the instance
+runs, or a missing drive, falls back to adb instead of copying into the wrong folder); items
+are always copied, never hard-linked (BlueStacks links, but the share is guest-writable and a
+link would let the guest change the user's original); each item gets its own numbered slot
+in the staging area and is processed on its own (an item that fails through the share is
+retried over adb, finished items are not redone); guest destinations get a free name
+(`x (1).jpg`); export needs a read/write mount and reserves host names atomically (O_EXCL /
+mkdir, `name (2).ext`, folders `v1.2 (2)`), adb exports go through a temporary folder and the
+same placement; the staging folder is removed afterwards (read-only files included) and
+leftovers older than an hour are swept; the media scan is one batched shell with
+percent-encoded `file://` URIs. The plan's `mountpoint -q` check and `cp .../. <dest>/` copy
+were replaced by the above. The
 player's new rail button "Import files" (Ctrl+Shift+I) and files dropped on the player use it;
 the Files window's upload and "Download..." use the share too (into the current folder / the
 chosen host folder). APK install via share, gcall 0x419 and string gcalls were not built.

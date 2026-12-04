@@ -1042,9 +1042,13 @@ READ/WRITE.
 
 **Confinement.** Guest paths are validated (UTF-8, no NUL, no `..`, <= 4095 bytes, components
 <= 255, on Windows also no `\ : * ? " < > |`, control characters, trailing dot/space, device
-names). Windows: the parent is opened by path and its `GetFinalPathNameByHandleW` must be
-under the root's final path; the last component is never followed (`OPEN_REPARSE_POINT`,
-`CREATE_NEW`, truncation through the handle). Linux: the parent is walked with
+names). Windows: the parent is opened by path, its `GetFinalPathNameByHandleW` must be under
+the root's final path, and that handle is kept open without FILE_SHARE_DELETE (nobody can
+rename or replace it meanwhile); every operation is then relative to it (`NtCreateFile` with
+`RootDirectory` and the bare name, `FILE_OPEN_REPARSE_POINT`; rename via
+`NtSetInformationFile` with a `RootDirectory`-relative name; delete through the opened handle)
+and the final path of every opened object is checked again (see "Review fixes"). Linux: the
+parent is walked with
 `O_PATH|O_NOFOLLOW` (any symlink in the path refused), the last component via `*at()` with
 NOFOLLOW; FIFOs/devices are never opened. Host links are listed as symlinks but can't be
 followed. Read-only shares refuse every modifying call (VERR_WRITE_PROTECT: EROFS).
@@ -1062,13 +1066,62 @@ unplugged?)"), doubles commas for QEMU, and overrides `bst.shared_folders` to `B
 or empty, so mountsf no longer tries Documents/Pictures/InputMapper. Settings dialog row
 "Shared folder" (Browse, Off, Read-only, the Android path); takes effect at the next start.
 `transfer.py` moves files through the share with adb as the fallback: Import (new rail button,
-Ctrl+Shift+I, and files dropped on the player) stages files in `<share>/Bst-<ms>/` (hard link,
-else copy), the guest copies them to Pictures/OpenStacks, Movies/OpenStacks, Music or
-Download, then a media scan; the staging folder is checked from the guest first (a share
-changed while running, or missing, falls back to adb) and always removed. Export (Files
-window "Download...") copies in the guest into the share and moves the files on the host
-(never overwriting: `name (2).ext`); a read-only share goes straight to adb. The Files window's
-upload uses the share too and lists "Shared folder" in Go to.
+Ctrl+Shift+I, and files dropped on the player) copies files (never hard links, see below) into
+`<share>/Bst-<ms>-<rand>/<n>/`, the guest copies each item to Pictures/OpenStacks,
+Movies/OpenStacks, Music or Download under a free name ("x (1).jpg", as Android does), then a
+batched media scan with percent-encoded `file://` URIs; the staging folder is checked from the
+guest first (a share changed while running, or missing, falls back to adb), removed
+afterwards (read-only copies included), and staging folders older than an hour are swept.
+Export (Files window "Download...") copies each item in the guest into its own slot of the
+share and moves it on the host into a name reserved atomically (`O_EXCL` create / `mkdir`),
+so nothing is overwritten (`name (2).ext`, folders `v1.2 (2)`); a read-only share, and any
+single item that fails through the share, goes over adb into a temporary folder and through
+the same placement. Items are handled one by one (no re-run of finished items), the summary
+lists failures. The Files window's upload works the same way and lists "Shared folder" in Go
+to.
+
+**Review fixes (second commit).** Two independent reviews of the first commit:
+- *Windows junction-swap race (fixed).* The parent was checked, its handle closed, and the
+  target reopened by path string, so another actor (a second instance on the same folder, a
+  host program) renaming a checked directory away and putting a junction in its place between
+  the two steps could make a read/write land outside the share (the reviewers' PoC did). Now
+  everything is relative to the held, verified parent handle (above). `shfl_host_test.c`
+  repeats their deterministic swap (`race3`: the swap is refused, the open finds only the real
+  directory) and runs a live flipper thread against open/create/remove/rename (`SHFL_RACE_SECONDS`,
+  5 s by default); their `race2` PoC ran 824 037 iterations with 0 escapes
+  (`review_race2_after.txt`). Linux was already handle-relative (`*at()` from walked fds).
+- *Limits.* 1024 open handles per client and 1536 in all, at most 8 shared-folder clients;
+  Windows directory batches are 8 KiB and freed when a listing ends, Linux releases the `DIR`
+  then (`F_DUPFD_CLOEXEC` for its fd).
+- *Request bounds.* Each request type has a minimum size before any field is touched (the
+  HGCM completion writes +0x18..+0x1f, disconnect reads +0x20, ACK writes +0x18). LinAddr
+  (guest-virtual) parameters are refused instead of read through `cpu_memory_rw_debug`, which
+  could reach MMIO; with host features 0xF vboxguest sends page lists for kernel and user buffers
+  alike (the boot-time guest-property call and the raw-HGCM probe both still work, and no
+  "LinAddr ... refused" line appears). Zero-size page-list/embedded parameters are accepted
+  with any offset (VBox's guest library sends offset 0). Guest strings in log lines (property
+  names, share names, paths) are escaped (`\xNN` for control characters and backslashes), so a
+  guest cannot forge a `[bstvmsg] notification` line for notify.py.
+- *Windows remove on FAT* puts the read-only attribute back if the delete still fails.
+- *Imports were hard links* into a share the guest can write (0777): a guest app could change
+  the user's original. Now always a copy; live check: the guest overwrote the staged copy, the
+  original's sha256 stayed the same (`review_transfer.txt`).
+- *Export*: equal basenames from different folders overwrote each other in the staging folder;
+  an empty basename (`/`) moved the staging folder itself; a failure part-way re-ran everything
+  over adb; "never overwrite" was check-then-move and `adb pull -a` replaced host files. All
+  per item now, reserved names, `/` refused.
+- *Engine*: the share is decided once (`share_to_attach`), so `bst.shared_folders` can no longer
+  name a share the device did not get (e.g. a QEMU without `sf0-path`); a failed `-device
+  vbox-vmmdev,help` is not cached; a bare `D:` or a relative path is refused (the dialog says
+  so) and paths are normalised.
+- *Known (phase 2):* a host operation that hangs (a dead network share, a stuck USB device)
+  blocks the issuing vCPU; QEMU's `pause_all_vcpus` (reset, `stop`, `quit`, snapshots) waits for
+  it. Only an asynchronous HGCM completion would avoid that (BACKLOG).
+- Evidence: `review_race2_after.txt`, `review_live_roundtrip.txt`, `review_probe.txt`,
+  `review_transfer.txt` (read-only source imported with no `Bst-*` left, `a#b%c.jpg` in
+  MediaStore on Android 9 and 13, same-name imports kept as `(1)`, duplicate basenames both
+  exported, an existing host `dup.txt` kept on the share and adb paths, `/` refused),
+  `review_selftest.txt`, `review_c_test_*.txt`.
 
 **gcall 0x3f5/0x3f6.** BlueStacks' Import/Export goes to `com.bluestacks.filemanager` (Media
 Manager), which is not in our images (Android 13 has only BstCommandProcessor and

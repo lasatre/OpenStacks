@@ -1386,7 +1386,7 @@ class PlayerWindow(QMainWindow):
         self.statusBar().showMessage(f"restarting {inst.name}...")
 
         def job():
-            qemu_engine.shutdown(inst, timeout=10)
+            qemu_engine.shutdown(inst)
             res = qemu_engine.start(inst, self.store.global_settings)
             if not res.ok:
                 raise RuntimeError(res.error or "; ".join(res.warnings) or "start failed")

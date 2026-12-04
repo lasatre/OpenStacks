@@ -297,6 +297,8 @@ class ManagerWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.store = Store()
+        # the shutdown's guest sync uses the configured adb (NOTES 10af.1)
+        qemu_engine.adb_path = self.store.global_settings.resolved_adb_path() or None
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 
@@ -555,7 +557,7 @@ class ManagerWindow(QMainWindow):
         if not name or not self._is_running(name):
             return
         def job():
-            return qemu_engine.shutdown(self.store.get_instance(name), timeout=10)
+            return qemu_engine.shutdown(self.store.get_instance(name))
 
         def done(ok):
             self.statusBar().showMessage("stopped" if ok else "still running (check QEMU)", 5000)
@@ -835,7 +837,7 @@ def _shutdown_all(store: Store) -> None:
     for inst in store.instances():
         try:
             if qemu_engine.is_running(inst):
-                qemu_engine.shutdown(inst, timeout=6.0)
+                qemu_engine.shutdown(inst)
         except Exception:                      # never block the exit
             pass
 

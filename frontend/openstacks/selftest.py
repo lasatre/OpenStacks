@@ -1076,6 +1076,65 @@ def check_hmp_parse() -> None:
     _record(FAIL if bad else PASS, "hmp qom-get parsing", f"{bad}" if bad else "bool/int/empty ok")
 
 
+def check_shutdown_quit() -> None:
+    """Shutdown (NOTES 10af.1): `quit` must reach the monitor (it used to be sent before the
+    banner's prompt and get lost, so every in-app stop waited for the kill), and a QEMU that
+    ignores it is killed after the wait. A child process plays a telnet monitor that drops
+    anything sent before its prompt and exits on `quit`."""
+    from .qemu_engine import QemuInstance
+    child = r"""
+import socket, sys, time
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+print(srv.getsockname()[1], flush=True)
+while True:
+    c, _ = srv.accept()
+    c.sendall(bytes([255, 251, 1, 255, 251, 3]))     # telnet WILL ECHO / SGA first
+    time.sleep(0.3)
+    c.setblocking(False)
+    try:
+        early = c.recv(4096)        # sent before the prompt: dropped (what QEMU did)
+    except OSError:
+        early = b""
+    c.setblocking(True)
+    c.settimeout(2)
+    c.sendall(b"QEMU monitor\r\n(qemu) ")
+    try:
+        data = c.recv(4096)
+    except OSError:
+        data = b""
+    if b"quit" in data and sys.argv[1] == "obey":
+        sys.exit(0)
+    c.close()
+"""
+    eng = QemuEngine()
+    for mode, want_rc0, limit in (("obey", True, 2.0), ("ignore", False, 4.5)):
+        p = subprocess.Popen([sys.executable, "-c", child, mode], stdout=subprocess.PIPE,
+                             text=True)
+        try:
+            port = int(p.stdout.readline())
+            q = QemuInstance("selftest_sd", p, ["qemu", "-monitor",
+                                                f"telnet:127.0.0.1:{port},server,nowait"], eng)
+            t0 = time.monotonic()
+            ok = q.stop(timeout=2.0)
+            took = time.monotonic() - t0
+            rc = p.wait(timeout=5)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        good = ok and (rc == 0) == want_rc0 and took < limit
+        _record(PASS if good else FAIL, f"shutdown: quit after the prompt ({mode})",
+                f"rc={rc} in {took:.2f}s")
+    adb = Adb(port=64779)
+    adb.path = adb.path or find_adb()
+    if adb.path:
+        t0 = time.monotonic()
+        r = adb.sync_guest(timeout=3.0)
+        took = time.monotonic() - t0
+        _record(PASS if r is False and took < 5.0 else FAIL,
+                "shutdown: guest sync on a dead adb endpoint is bounded",
+                f"returned {r} in {took:.2f}s")
+
+
 def check_serial_path_alignment() -> None:
     eng = QemuEngine()
     inst = Instance(name="Ali")
@@ -1212,6 +1271,7 @@ def main() -> int:
     check_clipboard_helpers()
     check_clipboard_setting()
     check_serial_path_alignment()
+    check_shutdown_quit()
     check_adb_presence()
     check_adb_graceful_failures()
     check_adb_timeouts()

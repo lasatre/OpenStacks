@@ -1688,6 +1688,35 @@ Stardew Valley's own controller support with the pad routed to Android (which ro
 used was not reported; Auto sends the pad to Android when the scheme has no gamepad binding, 10ac). BACKLOG entries reworded accordingly; still
 open there: several pads at once, which pad models/connections were covered, a share on Android 11.
 
+### 10af.1 Shutdown: guest sync, then a `quit` that arrives
+
+**Why it took 10 s.** `QemuInstance.stop()` (the path of every stop of an instance this front-end
+launched) sent `quit` right after the telnet negotiation, before QEMU's banner and prompt, and
+closed the socket; QEMU never ran it, and the stop fell through to `terminate()` after the full
+timeout (10.76 s on Android13, 10.39 s on Pie64). `QemuEngine.monitor()` (adopted QEMUs) waited for
+the prompt and stopped QEMU in about 0.3 s, and showed the real problem: **`quit` alone loses guest
+data.** A file written a second before `quit` was gone after the next boot on both images, with a
+journal replay (`recovering journal` on Android13, `recovery complete` on Pie64). The slow path only
+kept data because the guest ran ten more seconds and wrote back in the meantime.
+
+**Now** (`QemuEngine.shutdown`): (1) `adb connect` + `adb shell sync` in the guest, 4 s at most in
+total (`Adb.sync_guest`; adb missing, guest not booted or hung: skipped); (2) `quit` through one HMP
+helper (`hmp_many`, waits for the prompt; `monitor_command` and `monitor_many` both use it); QEMU then
+flushes and closes its block devices; (3) kill only if QEMU is still there 5 s after `quit` (was
+6-12 s, per caller; callers now use the default). One line goes into the qemu log after the exit,
+e.g. `[openstacks] shutdown: guest sync done in 0.07s, QEMU gone 0.31s after quit`. It is written
+only after QEMU is gone: QEMU's inherited stdout handle writes at its own offset, so a line the
+front-end appends while QEMU runs is overwritten by QEMU's next output. The guest sync uses the
+configured adb (`ENGINE.adb_path`, set by the manager).
+
+**Measured** (evidence `work/evidence/backlog-a/shutdown.txt`): Android13 0.74 s in-process / 0.38-0.58 s
+adopted, Pie64 0.42 s both ways, 0.19 s for an instance stopped before adbd is up (sync skipped). The
+marker file survived every time. The journal replay on the next boot stays (the data filesystem is
+never unmounted, since there is no powerdown); it is ext4's normal recovery, no fsck errors.
+Selftest `check_shutdown_quit`: a fake monitor that drops input sent before its prompt exits on
+`quit` (0.37 s), one that ignores it is killed after the wait; the sync on a dead adb port returns
+False within its bound.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

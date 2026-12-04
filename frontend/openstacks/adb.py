@@ -320,6 +320,21 @@ class Adb:
         line = " ".join(shlex.quote(c) for c in cmd)
         return self._run("shell", self.SHELL_PREFIX + line, timeout=timeout)
 
+    def sync_guest(self, timeout: float = 4.0) -> bool:
+        """`sync` in the guest before QEMU is stopped (shutdown: the guest ignores
+        system_powerdown, and a bare `quit` loses what is still in the guest's page cache).
+        Bounded: one `adb connect` and one `shell sync` within `timeout` in total; any
+        failure (adb missing, guest not booted, hung) returns False and the caller goes on."""
+        t_end = time.monotonic() + timeout
+        try:
+            if not self._connected:
+                self._run("connect", self.serial, device=False,
+                          timeout=max(0.5, min(2.0, t_end - time.monotonic())))
+            self._run("shell", "sync", timeout=max(0.5, t_end - time.monotonic()))
+            return True
+        except AdbError:
+            return False
+
     def install(self, apk, timeout: float = 600.0) -> str:
         """adb install -r <apk>, or install-multiple -r for a list of split
         APKs (base + splits); returns adb output ('Success' on ok).

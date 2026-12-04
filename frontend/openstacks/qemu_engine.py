@@ -17,8 +17,8 @@ Responsibilities:
   * start/stop/poll a QEMU process (QemuInstance wrapper).
   * per-instance log files (serial log via -serial file:, stdout/stderr into
     logs/<name>.qemu.log).
-  * graceful shutdown through the telnet monitor ("quit"), with terminate()
-    and kill() fallbacks.
+  * shutdown: guest `sync` over adb, then "quit" on the telnet monitor, with
+    terminate() and kill() fallbacks (NOTES 10af.1).
   * detect whether the QEMU binary supports the bst* devices and transparently
     fall back to a bst-less stock-QEMU argv (with a warning).
 
@@ -314,6 +314,46 @@ def hmp_value(out: str):
         return None if ("qom-" in v or "(qemu)" in v) else v
 
 
+# Shutdown (NOTES 10af.1): QEMU exits ~0.3 s after `quit`; past this it is killed.
+SHUTDOWN_EXIT_WAIT = 5.0
+SYNC_TIMEOUT = 4.0           # adb connect + `shell sync` in the guest, in total
+
+
+def hmp_many(port: int, commands: list[str], timeout: float = 3.0) -> list[str]:
+    """Run HMP commands on a telnet monitor, each after QEMU's prompt. A command sent before
+    the banner's prompt can be lost: QemuInstance.stop() used to send `quit` right after
+    the telnet negotiation and close, QEMU never ran it and every in-app "Shut down" fell
+    through to the kill after the full timeout (NOTES 10af.1). `quit` ends with the
+    connection closing instead of a prompt."""
+    res = []
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        s.settimeout(timeout)
+        buf = b""
+        while b"(qemu)" not in buf:          # banner + first prompt
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        for command in commands:
+            s.sendall(command.encode() + b"\r\n")
+            out = b""
+            try:
+                # the prompt is redrawn while the command is echoed: wait for the one
+                # that follows the whole command (and its reply)
+                while True:
+                    txt = _hmp_clean(out.decode(errors="replace"))
+                    if command in txt and txt.rstrip().endswith("(qemu)"):
+                        break
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    out += chunk
+            except (socket.timeout, ConnectionError):
+                pass
+            res.append(out.decode(errors="replace"))
+    return res
+
+
 class QemuEngine:
     """Builds argv and owns the running QemuInstance objects."""
 
@@ -324,6 +364,7 @@ class QemuEngine:
         self._mic_lock = threading.Lock()
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
         self.instances: dict[str, "QemuInstance"] = {}
+        self.adb_path: str | None = None  # for the shutdown sync; None = adb.find_adb()
         self.stopping: set[str] = set()   # names being shut down (manager: STOPPING)
 
     # -- argv ----------------------------------------------------------------
@@ -692,7 +733,8 @@ class QemuEngine:
     def get(self, name: str) -> "QemuInstance | None":
         return self.instances.get(name)
 
-    def stop(self, name: str, timeout: float = 12.0, force: bool = False) -> bool:
+    def stop(self, name: str, timeout: float = SHUTDOWN_EXIT_WAIT,
+             force: bool = False) -> bool:
         obj = self.instances.get(name)
         if obj is None:
             return False
@@ -785,34 +827,7 @@ class QemuEngine:
     def monitor_many(self, inst: Instance, commands: list[str],
                      timeout: float = 3.0) -> list[str]:
         """Run several HMP commands over one monitor connection (QEMU serves one client)."""
-        res = []
-        with socket.create_connection(("127.0.0.1", int(inst.monitor_port)),
-                                      timeout=timeout) as s:
-            s.settimeout(timeout)
-            buf = b""
-            while b"(qemu)" not in buf:          # banner + first prompt
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-            for command in commands:
-                s.sendall(command.encode() + b"\r\n")
-                out = b""
-                try:
-                    # the prompt is redrawn while the command is echoed: wait for the one
-                    # that follows the whole command (and its reply)
-                    while True:
-                        txt = _hmp_clean(out.decode(errors="replace"))
-                        if command in txt and txt.rstrip().endswith("(qemu)"):
-                            break
-                        chunk = s.recv(4096)
-                        if not chunk:
-                            break
-                        out += chunk
-                except socket.timeout:
-                    pass
-                res.append(out.decode(errors="replace"))
-        return res
+        return hmp_many(int(inst.monitor_port), commands, timeout)
 
     # -- microphone (bstaudio `mic` / `capture-active` / `capture-sessions`, NOTES 10aa) -----
     # One serialized worker per instance: the monitor takes a single client, the latest
@@ -982,16 +997,28 @@ class QemuEngine:
         audionext (163) APP_SWITCH."""
         self.monitor(inst, f"sendkey {qcode}")
 
-    def shutdown(self, inst: Instance, timeout: float = 8.0) -> bool:
-        """Stop an instance whether or not this process launched it: QEMU
-        launched here is stopped via its handle; otherwise the pid file's
-        process (verified to be qemu-system-x86_64) gets the monitor `quit`,
-        then a kill."""
+    def shutdown(self, inst: Instance, timeout: float = SHUTDOWN_EXIT_WAIT) -> bool:
+        """Stop an instance whether or not this process launched it (NOTES 10af.1): `sync`
+        in the guest over adb (bounded, skipped when adb does not answer), then `quit` on the
+        monitor (QEMU flushes and closes its disks), then a kill if QEMU has not exited
+        within `timeout` seconds. QEMU launched here is stopped via its handle; otherwise the
+        pid file's process (verified to be qemu-system-x86_64)."""
         self.stopping.add(inst.name)
         try:
+            t0 = time.monotonic()
+            synced = self._sync_guest(inst)
+            t1 = time.monotonic()
             ok = self._shutdown(inst, timeout)
+            t2 = time.monotonic()
         finally:
             self.stopping.discard(inst.name)
+        if synced is not None:
+            # appended only now: lines written while QEMU runs are overwritten by its own
+            # output (its inherited handle writes at its own offset, not at the end)
+            self._log(inst.name, f"shutdown: guest sync {'done' if synced else 'FAILED (adb)'} "
+                                 f"in {t1 - t0:.2f}s, QEMU "
+                                 + (f"gone {t2 - t1:.2f}s after quit" if t2 - t1 < timeout
+                                    else f"killed after {timeout:.0f}s"))
         # leftovers: any other QEMU still tagged with this instance (crashed players,
         # double launches) would hold its ports and disks
         for extra in procs.instance_pids(inst.name):
@@ -1000,6 +1027,22 @@ class QemuEngine:
             except OSError:
                 pass
         return ok
+
+    def _sync_guest(self, inst: Instance) -> bool | None:
+        """The guest ignores system_powerdown, and `quit` alone drops whatever the guest has
+        not written back yet (a file written a second before `quit` was gone after the next
+        boot, with a journal recovery). Flush its page cache first."""
+        if self.pid(inst.name) is None:
+            return None
+        from .adb import Adb
+        return Adb(port=int(inst.adb_port), adb_path=self.adb_path).sync_guest(SYNC_TIMEOUT)
+
+    def _log(self, name: str, line: str) -> None:
+        try:
+            with open(self.qemu_log_path(name), "ab") as f:
+                f.write(f"[openstacks] {line}\n".encode())
+        except OSError:
+            pass
 
     def _shutdown(self, inst: Instance, timeout: float) -> bool:
         if inst.name in self.instances:
@@ -1011,10 +1054,10 @@ class QemuEngine:
             self.monitor(inst, "quit", timeout=2.0)
         except OSError:
             pass
-        for _ in range(int(timeout * 10)):
+        for _ in range(int(timeout * 20)):
             if not _pid_alive(pid):
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         if _pid_alive(pid) and _is_qemu(pid):
             try:
                 os.kill(pid, 9)          # TerminateProcess on Windows
@@ -1201,18 +1244,18 @@ class QemuInstance:
             return []
 
     # -- shutdown ------------------------------------------------------------
-    def stop(self, timeout: float = 12.0, force: bool = False) -> bool:
+    def stop(self, timeout: float = SHUTDOWN_EXIT_WAIT, force: bool = False) -> bool:
         if not self.is_running():
             return True
         if not force:
             try:
                 self.monitor_command("quit")
-                for _ in range(int(timeout * 10)):
-                    if self.poll() is not None:
-                        return True
-                    time.sleep(0.1)
             except OSError:
                 pass
+            for _ in range(int(timeout * 20)):
+                if self.poll() is not None:
+                    return True
+                time.sleep(0.05)
         try:
             self.proc.terminate()
             self.proc.wait(timeout=max(1.0, timeout))
@@ -1241,19 +1284,7 @@ class QemuInstance:
         port = self.monitor_port
         if port is None:
             raise OSError("no monitor port in argv")
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-            s.settimeout(timeout)
-            try:
-                s.recv(4096)          # banner / negotiation junk
-            except OSError:
-                pass
-            s.sendall((command + "\n").encode())
-            reply = b""
-            try:
-                reply = s.recv(65536)
-            except socket.timeout:
-                pass
-            return reply.decode(errors="replace")
+        return hmp_many(port, [command], timeout)[0]
 
     def system_powerdown(self) -> None:
         self.monitor_command("system_powerdown")

@@ -35,8 +35,6 @@ brackets). Move an item to NOTES when it lands.
 - **VNC console is not rotated** - the readback frame is the unrotated panel (display=vnc only).
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].
-- **Slow instance shutdown** - "Shut down" waits for QEMU's graceful stop (around 10 s)
-  before it falls back to killing the process.
 
 ## Rendering
 - **Build our own libshadertranslator** - gfxstream translates guest GLSL ES to desktop GLSL

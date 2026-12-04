@@ -120,10 +120,6 @@ brackets). Move an item to NOTES when it lands.
   on Linux. OneDrive/cloud placeholder files are opened with `FILE_OPEN_REPARSE_POINT`
   (they are not name surrogates, so they count as files); whether that opens the placeholder
   instead of hydrating it is untested.
-- **Export over adb: child names unchecked** - for an exported guest *folder*, only the share
-  route checks the names inside it (the device refuses them); the adb fallback relies on
-  `adb pull`'s own handling, untested against hostile names (a child named `..\x` on a Windows
-  host). Pull into a temp folder and validate every entry, or walk the folder over adb.
 - **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).

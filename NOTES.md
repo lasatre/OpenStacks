@@ -1740,6 +1740,36 @@ thumbnails; opening Settings in Android13 changed its thumbnail within the inter
 (`work/evidence/backlog-a/manager_thumb_*.png`). Selftest `check_manager_thumbs` (channel order per
 format, portrait fit, dark and RGB_565 frames refused). Not checked: Android 7's 12-byte header live.
 
+### 10af.3 Export over adb: every name inside a folder is checked
+
+The adb fallback of Export used `adb pull <guest folder> <temp>`: adb itself joins the guest's child
+names onto the host path, so a child named `..\..\x` could leave the temp folder on a Windows host
+before any check of ours ran. With the platform-tools adb 35.0.2 such a folder is refused whole
+(`pull` exits 1, nothing copied: a guest file named `..\..\pwned.txt` in `/data/local/tmp/evil` made
+the good files next to it unexportable too); older adbs (BlueStacks' HD-Adb is in the adb candidate
+list) were not tried, since running HD-Adb kills the platform-tools adb server.
+
+Now (`transfer.pull_tree`): list the tree with `find -H <path> -type d | -type f | ! -type d ! -type f
+-print0` through `adb exec-out sh -c` (NUL-separated; find's own errors go to /dev/null, they used to
+glue onto the next path), check every path component with `host_name_ok`, create the folders on the
+host, and pull each file with `adb pull <file> <host file>` onto a host file created first with
+O_EXCL. adb never gets a guest name to join: if the guest turns that file into a folder between the
+listing and the pull, adb refuses ("target ... is not a directory"). Skipped: hostile or non-UTF-8
+names (and everything under a skipped folder), links inside the folder (`-H` follows only the
+exported path itself, as `adb pull` did), special files, and two guest names that are one host name
+(`A`/`a`). Skips are logged (first 20) and counted in the summary. `Adb.exec_out` is new (raw bytes).
+
+**Verified** on Pie64 over adb (no share): a folder with `..\..\pwned.txt`, `a\b.txt`, `CON`,
+`bad:dir/inner.txt`, a symlink, a 3 MB random file (md5 equal after export) and `it's $x/z.txt`: the
+good entries arrived, 6 skipped, nothing outside the destination. A single file, a top-level symlink
+and a missing path behave as before. Selftest `check_export_adb_tree`: a fake adb with a naive pull
+(guest names joined onto the host path), hostile children, a link and a file that becomes a folder
+during the pull; the old code fails it (`escaped.txt` lands two levels up), the new one passes. Cost:
+one `adb pull` per file (about 30 ms each), on the fallback route only. The file browser's two
+other `adb pull` sites go through `pull_tree` too: drag-out of folders, and double-click download
+(now also name-checked and never overwriting an existing file in Downloads, via `place`). An unreadable folder exports
+as an empty folder (find lists only the folder itself), as before.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

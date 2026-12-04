@@ -413,6 +413,23 @@ class Adb:
             self._run("shell", self.SHELL_PREFIX + "rm -f " + remote, timeout=15)
         return str(host_path)
 
+    def exec_out(self, *cmd: str, timeout: float = 60.0) -> bytes:
+        """`adb exec-out <cmd>`: the command's raw stdout as bytes (no pty, no CRLF
+        translation). Arguments are shell-quoted. Raises AdbError on a non-zero exit."""
+        exe = self._require()
+        self.ensure_connected()
+        line = " ".join(shlex.quote(c) for c in cmd)
+        try:
+            proc = subprocess.run([exe, "-s", self.serial, "exec-out", line],
+                                  capture_output=True, timeout=timeout,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as e:
+            raise AdbError(f"adb timed out: exec-out {line[:80]}") from e
+        if proc.returncode != 0:
+            raise AdbError(f"adb exec-out {line[:80]} failed rc={proc.returncode}: "
+                           f"{(proc.stderr or b'').decode(errors='replace').strip()[:200]}")
+        return proc.stdout or b""
+
     def screencap_raw(self, timeout: float = 10.0) -> tuple[int, int, int, bytes]:
         """`exec-out screencap` without -p: (width, height, pixel format, pixels). The raw
         dump costs the guest about 0.07 s of CPU where the PNG encode costs about 0.45 s

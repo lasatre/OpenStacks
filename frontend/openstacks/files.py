@@ -314,9 +314,21 @@ class FileTransferDialog(QDialog):
             self.navigate(remote)
             return
         dest = host_downloads()
+        if not transfer.host_name_ok(e["name"]):    # never joined onto a host path
+            self.status.setText(f"{e['name']!r}: name not usable on this computer")
+            return
 
-        def done(_):
-            local = dest / e["name"]
+        def fetch():
+            # through pull_tree + place (NOTES 10af.3): adb never joins a guest name onto a
+            # host path, and an existing download is not overwritten ("x (2).jpg")
+            tmp = Path(tempfile.mkdtemp(dir=self._tmp))
+            try:
+                src, _ = transfer.pull_tree(self.adb, remote, tmp)
+                return transfer.place(src, dest)
+            finally:
+                transfer.rmtree(tmp)
+
+        def done(local):
             self.status.setText(f"Downloaded to {local}")
             try:                                  # open with the default app
                 if sys.platform == "win32":
@@ -326,7 +338,7 @@ class FileTransferDialog(QDialog):
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 pass
-        self._submit(f"Downloading {e['name']}", lambda: self.adb.pull(remote, dest), done)
+        self._submit(f"Downloading {e['name']}", fetch, done)
 
     def _sel_changed(self) -> None:
         has = bool(self.list.selectedItems())
@@ -394,9 +406,9 @@ class FileTransferDialog(QDialog):
         self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
         QApplication.processEvents()
         try:
-            for r in remotes:
-                self.adb.pull(r, out)
-        except AdbError as e:
+            for r in remotes:                 # names inside folders checked (NOTES 10af.3)
+                transfer.pull_tree(self.adb, r, out)
+        except (AdbError, OSError) as e:
             self.status.setText(f"drag failed: {e}")
             return []
         finally:

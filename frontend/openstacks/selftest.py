@@ -791,6 +791,9 @@ def check_export_hostile_names() -> None:
         def pull(self, r, local):
             pass
 
+        def exec_out(self, *cmd, timeout=0):
+            return b""                                   # find: nothing there
+
     with tempfile.TemporaryDirectory(prefix="ostpoc_") as d:
         prof = Path(d) / "Users" / "victim"
         docs = prof / "Documents"
@@ -818,6 +821,93 @@ def check_export_hostile_names() -> None:
     _record(PASS if ok else FAIL, "export refuses hostile guest names (review PoC, adb and "
             "share routes)", f"Documents intact={intact} refused={refused} "
             f"share leftovers={leftovers}; {r1[:70]}")
+
+
+def check_export_adb_tree() -> None:
+    """Export of a guest *folder* over adb (NOTES 10af.3): every name inside is checked
+    before it touches the host. The fake adb models a guest tree and a naive `adb pull`
+    that joins guest child names onto the host path (what lets `..\\x` escape on Windows);
+    the export must never pull a folder, must skip hostile children and links, copy the
+    rest, and survive a file that becomes a folder between the listing and the pull."""
+    import os
+    import shlex as _shlex
+    from . import transfer
+    sep_evil = [r"..\..\..\escaped.txt", r"a\b.txt"] if sys.platform == "win32" else []
+    evil = sep_evil + (["CON", "x:y", "dot."] if sys.platform == "win32" else [])
+    G = "/sdcard/Download/box"
+    tree = {G: ("d", b""), G + "/good.txt": ("f", b"hello"), G + "/sub": ("d", b""),
+            G + "/sub/deep.bin": ("f", bytes(range(256))), G + "/link": ("l", b""),
+            G + "/flip": ("f", b"was a file"), G + "/bad:dir" if sys.platform == "win32"
+            else G + "/..": ("d", b"")}
+    for n in evil:
+        tree[f"{G}/{n}"] = ("f", b"evil")
+    if evil:
+        tree[f"{G}/sub/{evil[0]}"] = ("f", b"evil")
+
+    class FakeTreeAdb:
+        pulls: list = []
+
+        def exec_out(self, *cmd, timeout=0):
+            argv = _shlex.split(cmd[2])                  # sh -c "find -H <p> <test> ..."
+            root, test = argv[2], argv[3:argv.index("-print0")]
+            hits = []
+            for path, (kind, _) in sorted(tree.items()):
+                if path != root and not path.startswith(root + "/"):
+                    continue
+                if test == ["-type", "d"] and kind == "d" or \
+                        test == ["-type", "f"] and kind == "f" or \
+                        test[0] == "!" and kind not in "df":
+                    hits.append(path.encode())
+            return b"\0".join(hits) + (b"\0" if hits else b"")
+
+        def pull(self, remote, local):
+            self.pulls.append(remote)
+            if remote == G + "/flip":                   # renamed into a folder meanwhile
+                tree[G + "/flip"] = ("d", b"")
+                tree[G + "/flip/" + (evil[0] if evil else "../x")] = ("f", b"evil")
+            kind, data = tree[remote]
+            local = str(local)
+            if kind == "d":                             # naive adb: guest names joined on
+                if os.path.exists(local) and not os.path.isdir(local):
+                    raise transfer.AdbError(f"target '{local}' is not a directory")
+                for path, (k, dd) in tree.items():
+                    if path.startswith(remote + "/") and k == "f":
+                        out = os.path.join(local, *path[len(remote) + 1:].split("/"))
+                        os.makedirs(os.path.dirname(out), exist_ok=True)
+                        with open(out, "wb") as f:
+                            f.write(dd)
+                return
+            with open(local, "wb") as f:
+                f.write(data)
+
+    with tempfile.TemporaryDirectory(prefix="ostexp_") as d:
+        base = Path(d) / "a" / "b" / "c"
+        dest = base / "dest"
+        dest.mkdir(parents=True)
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(base / "tmp")
+        os.makedirs(tempfile.tempdir)
+        fake = FakeTreeAdb()
+        try:
+            res = transfer.export_files(fake, "", [G], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        got = sorted(str(p.relative_to(dest)).replace(os.sep, "/")
+                     for p in dest.rglob("*"))
+        escaped = [str(p) for p in Path(d).rglob("*escaped*")] + \
+            [str(p) for p in Path(d).rglob("x")]
+        want = ["box", "box/good.txt", "box/sub", "box/sub/deep.bin"]
+        try:
+            content_ok = (dest / "box" / "good.txt").read_bytes() == b"hello" and \
+                (dest / "box" / "sub" / "deep.bin").read_bytes() == bytes(range(256))
+        except OSError:
+            content_ok = False
+        no_dir_pull = all(tree.get(r, ("f",))[0] == "f" or r.endswith("/flip")
+                          for r in fake.pulls)
+    ok = got == want and not escaped and content_ok and no_dir_pull and "exported 1 of 1" in res
+    _record(PASS if ok else FAIL, "export over adb checks every name inside a folder (fake adb, "
+            "hostile children, link, file->folder race)",
+            f"copied={got} escaped={escaped} content={content_ok}; {res[:90]}")
 
 
 def check_shfl_host_c_test() -> None:
@@ -1296,6 +1386,7 @@ def main() -> int:
     check_import_dest()
     check_transfer_host_side()
     check_export_hostile_names()
+    check_export_adb_tree()
     check_shfl_host_c_test()
     check_gamepad_native()
     check_gamepad_virtual_sdl()

@@ -423,6 +423,86 @@ def upload(adb: Adb, host_folder: str, paths: list[str], dest: str, log: Log = N
     return _summary("uploaded", done, failed, f"to {dest}")
 
 
+def _guest_find(adb: Adb, remote: str, test: list[str]) -> list[bytes]:
+    """Paths under `remote` (itself included) matching a find test, NUL-separated so any
+    name survives. -H: a symlink given as `remote` itself is followed (as adb pull did),
+    links inside are not."""
+    # through sh: find's complaints (an unreadable folder) must not mix into the list
+    script = " ".join(["find", "-H", _q(remote)] + [_q(t) for t in test]
+                      + ["-print0", "2>/dev/null;", "true"])
+    out = adb.exec_out("sh", "-c", script, timeout=600)
+    return [p for p in out.split(b"\0") if p]
+
+
+def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None) -> tuple[Path, list[str]]:
+    """Copy a guest file or folder into `tmp` over adb without ever letting a guest name
+    reach a host path unchecked (NOTES 10af.3). `adb pull <folder>` joins the guest's child
+    names onto the host path itself: a child named `..\\x` would leave the folder on Windows
+    with an adb that does not check (adb 35 refuses the whole folder instead). So: list the
+    tree with `find`, check every component with host_name_ok, create the folders here, and
+    pull each file onto a host file this function created first (O_EXCL). A file that turned
+    into a folder meanwhile cannot be pulled onto that file ("not a directory"), so adb never
+    creates guest-named entries. Returns the copy and the guest paths that were skipped
+    (unusable names, links and other non-regular files, unreadable entries)."""
+    log = log or (lambda s: None)
+    remote = remote.rstrip("/") or "/"
+    rb = remote.encode()
+    name = posixpath.basename(remote)
+    top = tmp / name
+    dirs = _guest_find(adb, remote, ["-type", "d"])
+    files = _guest_find(adb, remote, ["-type", "f"])
+    others = _guest_find(adb, remote, ["!", "-type", "d", "!", "-type", "f"])
+    skipped = [p.decode(errors="replace") for p in others]
+    if rb in files:
+        entries = [(rb, "f")]
+    elif rb in dirs:
+        entries = [(p, "d") for p in sorted(dirs)] + [(p, "f") for p in files]
+    else:
+        raise OSError(f"{remote}: not found, not readable or not a regular file/folder")
+    root_abs = os.path.abspath(tmp)
+    for p, kind in entries:
+        shown = p.decode(errors="replace")
+        if p == rb:
+            parts = [name]
+        elif p.startswith(rb + b"/"):
+            try:
+                parts = [name] + p[len(rb) + 1:].decode("utf-8").split("/")
+            except UnicodeDecodeError:
+                parts = []
+        else:
+            parts = []
+        dst = tmp.joinpath(*parts) if parts else None
+        if (not parts or not all(host_name_ok(x) for x in parts)
+                or not os.path.abspath(dst).startswith(root_abs + os.sep)
+                or not os.path.isdir(dst.parent)):     # a skipped folder skips its contents
+            skipped.append(shown)
+            continue
+        try:
+            if kind == "d":
+                os.mkdir(dst)
+            else:
+                os.close(os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                                 | getattr(os, "O_BINARY", 0)))
+                adb.pull(shown, dst)
+        except FileExistsError:            # two guest names, one host name ("A" / "a")
+            skipped.append(shown)
+        except (OSError, AdbError) as e:
+            if kind == "f":
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+            if p == rb:
+                raise OSError(str(e)) from e
+            skipped.append(shown)
+    for s in skipped[:20]:
+        log(f"{name}: skipped {s!r} (link, special file, unreadable or a name not usable "
+            "on this computer)")
+    if len(skipped) > 20:
+        log(f"{name}: ... and {len(skipped) - 20} more skipped")
+    return top, skipped
+
+
 def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
                  log: Log = None, read_only: bool = False) -> str:
     """Copy guest files/folders into a host folder, never overwriting (free names). Share
@@ -433,6 +513,7 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
     t0 = time.monotonic()
     dest = Path(local_dir)
     done, failed = [], []
+    skipped_total = 0
     share = None
     if not read_only:
         try:
@@ -471,12 +552,12 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
             if how is None:
                 tmp = Path(tempfile.mkdtemp(prefix="ost_export_"))
                 try:
-                    adb.pull(r, tmp)
-                    src = tmp / name
+                    src, skipped = pull_tree(adb, r, tmp, log)
                     if not _child_of(src, tmp):
                         raise OSError(f"adb pull produced no {name}")
                     target = place(src, dest)
                     how = "adb"
+                    skipped_total += len(skipped)
                 except (OSError, AdbError) as e:
                     failed.append((r, str(e)))
                     log(f"{name}: failed ({e})")
@@ -489,4 +570,7 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
         if share is not None:
             rmtree(share[0])
     return _summary("exported", done, failed,
-                    f"to {local_dir} in {time.monotonic() - t0:.1f}s")
+                    f"to {local_dir} in {time.monotonic() - t0:.1f}s"
+                    + (f"; {skipped_total} entries inside folders skipped (links, special "
+                       "files, unreadable, or names not usable on this computer)"
+                       if skipped_total else ""))

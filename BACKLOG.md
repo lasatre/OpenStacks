@@ -77,7 +77,9 @@ brackets). Move an item to NOTES when it lands.
 - **kvm-clock instead of the VMware TSC leaf** - BlueStacks uses the KVM paravirt clock. The
   VMware-leaf TSC works; kvm-clock would need MSR handling in the WHPX backend [10n].
 - **bstaudio ISR spam** - its ISR logs `Unknown cmd = 0` for every interrupt on its shared
-  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n].
+  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n]. On Android 13 it shares IRQ 10
+  with virtio-net and vboxguest (about 300 lines in 15 s of camera use, from network traffic;
+  bstcamera is on IRQ 11) [10ad].
 
 ## Peripherals
 - **Gamepad: physical controllers** - the passthrough (NOTES 10ac) was only checked with SDL's
@@ -130,6 +132,20 @@ brackets). Move an item to NOTES when it lands.
 - **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
+- **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
+  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix); open: no rotation for
+  portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0; confirmed with
+  GrapheneOS Camera: the picture is 90 degrees off in portrait; needs the display rotation in
+  CameraBridge and the right direction per facing, since QEMU mirrors the back camera after
+  the front-end's transform);
+  frame scaling runs on the GUI thread (about 4 ms per 720p frame), move it to a worker if
+  several instances stream at once.
+- **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
+  a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
+  a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's
+  processes) still unmounts under a running QEMU, which then dies with SIGBUS. Covering that
+  needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
+  e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
 - **Shared clipboard** - copy/paste between the host and the guest doesn't work. The VNC
   console already parses ServerCutText / extended clipboard; the native display has no

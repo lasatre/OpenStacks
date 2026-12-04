@@ -1337,6 +1337,9 @@ static void bst_vmsg_class_init(ObjectClass *klass, const void *data)
     k->revision = 0;
     k->class_id = 0x0000;
     dc->desc = "BlueStacks bstvmsg PCI device (hcal props service)";
+    /* not hot-pluggable: a guest-side ACPI eject (PIIX4 port 0xae08) would free it with
+     * its timers/BHs/threads still live (NOTES 10ad) */
+    dc->hotpluggable = false;
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     device_class_set_props(dc, bst_vmsg_props);
 }

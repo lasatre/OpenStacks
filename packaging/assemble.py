@@ -47,7 +47,25 @@ X-AppImage-Version={version}
 APPRUN = """#!/bin/sh
 # AppImage entry: the PyInstaller front-end; QEMU and its libraries sit next to it
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/OpenStacks/OpenStacks" "$@"
+# Ctrl+C / hangup / TERM for the whole process group (a terminal launch) must not end this
+# script before the wait below; ':' (not '') so the front-end still gets them as usual
+trap ':' INT HUP TERM
+"$HERE/OpenStacks/OpenStacks" "$@"
+rc=$?
+# QEMU outlives the front-end by design (a restarted front-end adopts it), but it runs from
+# this AppImage's mount, which the runtime removes as soon as this script exits: QEMU would
+# then die with SIGBUS on the first code page it had not used yet (NOTES 10ad). So stay until
+# every QEMU started from this mount has exited: one find over the /proc/<pid>/exe links per
+# pass, every 5 s (about 8 ms per pass with 520 processes; a readlink per process was 28% of
+# a core at 2 s).
+q="$HERE/OpenStacks/qemu/qemu-system-x86_64"
+qemus() { find /proc/[0-9]*/exe -maxdepth 0 -lname "$q" -print $1 2>/dev/null; }
+n=$(qemus | wc -l)
+if [ "$n" -gt 0 ]; then
+  echo "OpenStacks: waiting for $n running instance(s) started from this AppImage" >&2
+  while [ -n "$(qemus -quit)" ]; do sleep 5; done
+fi
+exit $rc
 """
 
 

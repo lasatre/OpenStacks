@@ -1229,6 +1229,9 @@ static void vmmdev_class_init(ObjectClass *klass, const void *data)
     k->revision = 0;
     k->class_id = 0xff00;
     dc->desc = "VirtualBox VMMDev (BlueStacks vboxguest; HGCM guest props + shared folders)";
+    /* not hot-pluggable: a guest-side ACPI eject (PIIX4 port 0xae08) would free it with
+     * its timers/BHs/threads still live (NOTES 10ad) */
+    dc->hotpluggable = false;
     device_class_set_legacy_reset(dc, vmmdev_reset);
     device_class_set_props(dc, vmmdev_props);
     object_class_property_add_str(klass, "shfl-stats", vmmdev_get_shfl_stats, NULL);

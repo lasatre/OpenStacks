@@ -1329,6 +1329,276 @@ QEMU paused (`-no-reboot -no-shutdown`), so "reboot" means restarting the instan
 `/data/downloads/.config_user.db` is not writable from adb root. Heredocs in this shell
 choke on unbalanced quotes; write files with an editor tool.
 
+## 10ad. Camera (bstcamera, #15 step 4)
+
+Spec: `docs/re/camera_spec.md` (guest driver and HALs per image, the PCI device, HD-Player's
+side, what was built, live checks).
+
+**How BlueStacks does it.** Not a bstvmsg service: its own PCI device 1002:B574. The guest's
+`bstcamera.ko` (loaded on every image, until now with no device to bind) turns it into a V4L2
+`/dev/video0` (YUYV only, two buffers, 64x48..1280x720). BAR0 registers (CTRL bit0 IRQ enable,
+bit1 streaming, read back right after STREAMON; STATUS; WIDTH/HEIGHT; QUEUE slot; MAXW;
+MIRROR), BAR1 `ready[2]`, BAR2 two YUYV frame slots the HAL mmaps. Android 9/13 use a camera3
+HAL (NXP FslCameraHAL with a BstCamera sensor), Android 7/11 the android-x86 HAL1; all list a
+back and a front camera on the same node. HD-Player captures stills with QImageCapture every
+33 ms and refuses sizes the webcam lacks.
+
+**Device (`qemu/hw/misc/bst_camera.c`, helpers in `bst_camera_conv.h`).** The register model
+above, BAR0 0x100 (the Tiramisu64 driver also reads a size table at 0x40..0x58, implemented),
+BAR2 4 MiB 64-bit prefetchable (out of the uncachable hole, as in 10n), INTx only (no MSI
+capability; the driver falls back). Everything the guest writes is checked: STREAMON latches a
+validated size (w 64..1280 even, h 48..720, both slots inside BAR2), QUEUE takes slot 0/1 only
+while streaming and only once each, frames complete in queue order. Frames arrive from the
+front-end as BGRA in a shared mapping and are converted to YUYV with HD-Player's BT.601 formula
+(mirrored when the HAL set MIRROR: back camera) straight into the oldest queued slot; 1.6 ms
+per 720p frame. QOM: `camera` (runtime, default off), read-only `streaming`, `stream-sessions`,
+`host-frames`, `black-frames`.
+
+**Off means black, not refused.** The first version refused STREAMON with the camera off (as
+BlueStacks does without a webcam). Live, that wedges the camera3 HAL: its thread exits with
+`/dev/video0` still open, the app waits forever on a grey placeholder, and every later open fails
+(`Only one IO user allowed`, `Illegal argument to HAL module`) until the provider restarts. Now
+STREAMON is accepted whatever the setting and the guest gets black frames (10 fps) while the
+camera is off, the front-end is away, the camera is opening (500 ms) or has stalled (3 s after
+frames, so a camera at a few fps in dim light never flickers black). With the setting off the
+front-end is never asked to open the host camera (and refuses to on its own, see the review
+fixes below); QEMU sends it `blocked` so the player says why
+the picture is black.
+
+**Channel.** Lines on a chardev socket (QEMU server, monitor port + 3000): `hello 1`,
+`start <w> <h>`, `stop`, `a <k>`, `blocked` one way; `f <k> <w> <h>`, `e <text>` the other.
+Frames go through a mapping with two 1280x720 BGRA halves (a half is reused only after its
+`a <k>`): on Windows a pagefile-backed named mapping (no disk writes), on Linux a file in
+`/dev/shm` that QEMU creates (O_EXCL, O_NOFOLLOW, 0600, removed at exit) and the front-end
+checks (owner, type, size). Both sides derive the name from the instance; nothing takes a path
+from the socket. Frames over the socket itself would be 110 MB/s of 4 KiB chardev reads.
+
+**Front-end (`openstacks/camera.py`).** A `CameraBridge` per player tab opens the host camera
+(Qt Multimedia: QCamera + QMediaCaptureSession + QVideoSink; Media Foundation on Windows,
+FFmpeg/V4L2 on Linux) only between `start` and `stop`, picks the smallest format covering the
+size at >= 29 fps, centre-crops to the guest's aspect, scales to exactly the requested size
+(any size works) and writes BGRA (3.8 ms per 720p frame on the GUI thread). Settings:
+`camera` (bool, default off) and `camera_device` (description, "" = system default; a missing
+chosen camera gives black and a message, never another camera). Settings dialog: Off / System
+default / each camera. Applied live through the microphone's qom-set worker, now generic: one
+worker per (instance, property), one monitor lock per instance. Player: a camera rail button
+(slashed / on / red dot), `● cam` on the tab, polled with the microphone every 1.5 s, at least
+2 s per session. The device is attached to every instance whose QEMU has it (not part of the
+`devices` list; existing configs list theirs explicitly), whatever the setting: no restart to
+toggle, a camera list that never changes under Android, as on BlueStacks.
+
+**Evidence** (`work/evidence/camera/`, C920 webcam, Windows camera access for desktop apps on,
+no prompt):
+- Android 13 and Pie64: `/dev/video0`, `bstcamera: Using IRQ 11`, `dumpsys media.camera` 2
+  devices; the Camera app shows the webcam, photos 1280x720 pulled (`a13_back_photo.jpg`,
+  `a13_front_photo.jpg`, `pie_*_photo.jpg`). Back camera mirrored (VFLIP 1), front not (the
+  app mirrors its own preview). About 15 fps: the C920's own rate in this light (same in a bare
+  Qt program); the guest got 2985 of the 2996 frames sent.
+- Indicator: `player_tab_streaming.png` (`Android13 ● cam`), `player_rail_streaming.png`
+  (red dot), both idle again after the app closed (`*_idle.png`).
+- Off: black preview, `stream on ... (camera off: black frames)` and no `host camera requested`
+  in the qemu log, the `blocked` message and no `opened` in the activity log (`*_off_black.png`,
+  `*_qemu_camera.log`); on/off mid-stream switches between the webcam and black.
+- `tools/cam_probe` (CamStress, camera API 1): both cameras x 3 sizes x 2 rounds, 12/12 opens
+  with pictures on Android 13 and Pie64; Android 7 (HAL1, plus 320x180) 8/8 at the webcam rate;
+  Android 11: Camera app preview works (CamStress is refused there by camera policy for its
+  root `android` identity). No panic in any dmesg or serial log.
+- Packaged Windows build: `--smoke` passes and lists the C920; the packaged app streamed into
+  Pie64's Camera app. Windows package +2.3 MB.
+- `qemu/tests/camera_qtest.py` (QEMU `-accel qtest`, the script is driver and front-end):
+  registers, protocol, YUYV bytes vs the Python reference, black frames, stall, hostile slots,
+  sizes and lines; 39/39 on Windows, 40/40 on the Linux build (WSL, incl. `/dev/shm` cleanup).
+  selftest runs it when the configured QEMU has bstcamera, plus the C converter test.
+
+**Linux.** Built and qtest-covered, not live-tested with a webcam (none in WSL). The Linux
+FFmpeg plugin links Qt6Quick/Qt6Qml, which the spec used to drop: the frozen app then had no
+backend at all ("No QtMultimedia backends found"); they are kept on Linux now (+41 MB
+unpacked, +16.6 MB gzipped), and the build machine's libpulse family is not bundled.
+
+**Review fixes (after 99f7db5).**
+- *Guest-ejectable devices (pre-existing, all of them).* `-machine pc` exposes PIIX4 ACPI PCI
+  hotplug, and a PCI device class is hot-pluggable by default, so guest root writing `1 << slot`
+  to port 0xae08 ejected and freed any OpenStacks device with its timers, BHs and threads still
+  live (bstcamera's black-frame timer then ran on freed memory: QEMU 0xC0000005 in the
+  reviewer's run). Every device in `qemu/hw/misc` (bstvmsg, bstpgaipc, bstaudio, hvmem,
+  vbox-vmmdev, bstcamera) now sets `dc->hotpluggable = false`; the eject is ignored (also
+  `device_del`). bstcamera has a real `exit` too (timers, chardev, watch, mapping, exit
+  notifier, /dev/shm file). Evidence `eject_before.txt` (99f7db5 build: every device's config
+  space reads ffffffff after the eject) / `eject_after.txt`, `eject_after_linux.txt` (ids stay;
+  the stock `pci-testdev` control is still ejected), `eject_poc_camera.txt`.
+- *A lost `stop` left the webcam on.* `cam_send` dropped lines when the socket was full and stop
+  was sent once (reviewer's PoC: 20000 STREAMON/OFF toggles ended on `start 320 240`). The wanted
+  state is now sent coalesced (20 ms: a toggle burst sends only the end state), again when the
+  socket becomes writable (G_IO_OUT watch), every 2 s while connected, and at once when a frame
+  arrives that is not wanted; the front-end ignores a repeated `start` of the same size and
+  reuses a half whose `a <k>` was lost after 1 s. PoC now: 115 lines instead of 7115, ends on
+  `stop` (`stoploss_poc.txt`).
+- *Log/front-end flood.* bstcamera's log lines are rate-limited (40 per 10 s, then a
+  "suppressed" count), `blocked` goes out at most every 5 s, front-end `e` text is printed with
+  control characters replaced. The PoC run leaves 40 `[bstcamera]` lines (was 6.1 MB of log).
+- *Frame mapping (Windows).* Created with an owner-only DACL (this user + SYSTEM) and a medium
+  mandatory label with no-read-up/no-write-up; an existing mapping of that name is a failure,
+  not reused. `lowil_probe.txt`: a low-integrity child of the same user could open the 99f7db5
+  mapping, now gets error 5. The front-end opens it with OpenFileMappingW (Python's
+  `mmap(tagname=)` would silently create a private one).
+- *Migration, stopped VM.* bstcamera is unmigratable (vmsd) and writes no guest memory and
+  raises no IRQ while the VM is stopped (qtest: `stop`, frame, nothing; `cont`, delivered).
+- *IRQ.* On the live guests slot 0x0d's INTx is IRQ 11 together with bstvmsg and bstpgaipc;
+  bstaudio sits on IRQ 10 with virtio-net and vboxguest (`irq_a13.txt`, /sys/bus/pci irq
+  files; Pie64 the same). Streaming raised IRQ 11 from 5686 to 13009 in 15 s with no new dmesg
+  lines from the bstvmsg/bstpgaipc ISRs; the `bstaudio_isr Unknown cmd = 0` lines in dmesg come
+  from IRQ 10 traffic (the old BACKLOG item), not from the camera.
+- *Front-end enforces Off too.* A `start` is honoured only after `hello 1` and only while the
+  setting is on; switching it off closes the webcam in the front-end at once (click at
+  09:22:52.03, "closed" logged 09:22:52, before QEMU's stop), the bridge connects only while the
+  instance runs, a reopen releases the old QCamera synchronously (shiboken6.delete), and the
+  indicator also shows while the webcam is open locally. "Setting not applied" is not shown for
+  Off on a QEMU without the device.
+- *Packaging checks.* `--smoke` now proves a backend loads (`QMediaFormat` decodable formats:
+  10 on Windows, 11 on frozen Linux; 0 without a backend); `build_linux.sh` fails when the FFmpeg
+  plugin has a dependency that is neither bundled nor on the system (`linux_plugin_ldd_check.txt`:
+  passes, and fails on a bundle without libQt6Quick).
+- selftest: a fake-QEMU test of the bridge (no camera before `hello` or with the setting off,
+  stop/disconnect/Off close it, the same `start` does not reopen), the mapping is never
+  created by the front-end; the C converter test SKIPs on a compile error. camera_qtest has 47
+  checks on Windows (48 on Linux): plus eject, coalescing, resend, VM stopped, error-line flood.
+
+**Second review (Lows).** A failed open (camera not connected, mapping missing) is retried
+when the camera list changes (QMediaDevices.videoInputsChanged) or the setting changes, not on
+QEMU's 2 s resends, and reported once; a camera error closes the QCamera and the indicator
+shows only while the webcam is really open (not for a wanted-but-failed stream). Live: a stream
+with the chosen camera "Missing Cam" gave black and one message, picking the C920 in the
+settings dialog (UI automation) opened it at once and the preview appeared, no restart
+(`l3_*`). The mapping name now carries a per-launch nonce (`...-<16 hex>`), QEMU announces it
+in `hello 1 <name>`, the front-end opens only names of its own instance with that shape (stale
+Linux files of killed QEMUs are removed at launch). After a partial socket write QEMU starts
+the next line with `
+`. `--smoke`'s backend check is meaningful for packaged builds (one
+backend bundled); Qt has no public "active backend" name.
+
+**Linux CI: libva.** PySide6 6.12.1 (CI installs the newest; 6.12.0 did not) links
+libva.so.2/libva-drm.so.2 into Qt6Multimedia itself, so without libva on the machine even
+`import PySide6.QtMultimedia` fails. The Ubuntu runner has no libva, PyInstaller could not
+resolve it and build_linux.sh's check stopped the build (PR #31's first run). Now CI installs
+`libva2 libva-drm2` and PyInstaller bundles both (the AppImage excludelist leaves libva to the
+app; the VA drivers stay system-side, used only for hardware decoding). build_linux.sh walks the
+whole Qt Multimedia closure (plugin, Qt6Multimedia, the Python module and what they pull from the
+bundle) and fails on any library that is neither bundled nor on the AppImage excludelist or
+libpulse. Checked in WSL (Ubuntu 22.04 like the runner, no system libva): the check passes with
+libva bundled and fails without it, and the frozen app loads the FFmpeg backend (11 decodable
+formats). Elsewhere in the bundle (not camera): the Wayland client libs are left as they were;
+the bundled libgbm.so.1 (on the excludelist) is removed since the GLX-abort fix below.
+
+**Linux crash: front-end abort, then QEMU SIGBUS (Fedora 45, 0.4.1-dev.36a036e).** The PR #32
+AppImage on a Fedora 45 KDE laptop (Ryzen 6900HS, USB2.0 HD UVC webcam): opening the camera
+(GrapheneOS Camera, Android11) killed the front-end (SIGABRT) and about 20 s later QEMU
+(SIGBUS), twice. From the cores (gdb on the laptop against the extracted AppImage):
+- Front-end: main thread, `CameraBridge._on_frame` -> `QVideoFrame::toImage()` ->
+  `qImageFromVideoFrame` -> `qEnsureThreadLocalRhi(OpenGL)` ->
+  `QRhiGles2InitParams::newFallbackSurface` -> `QOpenGLContext::create()` -> the xcb GLX
+  integration -> `qFatal("Could not initialize GLX")` (journal: `qglx_findConfig: Failed to
+  finding matching FBConfig`, then that line). Even a CPU (YUYV) frame gets a per-thread QRhi in
+  Qt 6.12; the GL branch is taken when the QPA has the OpenGL capability and
+  `Qt::AA_ForceRasterWidgets` is off (disassembly of `qEnsureThreadLocalRhi`), and a failing GLX
+  context create is fatal, not an error. GLX had no configs because Mesa never loaded: the
+  bundle's `_internal/libstdc++.so.6` (Ubuntu 22.04, up to GLIBCXX_3.4.30) shadowed Fedora's,
+  and Fedora 45's `libgallium` -> `libSPIRV-Tools.so` needs GLIBCXX_3.4.32
+  (`LD_PRELOAD=<bundled libstdc++> python3 -c 'ctypes.CDLL("libGLX_mesa.so.0")'` fails with
+  exactly that; libexpat/libzstd from the bundle are harmless). The core has no
+  libGLX_mesa/libgallium mapped. QEMU loaded Mesa fine: it sees the system's libraries
+  (run_player restores the original LD_LIBRARY_PATH for the QEMU it starts), and
+  libost_renderer.so NEEDs the system libstdc++; only libshadertranslator.so uses the bundled
+  libc++. The rest of the UI never makes a GL context, so only the camera hit it.
+- QEMU: thread `grx_thread` -> `ost_renderer_drop_window` -> ... `EglWindowSurface` dtor,
+  SIGBUS BUS_ADRERR with si_addr == pc, inside the r-x mapping of `libost_renderer.so`, whose
+  path the core lists as `/OpenStacks/qemu/libost_renderer.so`: the `/tmp/.mount_*` it ran from
+  was gone. The AppImage runtime unmounts its squashfs when its child (the front-end) exits;
+  QEMU outlives the front-end by design (a restarted front-end adopts it), but under an AppImage
+  any code page it has not touched yet then faults in from a dead FUSE mount: here when the
+  display window, destroyed by X with its dead embedder, was dropped/recreated (reproduced
+  live, below: it needs no restart of the front-end). The camera mapping (`/dev/shm/openstacks-cam-*`, 0x709000 bytes, mapped in both cores)
+  was not involved.
+
+Fixes: (1) build_linux.sh removes from `_internal` every library its own "left to the system"
+list names that PyInstaller copied anyway (CI, PR #31 run 47393763682: libstdc++, libgbm,
+libX11, libX11-xcb, libasound, fontconfig, freetype, harfbuzz, com_err, expat, libgcc_s,
+gpg-error, uuid, libz, fribidi; the WSL build lacks libgbm/libasound); the bundled fontconfig was also what printed
+`Fontconfig error: ... invalid attribute 'xsi:nil'` on Fedora. (2) camera.py sets
+`AA_ForceRasterWidgets` (not on Windows; manager.run_app before the QApplication exists, the
+camera open only as a fallback for other entry points), so `toImage()` never makes a
+GL context (it falls through to a CPU conversion; the app has no GL widgets); a conversion that
+raises is caught, 5 in a row close the camera with a message and QEMU's black frames take over.
+(3) The AppImage's AppRun no longer `exec`s the front-end: it runs it, then stays until every
+QEMU started from its mount has exited (stderr: "waiting for N running instance(s) started
+from this AppImage"; one `find /proc/[0-9]*/exe -maxdepth 0 -lname <qemu>` every 5 s), so the
+mount
+outlives a front-end crash and the restarted front-end really can adopt the QEMU. Live on the
+laptop: without it, a SIGKILLed front-end left QEMU stranded (`/proc/<pid>/exe` =
+`/OpenStacks/qemu/qemu-system-x86_64`) and it SIGBUSed by itself 10 s later, in
+`libost_renderer.so` while recreating the display window X had destroyed with its embedder (so
+QEMU cannot police this itself: any watchdog would run unpaged code from the dead mount, and
+PR_SET_PDEATHSIG is tied to the QThread that spawns QEMU). With it, the same kill left QEMU
+running, it recreated its window, a relaunched front-end adopted it and the camera streamed
+again. Cost of the wait, measured on the laptop (523 processes): the first version (a
+`readlink` per /proc entry every 2 s) used 16.6 s CPU per minute (28% of a core); `find
+/proc -mindepth 2 -maxdepth 2 -name exe` every 5 s 0.59 s per minute (the waiting AppRun,
+from /proc/<pid>/stat); the `/proc/[0-9]*/exe` glob form is 3x cheaper again (8 ms per pass,
+about 0.2%). `trap ':' INT HUP TERM` keeps a terminal's Ctrl+C from ending the wait (':' not
+'', so the front-end still gets the signals). Ctrl+C does not unmount either: the runtime's
+FUSE process puts itself in its own process group (pgid = its pid, AppRun/front-end are in
+the AppImage's), so SIGINT to the terminal's foreground group (simulated with `kill -INT --
+-<pgid>`, twice) left AppRun, the FUSE process, the mount and QEMU running. Still not covered:
+killing the runtime's FUSE process itself (or logging out, which ends the session's
+processes); BACKLOG has the on-disk QEMU copy that would cover that. (4) qemu_engine: a QEMU
+whose executable's path does not exist in its own root (`/proc/<pid>/root` + the
+`/proc/<pid>/exe` link; not "(deleted)"; checked in a thread with a 1 s limit so a hung
+FUSE/NFS mount cannot hang the GUI, no answer = not stranded) is stranded (AppImages from
+before (3)). `pid()` only leaves it out (the instance shows as stopped, nothing is adopted);
+`start()` reaps it explicitly (it still holds the instance's ports) with SIGKILL and a launch
+note in the qemu log. No `quit` over the monitor first: a clean shutdown would run teardown
+code QEMU never ran from the dead mount, most likely SIGBUS half-way (a core and the desktop's
+crash dialog), and end the same way; what QEMU already wrote is in the host page cache.
+Stopping an instance now also removes its
+`/dev/shm` frame files: on Linux gr_render leaves through `_exit` (`gx_fast_exit`, registered
+after QEMU's atexit) so bstcamera's own unlink never ran on a normal quit; they used to stay
+until the next launch. (5) SIGBUS hardening of the frame file although it was not the cause: QEMU reserves
+it with `posix_fallocate` instead of a sparse ftruncate (Fedora's /dev/shm has `usrquota`; a
+hole in a full tmpfs is SIGBUS for the writer), keeps the fd and fstat-checks the size before
+each frame (shrunk: "no host frames", black); a sparse file from an adopted pre-fix QEMU gets
+its pages reserved by the front-end (`posix_fallocate`, it opens O_RDWR), refused only when
+that fails ("cannot reserve the 7 MB frame file (...; is /dev/shm full?)"). qtest: two new Linux checks (allocated; truncated under QEMU -> alive, logged).
+Selftest: the bridge test now feeds frames (one written + announced; failing conversions close
+the camera with a message), Linux: sparse file refused, allocated accepted, `_stranded` false.
+
+Verified on the laptop (AppImage from WSL, same Android11 instance, GrapheneOS Camera): Qt logs
+`ensureRhi: No RHI backend. Using CPU conversion.`, live preview, 29.5 fps at 1.4 ms per frame
+(640x480 YUYV), no Fontconfig errors, no cores; the front-end-kill/adopt sequence above. Windows:
+Android13 + C920 preview (1280x720 NV12), selftest, camera qtest. Evidence (shows the rooms,
+local only): `work/evidence/camera_linux/`. Review round (AppRun wait/trap, explicit reap,
+attribute at startup, front-end fallocate): laptop preview again (27.6 fps), front-end SIGKILL
+-> AppRun printed the waiting line, QEMU recreated its window and kept running, Ctrl+C as above.
+Meanwhile the laptop's owner ran the old 0.4.1-dev.36a036e AppImage: it aborted the same way
+(13:23:36, its QEMU SIGBUS 13:23:57), and twice more after adopting the test build's QEMU
+and opening the camera, which that QEMU survived each time (the new AppRun kept its mount).
+
+Build fix found on the way: renderer/build_gfxstream.sh checked each gfxstream patch with
+`git apply --check` / `--reverse --check`; once 0006+ are applied, 0005 does neither, so a
+second build on the same tree stopped ("neither applies nor is applied"). The series is now
+recorded by a stamp (`.git/ost-patches`: pinned commit + sha256 of the CR-stripped series); a
+different series resets the tree to the pin and applies it all. Checked in WSL: fresh tree
+applies 0001-0011, a second run applies nothing and builds.
+
+Rotation report (portrait instance: the picture turns with the display): ours, not the
+GrapheneOS app's. Confirmed on the laptop (`user_rotation=1`: the scene shows 90 degrees off).
+Camera apps rotate the preview by sensor orientation minus display rotation, assuming the
+sensor turned with the device; a webcam doesn't, and our HAL props say orientation 0.
+HD-Player compensates on the host (crop-rotate path, 4.x); we don't yet (BACKLOG).
+
+**Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
+frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a
+faked Application context like tools/mic_probe (null op package name otherwise). The Camera app
+remembers the last facing; its `CAMERA_FACING` intent extra is ignored.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

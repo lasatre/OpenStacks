@@ -15,7 +15,7 @@ paravirtual devices, and passthrough takes the device away from the host.
 |---|---|---|
 | speaker | `bstaudio` PCI device, playback ring | done (`bst_audio.c` -> QEMU audiodev) |
 | microphone | `bstaudio` capture ring (ops 8/0xa/0xb/0xc, event 13, `+0x1000` ring) | capture starts, but **delivers silence** (`bst_audio.c` "no capture source yet") |
-| camera | BlueStacks camera HAL; HD-Player captures with Qt Multimedia (`QCamera`, `QMediaCaptureSession`, "Multiple cameras detected") | none |
+| camera | `bstcamera` PCI device 1002:B574 -> V4L2 `/dev/video0`, per-image camera HAL; HD-Player captures with Qt Multimedia | done (NOTES 10ad): `bst_camera.c` + `camera.py`, per-instance Camera setting (off by default), indicator |
 | keyboard / mouse / touch | `bstinput` over bstvmsg (`inpOnReceive` types 0 kbd, 1 IME, 2 touch, 5 multi-touch) | done |
 | gamepad (as a gamepad) | `bstinput` type 3 "gamepad"; gcall 0x401 `SetGamepadState` | done (NOTES 10ac): pads reach Android as `BlueStacks Virtual Gamepad` devices, or drive game controls, per instance setting |
 | files / storage | vboxsf.ko (VirtualBox shared folders); gcall 0x3f5 `ImportFiles` / 0x3f6 `ExportFiles` | shared folder at `/mnt/windows/BstSharedFolder` (vmmdev VBoxSharedFolders service); Import/Export through it, adb as the fallback (NOTES 10ab) |
@@ -84,6 +84,18 @@ original plan text follows.
    "USB passthrough" (QEMU `qemu-xhci` + `usb-host`, libusb on Linux, UsbDk on Windows).
 
 ### 4. Camera
+**Landed (branch peripherals-camera, NOTES 10ad, spec `docs/re/camera_spec.md`):** both items.
+The transport is BlueStacks' own PCI device (not bstvmsg): `bst_camera.c` implements its
+registers, frame slots and INTx; the front-end captures with Qt Multimedia only while an app
+streams and the Camera setting is on (Off / system default / a chosen camera, applied live),
+scales to any size the guest asks for, and hands BGRA frames to QEMU through a shared mapping
+plus a socket line; QEMU converts to YUYV. With the setting off apps get a black picture (a
+refused stream wedges the camera3 HAL). Player indicator as for the microphone. Verified with
+a real webcam on Android 13 and 9 (Camera app preview and photos, back/front mirroring, on/off
+mid-stream, repeated opens at three sizes), Android 7 and 11 opens; a qtest-based device test
+runs on Windows and Linux. Not verified: Linux capture with a real webcam. The original plan
+text follows.
+
 1. **Reverse** the camera path: the guest HAL, its transport (a bstvmsg service, a PCI
    device or shared memory), and the frame format, from HD-Player's `QCamera` use and the
    image's camera HAL.
@@ -108,7 +120,7 @@ original plan text follows.
 | gamepad passthrough | medium: RE type 3 + 0x401, SDL2 reuse | controls channel |
 | shared folder (vboxsf HGCM) | medium-large: HGCM protocol in vmmdev | none |
 | import/export gcalls | small | gcal queue (done) |
-| camera | large: RE the transport + video path | none |
+| camera | medium (done): a small PCI device + Qt Multimedia capture | none |
 | USB passthrough | large and optional | guest kernel support |
 
 Every step gets a headless check where possible (QEMU unit-level: ring contents and counters

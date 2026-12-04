@@ -16,7 +16,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TREE = os.path.normpath(os.path.join(HERE, "..", "deps", "qemu-11.1.0"))
 
-SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "hvmem.c", "vmmdev.c",
+SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h",
+           "hvmem.c", "vmmdev.c",
            "vmmdev_shfl.c.inc", "vmmdev_shfl_host.c.inc",
            "gr_render.c", "gr_render.h", "gr_display_x11.c.inc"]
 
@@ -62,6 +63,15 @@ config VMMDEV
     default y if PCI_DEVICES
     depends on PCI
 """
+
+BST_CAMERA_KCONFIG = """
+config BST_CAMERA
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+"""
+
+BST_CAMERA_MESON = "system_ss.add(when: 'CONFIG_BST_CAMERA', if_true: files('bst_camera.c'))\n"
 
 VMMDEV_MESON_ONLY = "system_ss.add(when: 'CONFIG_VMMDEV', if_true: files('vmmdev.c'))\n"
 
@@ -119,6 +129,23 @@ def main() -> int:
         print("patched hw/misc/meson.build (gr_render.c line)")
     else:
         print("hw/misc/meson.build already has gr_render.c")
+
+    # bstcamera (NOTES 10ad): its own Kconfig symbol, appended to trees patched before it
+    # existed (idempotent)
+    with open(kconfig_path, "r", encoding="utf-8") as f:
+        kconfig = f.read()
+    if "config BST_CAMERA" not in kconfig:
+        with open(kconfig_path, "a", encoding="utf-8") as f:
+            f.write(BST_CAMERA_KCONFIG)
+        print("patched hw/misc/Kconfig (BST_CAMERA block)")
+    with open(meson_path, "r", encoding="utf-8") as f:
+        meson = f.read()
+    if "bst_camera.c" not in meson:
+        with open(meson_path, "a", encoding="utf-8") as f:
+            f.write(BST_CAMERA_MESON)
+        print("patched hw/misc/meson.build (bst_camera.c line)")
+    else:
+        print("hw/misc/meson.build already has bst_camera.c")
 
     # Windows without Developer Mode cannot create the qemu-bundle symlinks
     # that meson's post-configure script makes; they are not needed to run

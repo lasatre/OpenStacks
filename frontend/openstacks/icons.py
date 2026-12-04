@@ -130,6 +130,24 @@ def _draw(name: str, p: QPainter) -> None:
             p.setBrush(QColor(224, 44, 44))
             p.drawEllipse(QRectF(15, 3, 6, 6))
             p.restore()
+    elif name in ("cam", "cam_off", "cam_live"):  # camera (slashed = off, red dot = in use)
+        p.drawRoundedRect(QRectF(3, 7, 13, 10), 2, 2)
+        path = QPainterPath()
+        path.moveTo(16, 10.5)
+        path.lineTo(21, 8)
+        path.lineTo(21, 16)
+        path.lineTo(16, 13.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        if name == "cam_off":
+            p.drawLine(QPointF(4, 4.5), QPointF(20, 19.5))
+        elif name == "cam_live":
+            from PySide6.QtGui import QColor
+            p.save()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(224, 44, 44))
+            p.drawEllipse(QRectF(15, 1.5, 6, 6))
+            p.restore()
     else:                                   # unknown: a dot
         p.drawEllipse(QRectF(10, 10, 4, 4))
 

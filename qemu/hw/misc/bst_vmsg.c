@@ -378,7 +378,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             }
         }
         stl_le_p(out + 0, 0);
-        if (buf_len + 8 <= c->out_size) {
+        if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
             stl_le_p(out + buf_len, 0);
             stl_le_p(out + buf_len + 4, 0);
         }
@@ -428,7 +428,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         fflush(stderr);
         g_string_free(line, TRUE);
         stl_le_p(out + 0, 0);
-        if (buf_len + 8 <= c->out_size) {
+        if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
             stl_le_p(out + buf_len, 0);
             stl_le_p(out + buf_len + 4, 0);
         }
@@ -440,7 +440,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         stl_le_p(out + buf_len + 4, 0);
         fprintf(stderr, "[bstvmsg] served GetProps respLen=%u -> hoff 0x%x\n",
                 resp_len, c->host_off);
-    } else if (buf_len != 0 && buf_len + 8 <= c->out_size) {
+    } else if (buf_len != 0 && c->out_size >= 8 && buf_len <= c->out_size - 8) {
         stl_le_p(out + buf_len, 0);
         stl_le_p(out + buf_len + 4, 0xffffffffu);
         fprintf(stderr, "[bstvmsg] rejected method=%u -> result=-1\n", method);
@@ -485,10 +485,12 @@ static void bst_vmsg_push_kick(BstVmsgState *s)
     uint8_t *dst = s->shm + s->conn[cid].host_off;
     memset(dst, 0, 0x100);
     memcpy(dst, s->pushq[k], s->pushlen[k]);
-    bst_vmsg_gp_flush(s);               /* the pop made room: retry gamepad messages that were full-dropped */
     stl_le_p(s->shm + VMSG_SHM_IRQ_PENDING, (uint32_t)cid);
     s->push_busy = true;
     s->irq_busy = true;
+    /* the pop made room: retry gamepad messages that were full-dropped (after the channel is
+     * marked busy, so nothing in the flush can pop a second message into dst) */
+    bst_vmsg_gp_flush(s);
     s->pushes++;
     if (s->pushes <= 20 || (s->pushes & 0xff) == 0) {
         fprintf(stderr, "[bstvmsg] push #%u cid=%d type=%u x=%u y=%u (q=%u)\n",
@@ -503,7 +505,8 @@ static void bst_vmsg_push_kick(BstVmsgState *s)
  * create/destroy never reorder against it); `limit` caps the queue depth. Returns false
  * when the message was dropped because the queue is full. */
 static bool bst_vmsg_enqueue_raw(BstVmsgState *s, const uint8_t *msg, uint32_t len,
-                                 bool is_move, uint32_t axis_tag, unsigned limit)
+                                 bool is_move, uint32_t axis_tag, unsigned limit,
+                                 bool count_drop)
 {
     if (axis_tag) {
         for (unsigned i = s->qt; i != s->qh; i--) {
@@ -525,7 +528,7 @@ static bool bst_vmsg_enqueue_raw(BstVmsgState *s, const uint8_t *msg, uint32_t l
         memcpy(s->pushq[k], msg, len);
         s->pushlen[k] = len;
     } else if (s->qt - s->qh >= limit) {
-        if ((s->drops++ & 0x3f) == 0) {
+        if (count_drop && (s->drops++ & 0x3f) == 0) {
             fprintf(stderr, "[bstvmsg] push queue full (limit %u): drops=%u\n", limit, s->drops);
         }
         return false;
@@ -542,7 +545,7 @@ static bool bst_vmsg_enqueue_raw(BstVmsgState *s, const uint8_t *msg, uint32_t l
 static void bst_vmsg_push(BstVmsgState *s, const uint8_t *msg, uint32_t len,
                           bool is_move)
 {
-    bst_vmsg_enqueue_raw(s, msg, len, is_move, 0, VMSG_PUSH_SLOTS);
+    bst_vmsg_enqueue_raw(s, msg, len, is_move, 0, VMSG_PUSH_SLOTS, true);
     bst_vmsg_push_kick(s);
 }
 
@@ -599,7 +602,8 @@ static bool bst_vmsg_gp_put(BstVmsgState *s, uint32_t kind, uint32_t code,
     stl_le_p(m + 16, slot);
     return bst_vmsg_enqueue_raw(s, m, sizeof(m), false,
                                 axis ? (0x80000000u | slot << 16 | (code & 0xffff)) : 0,
-                                axis ? VMSG_PUSH_AXIS_LIMIT : VMSG_PUSH_SLOTS);
+                                axis ? VMSG_PUSH_AXIS_LIMIT : VMSG_PUSH_SLOTS,
+                                false);     /* a flush retry, not a new drop */
 }
 
 /* drop queued gamepad messages: a create or an update meant for a guest that is gone */
@@ -727,10 +731,23 @@ static void bst_vmsg_gp_line(BstVmsgState *s, const char *l)
         if (value) {
             s->gp_want |= 1u << slot;
         } else {
+            /* the next pad on this slot must not inherit stale values: zero them (a live
+             * device gets its releases from the flush before the destroy) */
             s->gp_want &= ~(1u << slot);
+            memset(s->gp_val[slot], 0, sizeof(s->gp_val[slot]));
+            s->gp_dirty[slot] = 0;
+            for (v = 0; v < VMSG_GP_VALS; v++) {
+                if (s->gp_sent[slot][v]) {
+                    s->gp_dirty[slot] |= 1u << v;
+                }
+            }
         }
     } else if ((kind == VMSG_GP_KEY || kind == VMSG_GP_ABS) && code >= 0 &&
-               (s->gp_live >> slot & 1) && (v = bst_vmsg_gp_idx(kind, code)) >= 0) {
+               ((s->gp_want | s->gp_live) >> slot & 1) &&
+               (v = bst_vmsg_gp_idx(kind, code)) >= 0) {
+        /* also while the device is not created yet (the settle delay after inp attaches,
+         * or detached): a release in that window must not be lost, or the value would be
+         * replayed on creation */
         int lo = -32768, hi = 32767;
 
         if (kind == VMSG_GP_KEY) {

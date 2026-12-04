@@ -1308,7 +1308,17 @@ disconnect and reconnect, `cont`): one device, nothing stuck, dmesg one create p
 (3) Hat updates are never merged. (4) hcall 22 is copied once from the shared window before it
 is validated; the package is limited to 150 bytes so the `N` line fits. (5) The settle timer
 uses the VM clock. (6) A detach in native mode lets an unslotted (fifth) pad take the slot.
-(7) The test hook's `setting` command no longer writes instances.conf.
+(8) Third round: values for a slot that is wanted but not yet created (the settle delay) are
+kept, and a slot going unwanted zeroes its values, so a release in that window is not replayed
+and the next pad on the slot starts at rest (checked: a pad destroyed with A and X held, a new
+one on the same slot shows nothing held; an inp re-attach with a held button is reasoned from
+this, not triggered). The flush in push_kick runs after the channel is marked busy, and
+flush retries no longer count as drops. **Pre-existing fix:** in `bst_vmsg_process_request`
+the reply-window guards `buf_len + 8 <= out_size` (hcalls 22, 44 and the generic reject) used a
+guest-controlled u32 that wraps for values >= 0xfffffff8, which let `out + buf_len` write about
+4 GiB past the window; they are now `buf_len <= out_size - 8`. No other `x + k <= size` guard
+with a guest operand exists in the file (the payload dump and hcall 22 bounds use capped or
+host-side values). (7) The test hook's `setting` command no longer writes instances.conf.
 
 **Gotchas.** Android 13's framework renames the device for apps: `InputDevice.getName()` is
 `Synaptics-<id>` (the literal `Synaptics` is in `framework.jar`, classes3.dex), while the kernel,

@@ -32,7 +32,10 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import expr, imgd, keys
 from .bscfg import ControlsFile, Scheme, control_type
 from .channel import InputChannel
+from . import gamepad
 from .gamepad import Gamepads
+from . import padnative
+from .padnative import NativePads
 
 ABS_MAX = 32767
 TICK_MS = 16                         # HD-Player's tick (§3.0)
@@ -49,6 +52,7 @@ class Engine(QObject):
     status = Signal(str)
     text = Signal(str)               # Script `text`: the player types it through adb
     changed = Signal()               # controls loaded / aim mode toggled (overlay redraw)
+    routing = Signal(str)            # where the gamepads go now (padnative.describe)
 
     def __init__(self, port: int, parent=None):
         super().__init__(parent)
@@ -57,6 +61,17 @@ class Engine(QObject):
         self.ch.connected.connect(self._on_connected)
         self.ch.disconnected.connect(self.release_all)
         self.pads = Gamepads()
+        # gamepads as real Android controllers (padnative.py): routing is exclusive, the
+        # pads drive either the game controls or a "BlueStacks Virtual Gamepad" in the guest
+        self.gamepad_setting = padnative.GAMEPAD_AUTO
+        self.app_native: dict[str, bool] = {}    # package -> enableNativeGamePad (hcall 22, N lines)
+        self.native = False                      # current routing: pads go to Android
+        self._owns = False                       # this engine's tab owns the pads (gamepad.claim)
+        self.native_pads = NativePads(self.ch.send)
+        self._routing_text = ""
+        self.pads.on_attach = self._pad_attached
+        self.ch.disconnected.connect(self.native_pads.forget)   # QEMU destroyed every device
+        self.pads.on_detach = self._pad_detached
         self.cfg: Optional[ControlsFile] = None
         self.scheme: Optional[Scheme] = None
         self.controls: list = []
@@ -94,11 +109,15 @@ class Engine(QObject):
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
+        if gamepad.owner() is None:
+            gamepad.claim(self)                  # the first tab; the player window moves it
         self.ch.start()
         self._timer.start()
 
     def stop(self) -> None:
         self.release_all()
+        self.native_pads.detach_all()
+        gamepad.release(self)
         self.ch.flush()
         self._timer.stop()
         self.ch.stop()
@@ -144,6 +163,7 @@ class Engine(QObject):
         self.send_images()
         self.refresh_enabled()
         self.update_capture()
+        self.update_route()
         self.changed.emit()
 
     def set_enabled(self, on: bool) -> None:
@@ -151,7 +171,89 @@ class Engine(QObject):
             self.enabled = on
             self.release_all()
             self.update_capture()
+            self.update_route()
             self.changed.emit()
+
+    # ------------------------------------------------------------------ gamepad routing
+    def scheme_uses_pad(self) -> bool:
+        return self.enabled and padnative.has_gamepad_bindings(self.controls)
+
+    def update_route(self) -> None:
+        """Decide where the pads go (padnative.decide) and switch if that changed. Called
+        when the foreground app, the loaded scheme, the setting or an N line changes."""
+        want = padnative.decide(self.gamepad_setting, self.app_native.get(self.package, False),
+                                self.scheme_uses_pad())
+        if want != self.native:
+            self.native = want
+            if want:
+                # the controls must not keep a pad key or stick held that we stop reporting
+                for name in [n for n in self.held if n.startswith("Gamepad")]:
+                    self.dispatch(name, False)
+                for st in ("LeftStick", "RightStick"):
+                    for c in list(self.controls):
+                        if c.active:
+                            c.on_stick(st, 0.0, 0.0)
+                self.pads.reset_state()
+                self._attach_native()
+            else:
+                self.native_pads.detach_all()
+                self.ch.flush()
+        self._announce()
+
+    def _sync_owner(self) -> None:
+        """Pads belong to one tab (gamepad.claim). Losing them zeroes/destroys our native slots
+        and releases the pad keys the controls hold; gaining them starts from a clean state."""
+        if gamepad.owner() is None:
+            gamepad.claim(self)
+        mine = gamepad.owns(self)
+        if mine == self._owns:
+            return
+        self._owns = mine
+        if mine:
+            self.pads.reset_state()
+            self._attach_native()
+        else:
+            for name in [n for n in self.held if n.startswith("Gamepad")]:
+                self.dispatch(name, False)
+            for st in ("LeftStick", "RightStick"):
+                for c in list(self.controls):
+                    if c.active:
+                        c.on_stick(st, 0.0, 0.0)
+            self.native_pads.detach_all()
+            self.ch.flush()
+        self._announce()
+
+    def _attach_native(self) -> None:
+        if self.native and self._owns and self.ch.is_open:
+            for iid in self.pads.pad_ids():
+                self.native_pads.attach(iid)
+            self.ch.flush()
+
+    def _pad_attached(self, iid: int, name: str) -> None:
+        if self.native and self._owns and self.ch.is_open:
+            self.native_pads.attach(iid)
+            self.ch.flush()
+        self.status.emit(f"gamepad connected: {name} (to "
+                         + ("Android" if self.native else "game controls") + ")")
+        self._announce()
+
+    def _pad_detached(self, iid: int) -> None:
+        self.native_pads.detach(iid)
+        self._attach_native()            # a pad that had no slot (a fifth) may take the freed one
+        self.ch.flush()
+        self.status.emit("gamepad disconnected")
+        self._announce()
+
+    def _announce(self) -> None:
+        text = self.routing_text()
+        if text != self._routing_text:
+            self._routing_text = text
+            self.routing.emit(text)
+
+    def routing_text(self) -> str:
+        if not self._owns:
+            return "Gamepad: another tab has the controller"
+        return padnative.describe(self.gamepad_setting, self.native, len(self.pads.pad_ids()))
 
     # ------------------------------------------------------------------ conditions (§3.18)
     def lookup(self, name: str):
@@ -260,6 +362,8 @@ class Engine(QObject):
         self.send_images()
         self.refresh_enabled()
         self.update_capture()
+        self.native_pads.forget()        # QEMU forgot the devices when the last channel closed
+        self._attach_native()
 
     # ------------------------------------------------------------------ touches
     def touch_down(self, x: float, y: float) -> int:
@@ -431,6 +535,11 @@ class Engine(QObject):
             elif kind == "O":
                 self.orient = int(p[1]) & 3
                 self.changed.emit()
+            elif kind == "P":                    # the guest (re)created a pad's device
+                self.native_pads.resync(int(p[1]))
+            elif kind == "N":                    # hcall 22: enableNativeGamePad of an app
+                self.app_native[p[2]] = p[1] == "1"
+                self.update_route()
             elif kind == "I" and p[1] == "r":    # the renderer (re)started: resend
                 self.send_images()
                 self.refresh_enabled()
@@ -445,7 +554,18 @@ class Engine(QObject):
 
     def _tick(self) -> None:
         t = now()
-        if self.enabled and self._focused:
+        self._sync_owner()
+        if not self._owns:
+            self.pads.pump()             # hot-plug is still noticed
+        elif self.native:
+            # pads -> Android: independent of window focus (like HD-Player's poll thread)
+            self.pads.pump()
+            if self.ch.is_open:
+                for iid in self.pads.pad_ids():
+                    raw = self.pads.raw(iid)
+                    if raw:
+                        self.native_pads.update(iid, *raw)
+        elif self.enabled and self._focused:
             for ev in self.pads.poll():
                 if ev[0] == "button":
                     self.dispatch(ev[1], ev[2])
@@ -453,6 +573,8 @@ class Engine(QObject):
                     for c in list(self.controls):
                         if c.active:
                             c.on_stick(ev[1], ev[2], ev[3])
+        else:
+            self.pads.pump()             # hot-plug is still noticed
         for c in list(self.controls):
             if c.active:
                 c.tick(t)

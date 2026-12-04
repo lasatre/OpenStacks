@@ -166,6 +166,7 @@ class Instance:
     microphone: bool = False           # let the guest record from the host microphone
     shared_folder: str = ""            # host folder at /mnt/windows/BstSharedFolder ("" = off)
     shared_folder_ro: bool = False     # the guest may only read the shared folder
+    gamepad: str = "auto"              # where gamepads go: auto | controls (game controls) | android
     notifications: bool = True         # show Android notifications on the desktop
     image: str = "Pie64"               # engine image: Pie64 (Android 9), Rvc64 (11), Nougat*
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)

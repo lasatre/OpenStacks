@@ -231,6 +231,7 @@ class PlayerPane(QWidget):
 
     statusChanged = Signal(str)
     micChanged = Signal(bool, bool)       # (microphone enabled, guest is recording)
+    gamepadChanged = Signal()             # where the gamepads go changed (rail tooltip)
     _micResult = Signal(object)           # poll thread -> GUI thread (dict or None)
     _micFailed = Signal(str)              # set-microphone worker -> GUI thread
 
@@ -307,6 +308,8 @@ class PlayerPane(QWidget):
                 download=lambda: self.store.global_settings.controls_download)
             self.controls.status.connect(self.flash)
             self.controls.editor_requested.connect(self.open_controls_editor)
+            self.controls.gamepad_chosen.connect(self._gamepad_chosen)
+            self.controls.engine.routing.connect(lambda _t: self.gamepadChanged.emit())
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
@@ -645,6 +648,20 @@ class PlayerPane(QWidget):
             self.flash("game controls need the native display (display=native)")
             return
         self.controls.menu(self).exec(QCursor.pos())
+
+    def _gamepad_chosen(self, mode: str) -> None:
+        """The game-controls menu picked Auto / Game controls / Android: keep it per instance."""
+        self.inst.gamepad = mode
+        self.store.update(self.inst)
+        self.apply_gamepad()
+
+    def apply_gamepad(self) -> None:
+        if self.controls is not None:
+            self.controls.apply_gamepad()
+            self.gamepadChanged.emit()
+
+    def gamepad_text(self) -> str:
+        return self.controls.engine.routing_text() if self.controls is not None else ""
 
     def open_controls_editor(self) -> None:
         if self.controls is None:
@@ -1113,6 +1130,14 @@ class PlayerWindow(QMainWindow):
         pane.apply_microphone()
         pane.flash("microphone " + ("on" if pane.inst.microphone else "off"))
 
+    def _show_gamepad(self) -> None:
+        """The game-controls button's tooltip carries where the gamepads go right now."""
+        pane = self.current_pane()
+        act = self._rail_buttons["keymap"].defaultAction()
+        tip = "Game controls: key mapping and gamepad"
+        text = pane.gamepad_text() if pane is not None else ""
+        act.setToolTip(f"{tip}\n{text}" if text else tip)
+
     def _show_mic(self) -> None:
         """Rail button: slashed mic = off, mic = on, mic + red dot = an app is recording."""
         from .icons import icon
@@ -1146,6 +1171,10 @@ class PlayerWindow(QMainWindow):
         self._with_pane("refresh_adb")
         pane = self.current_pane()
         self._show_mic()
+        if pane is not None and pane.controls is not None:
+            from .controls import gamepad
+            gamepad.claim(pane.controls.engine)      # the pads follow the tab in front
+        self._show_gamepad()
         # the VNC/ADB input toggle only applies to the VNC display
         if pane is not None:
             from .icons import icon
@@ -1262,6 +1291,7 @@ class PlayerWindow(QMainWindow):
         pane.statusChanged.connect(
             lambda text: self.statusBar().showMessage(text))
         pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
+        pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)
         i = self.tabs.addTab(pane, QIcon(), inst.name)
         self.tabs.setTabToolTip(i, f"{inst.name}: adb {inst.adb_port}, "
                                    f"vnc {inst.vnc_port}, {inst.resolution}@{inst.dpi}dpi")
@@ -1278,6 +1308,14 @@ class PlayerWindow(QMainWindow):
             if isinstance(w, PlayerPane) and w.inst.name == inst.name:
                 w.inst.microphone = inst.microphone
                 w.apply_microphone()
+
+    def apply_gamepad(self, inst: Instance) -> None:
+        """Manager-facing: the instance's gamepad setting changed."""
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, PlayerPane) and w.inst.name == inst.name:
+                w.inst.gamepad = inst.gamepad
+                w.apply_gamepad()
 
     def _on_mic_changed(self, pane: PlayerPane) -> None:
         i = self.tabs.indexOf(pane)

@@ -17,7 +17,7 @@ paravirtual devices, and passthrough takes the device away from the host.
 | microphone | `bstaudio` capture ring (ops 8/0xa/0xb/0xc, event 13, `+0x1000` ring) | capture starts, but **delivers silence** (`bst_audio.c` "no capture source yet") |
 | camera | BlueStacks camera HAL; HD-Player captures with Qt Multimedia (`QCamera`, `QMediaCaptureSession`, "Multiple cameras detected") | none |
 | keyboard / mouse / touch | `bstinput` over bstvmsg (`inpOnReceive` types 0 kbd, 1 IME, 2 touch, 5 multi-touch) | done |
-| gamepad (as a gamepad) | `bstinput` type 3 "gamepad"; gcall 0x401 `SetGamepadState` | none. Host pads only drive game controls (touch), through SDL2 in the controls engine |
+| gamepad (as a gamepad) | `bstinput` type 3 "gamepad"; gcall 0x401 `SetGamepadState` | done (NOTES 10ac): pads reach Android as `BlueStacks Virtual Gamepad` devices, or drive game controls, per instance setting |
 | files / storage | vboxsf.ko (VirtualBox shared folders); gcall 0x3f5 `ImportFiles` / 0x3f6 `ExportFiles` | shared folder at `/mnt/windows/BstSharedFolder` (vmmdev VBoxSharedFolders service); Import/Export through it, adb as the fallback (NOTES 10ab) |
 | clipboard | gcall 0x3f9 `SetClipboardText` (host -> guest); the guest -> host direction is still to find | none (BACKLOG) |
 
@@ -42,20 +42,22 @@ paravirtual devices, and passthrough takes the device away from the host.
    underrun.
 
 ### 2. Gamepad as a real Android controller
-Many games and emulators read controllers directly. Today a pad only drives game-control
-mappings.
-1. **Reverse** `bstinput` type 3: the message layout (buttons, axes, triggers, pad index), the
-   uinput device the guest creates (name, VID/PID, key/axis codes), and gcall 0x401
-   `SetGamepadState` (probably connect/disconnect per slot). Also check HD-Player's gamepad
-   sender (`plrGamepadDetectionToggle`, "Gamepad detected") and the `gamepad.db` mapping file.
-2. **Host side:** reuse the SDL2 GameController code from `controls/gamepad.py`. On hotplug,
-   send 0x401 plus type-3 frames over the controls channel (a new `p ...` line, coalesced
-   like touch moves).
-3. **Mode switch, as in BlueStacks:** a pad either feeds the game-controls engine or Android
-   directly, per game. The default is direct when the game's controls have no gamepad
-   bindings.
-4. **Verify:** an Android gamepad tester app, a controller-native game, then a game with
-   BlueStacks gamepad controls (no double input).
+Many games and emulators read controllers directly. Before this, a pad only drove
+game-control mappings.
+
+**Landed (branch peripherals-gamepad, NOTES 10ac, spec `docs/re/gamepad_spec.md`):** all four
+items. The guest's `bstinput` creates a `BlueStacks Virtual Gamepad[N]` per slot from type-3
+messages on the `inp` channel (kind key / axis / create-destroy); no uinput, no 0x401 needed
+(that only reaches a console-mode app the images lack). Host side: the controls-channel line
+`p <slot> <kind> <code> <value>` with slot tracking (never a double create, never slot > 3),
+axis coalescing, re-create after `inp` re-attaches, destroy on disconnect; hcall 22 is now
+answered and its `enableNativeGamePad` flag forwarded (`N` line). Front-end: SDL2 pads become
+Android controllers (hot-plug, a stable slot per pad, only changed values, analog triggers),
+with a per-instance "Gamepad: Auto / Game controls / Android" setting. Auto sends the pad to
+Android when the foreground app is flagged native or the loaded scheme has no gamepad
+binding, otherwise to the controls; it is exclusive, never both. Checked on Pie64 and
+Tiramisu64 with SDL's virtual joystick (`getevent`, `dumpsys input`, a test app, mode
+switching). Still open: physical pads, rumble, the Guide button (BACKLOG, Peripherals).
 
 ### 3. Files and USB storage
 **Landed (branch peripherals-storage, NOTES 10ab, spec `docs/re/storage_spec.md`):** items 1

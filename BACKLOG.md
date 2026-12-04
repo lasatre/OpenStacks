@@ -79,9 +79,25 @@ brackets). Move an item to NOTES when it lands.
 - **bstaudio ISR spam** - its ISR logs `Unknown cmd = 0` for every interrupt on its shared
   line. Harmless with loglevel=3, but it fills dmesg [10m, 10n].
 
+## Peripherals
+- **Gamepad: physical controllers** - the passthrough (NOTES 10ac) was only checked with SDL's
+  virtual joystick. Try a real Xbox, DualShock/DualSense and Switch Pro pad (wired and
+  Bluetooth) on Windows and Linux (the Linux build is untested live), including hot-plug and
+  several pads at once.
+- **Gamepad: rumble** - the guest device has no EV_FF, so Android apps cannot rumble. HD-Player
+  vibrates from its controls engine (`bst.enable_gamepad_vibration`); OpenStacks does not.
+  Would need either that (SDL_GameControllerRumble from control events) or an EV_FF device.
+- **Gamepad: Guide button** - the guest device has no BTN_MODE, so Guide/Home/Share are not
+  sent. Could open a host menu instead.
+- **Gamepad: a flagged game** - no installed game makes the guest send `nativeGamepad=1`
+  (hcall 22); that route was only tested with an injected `N` line. Re-check with Minecraft or
+  another config.db title that matches `oems` `nxt`.
+- **Gamepad: bstinput reload** - the attach/detach path in QEMU (re-create after 1 s) is only
+  exercised through a QEMU restart.
+
 ## Guest integration
-- **Unanswered host calls** - methods 3, 5, 6, 8, 10, 22, 44, 62 and others are rejected
-  (24, 7 and 68 are answered). They all share one reply window, so a call that reads its answer
+- **Unanswered host calls** - methods 3, 5, 6, 8, 10, 62 and others are rejected
+  (24, 7, 22, 44 and 68 are answered). They all share one reply window, so a call that reads its answer
   from a different offset than the reject path writes sees stale bytes; that's how
   IsAppLaunchAllowed and Android 13's su broke. Audit each hcall*Rpc reply format in
   libhostcall_jni and answer them explicitly [10o, 10t].

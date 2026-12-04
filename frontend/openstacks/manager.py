@@ -166,6 +166,18 @@ class InstanceEditDialog(QDialog):
                                "player shows an indicator while an app is recording.")
         form.addRow("Microphone", self.ck_mic)
 
+        self.cb_gamepad = QComboBox()
+        self.cb_gamepad.addItem("Auto: Android for controller games, else game controls",
+                                "auto")
+        self.cb_gamepad.addItem("Game controls: gamepad buttons are key-mapping inputs", "controls")
+        self.cb_gamepad.addItem("Android: a real controller inside Android", "android")
+        self.cb_gamepad.setCurrentIndex(max(0, self.cb_gamepad.findData(
+            getattr(i, "gamepad", "auto"))))
+        self.cb_gamepad.setToolTip(
+            "Where a connected gamepad goes. It is never both: in Android mode the guest sees "
+            "a 'BlueStacks Virtual Gamepad' and the game controls get nothing.")
+        form.addRow("Gamepad", self.cb_gamepad)
+
         # shared folder (NOTES 10ab): a host folder (removable drives too) that Android
         # mounts at /mnt/windows/BstSharedFolder; also speeds up Import / Files transfers
         self.ed_share = QLineEdit(getattr(i, "shared_folder", "") or "")
@@ -221,6 +233,7 @@ class InstanceEditDialog(QDialog):
         inst.renderer = self.cb_renderer.currentData()
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
+        inst.gamepad = self.cb_gamepad.currentData() or "auto"
         share = self.ed_share.text().strip()
         inst.shared_folder = os.path.normpath(share) if share else ""
         inst.shared_folder_ro = self.ck_share_ro.isChecked()
@@ -679,6 +692,7 @@ class ManagerWindow(QMainWindow):
                 lambda ok, msg: None if ok else self.micFailed.emit(msg))
         if self._player is not None:
             self._player.apply_microphone(inst)
+            self._player.apply_gamepad(inst)
             self._player._with_pane("refresh_adb")  # force status text refresh
         self.refresh()
 

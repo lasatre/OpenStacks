@@ -55,6 +55,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-fe.h"
+#include "qemu/timer.h"
 
 #define TYPE_BST_VMSG "bstvmsg"
 OBJECT_DECLARE_SIMPLE_TYPE(BstVmsgState, BST_VMSG)
@@ -105,6 +106,19 @@ typedef struct BstVmsgConn {
 #define VMSG_GCAL_WORDS         16      /* opcode, length, up to 14 arguments */
 #define VMSG_TOUCH_NONE         0x7fffffffu
 
+/* Gamepad passthrough (docs/re/gamepad_spec.md): bstinput type 3, 20 bytes
+ * {3, kind, code, value, slot}. The guest creates a "BlueStacks Virtual Gamepad[N]"
+ * input device per slot; a slot above 3 is out of bounds in the guest and a second
+ * create for a live slot leaks a device, so both are guarded here. */
+#define VMSG_GP_SLOTS           4
+#define VMSG_GP_LEN             20
+#define VMSG_GP_KEY             0
+#define VMSG_GP_ABS             1
+#define VMSG_GP_DEV             2
+#define VMSG_GP_VALS            24      /* 16 keys 0x130..0x13f, then 8 axes (bst_vmsg_gp_idx) */
+#define VMSG_GP_SETTLE_MS       1000    /* after "inp" attaches: let bstinput register its callback */
+#define VMSG_PUSH_AXIS_LIMIT    48      /* axis updates leave room in the queue for keys */
+
 typedef struct BstVmsgState {
     PCIDevice parent_obj;
 
@@ -120,6 +134,7 @@ typedef struct BstVmsgState {
     uint8_t pushq[VMSG_PUSH_SLOTS][VMSG_PUSH_MAX];
     uint32_t pushlen[VMSG_PUSH_SLOTS];
     bool pushmove[VMSG_PUSH_SLOTS];
+    uint32_t pushaxis[VMSG_PUSH_SLOTS];  /* gamepad axis tag (slot, code) or 0 */
     unsigned qh, qt, pushes, drops;
     bool push_busy;
     /* the IRQ slot (shm+0x1c) is shared by pushes and gcal completions: busy from
@@ -146,6 +161,16 @@ typedef struct BstVmsgState {
     struct { bool down; uint32_t x, y; } syn[VMSG_TOUCH_SLOTS];
     bool syn_dirty;
     bool prev_down[VMSG_TOUCH_SLOTS];
+    /* gamepad passthrough: slots the front-end wants / that exist in the guest */
+    uint8_t gp_want, gp_live;       /* gp_live: the create is queued/delivered (and no destroy is) */
+    int32_t gp_val[VMSG_GP_SLOTS][VMSG_GP_VALS];    /* last value the front-end asked for */
+    int32_t gp_sent[VMSG_GP_SLOTS][VMSG_GP_VALS];   /* last value queued for the guest */
+    uint32_t gp_dirty[VMSG_GP_SLOTS];               /* val != sent: a drop to retry from the flush */
+    bool gp_flushing;
+    bool gp_ready;                  /* "inp" attached and settled: devices may be created */
+    QEMUTimer *gp_timer;
+    bool gp_native;                 /* last hcall 22 SetAppConfigDbParams, for the front-end */
+    char gp_native_pkg[160];
     uint64_t capkeys[12];           /* evdev codes 0..767 the front-end maps */
     unsigned capbtn;                /* OST_BTN_* */
 
@@ -312,6 +337,51 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
          * answer was whatever byte 0 held from an earlier reply, so launches
          * from the launcher broke once hcal 7 wrote 0 there (Phase 77). */
         stl_le_p(out + 0, 1);
+    } else if (method == 22) {
+        /* hcallSetAppConfigDbParamsRpc: the guest's per-app config.db rules for the app that
+         * just came to the front (docs/re/gamepad_spec.md 4.1):
+         * [22][msglen][P][package, P bytes with NUL][macrosDisabled][showFeedbackPopup]
+         * [S][mouseCursorStyle, S bytes][nativeGamepad], every flag a u32. HD-Player's
+         * handler returns normally; the answer is u32 0 at the start of the out window
+         * (also at +bufLen like 44) instead of the old reject, which left a stale word
+         * there. The window is guest memory that can change under us: the message is copied
+         * once and only the copy is validated and used. */
+        uint8_t m[0x100];
+        uint32_t ml, P, S;
+        bool ok;
+
+        memcpy(m, in, sizeof(m));
+        ml = ldl_le_p(m + 0x04);
+        P = ldl_le_p(m + 0x08);
+        ok = P >= 2 && P <= 150 && ml <= sizeof(m) && 0x18 + P + 4 <= ml;
+        if (ok) {
+            S = ldl_le_p(m + 0x14 + P);
+            ok = S <= 64 && (uint64_t)0x18 + P + S + 4 <= (uint64_t)ml;
+            if (ok) {
+                char pkg[152];
+                bool native = (ldl_le_p(m + 0x18 + P + S) & 0xff) != 0;
+                bool valid = m[0x0c + P - 1] == 0;
+
+                memcpy(pkg, m + 0x0c, P);
+                valid = valid && strlen(pkg) == P - 1;
+                for (uint32_t i = 0; valid && i + 1 < P; i++) {
+                    valid = g_ascii_isalnum(pkg[i]) || pkg[i] == '.' || pkg[i] == '_';
+                }
+                if (valid && (native != s->gp_native ||
+                              strcmp(pkg, s->gp_native_pkg))) {
+                    s->gp_native = native;
+                    g_strlcpy(s->gp_native_pkg, pkg, sizeof(s->gp_native_pkg));
+                    fprintf(stderr, "[bstvmsg] hcal 22 SetAppConfigDbParams package=%s "
+                            "nativeGamepad=%d\n", s->gp_native_pkg, native);
+                    ost_input_printf("N %d %s", native, s->gp_native_pkg);
+                }
+            }
+        }
+        stl_le_p(out + 0, 0);
+        if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
+            stl_le_p(out + buf_len, 0);
+            stl_le_p(out + buf_len + 4, 0);
+        }
     } else if (method == 68) {
         /* Phase-83: Android 13's BlueStacks su ("isDeveloperMode") asks the
          * host over /dev/bstvmsg before granting root (no payload, bufLen 0;
@@ -358,7 +428,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         fflush(stderr);
         g_string_free(line, TRUE);
         stl_le_p(out + 0, 0);
-        if (buf_len + 8 <= c->out_size) {
+        if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
             stl_le_p(out + buf_len, 0);
             stl_le_p(out + buf_len + 4, 0);
         }
@@ -370,7 +440,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         stl_le_p(out + buf_len + 4, 0);
         fprintf(stderr, "[bstvmsg] served GetProps respLen=%u -> hoff 0x%x\n",
                 resp_len, c->host_off);
-    } else if (buf_len != 0 && buf_len + 8 <= c->out_size) {
+    } else if (buf_len != 0 && c->out_size >= 8 && buf_len <= c->out_size - 8) {
         stl_le_p(out + buf_len, 0);
         stl_le_p(out + buf_len + 4, 0xffffffffu);
         fprintf(stderr, "[bstvmsg] rejected method=%u -> result=-1\n", method);
@@ -399,6 +469,8 @@ static int bst_vmsg_find_sid(BstVmsgState *s, uint32_t sid)
     return -1;
 }
 
+static void bst_vmsg_gp_flush(BstVmsgState *s);
+
 /* deliver the next queued message if the channel is idle */
 static void bst_vmsg_push_kick(BstVmsgState *s)
 {
@@ -416,6 +488,9 @@ static void bst_vmsg_push_kick(BstVmsgState *s)
     stl_le_p(s->shm + VMSG_SHM_IRQ_PENDING, (uint32_t)cid);
     s->push_busy = true;
     s->irq_busy = true;
+    /* the pop made room: retry gamepad messages that were full-dropped (after the channel is
+     * marked busy, so nothing in the flush can pop a second message into dst) */
+    bst_vmsg_gp_flush(s);
     s->pushes++;
     if (s->pushes <= 20 || (s->pushes & 0xff) == 0) {
         fprintf(stderr, "[bstvmsg] push #%u cid=%d type=%u x=%u y=%u (q=%u)\n",
@@ -425,24 +500,292 @@ static void bst_vmsg_push_kick(BstVmsgState *s)
     pci_set_irq(PCI_DEVICE(s), 1);
 }
 
-static void bst_vmsg_push(BstVmsgState *s, const uint8_t *msg, uint32_t len,
-                          bool is_move)
+/* axis_tag != 0: a gamepad axis update, which replaces a queued update of the same
+ * (slot, code) as long as only other axis updates sit behind it (so key presses and
+ * create/destroy never reorder against it); `limit` caps the queue depth. Returns false
+ * when the message was dropped because the queue is full. */
+static bool bst_vmsg_enqueue_raw(BstVmsgState *s, const uint8_t *msg, uint32_t len,
+                                 bool is_move, uint32_t axis_tag, unsigned limit,
+                                 bool count_drop)
 {
+    if (axis_tag) {
+        for (unsigned i = s->qt; i != s->qh; i--) {
+            unsigned k = (i - 1) % VMSG_PUSH_SLOTS;
+            if (s->pushaxis[k] == axis_tag) {
+                memcpy(s->pushq[k], msg, len);
+                s->pushlen[k] = len;
+                return true;
+            }
+            if (!s->pushaxis[k]) {
+                break;
+            }
+        }
+    }
     /* coalesce consecutive touch moves still waiting in the queue */
     if (is_move && s->qt != s->qh &&
         s->pushmove[(s->qt - 1) % VMSG_PUSH_SLOTS]) {
         unsigned k = (s->qt - 1) % VMSG_PUSH_SLOTS;
         memcpy(s->pushq[k], msg, len);
         s->pushlen[k] = len;
-    } else if (s->qt - s->qh >= VMSG_PUSH_SLOTS) {
-        s->drops++;
-        return;
+    } else if (s->qt - s->qh >= limit) {
+        if (count_drop && (s->drops++ & 0x3f) == 0) {
+            fprintf(stderr, "[bstvmsg] push queue full (limit %u): drops=%u\n", limit, s->drops);
+        }
+        return false;
     } else {
         unsigned k = s->qt++ % VMSG_PUSH_SLOTS;
         memcpy(s->pushq[k], msg, len);
         s->pushlen[k] = len;
         s->pushmove[k] = is_move;
+        s->pushaxis[k] = axis_tag;
     }
+    return true;
+}
+
+static void bst_vmsg_push(BstVmsgState *s, const uint8_t *msg, uint32_t len,
+                          bool is_move)
+{
+    bst_vmsg_enqueue_raw(s, msg, len, is_move, 0, VMSG_PUSH_SLOTS, true);
+    bst_vmsg_push_kick(s);
+}
+
+/* ---- gamepad passthrough ----
+ * The front-end sends changes only and never repeats them, so a message that cannot be
+ * queued must not be lost: the last requested value per (slot, key/axis) is kept, and
+ * whatever differs from what was queued ("dirty") is retried whenever the push queue has
+ * room (bst_vmsg_gp_flush, from push_kick). Create/destroy are state, not events: they
+ * change gp_live only when the message really is queued, and are retried the same way, so a
+ * drop can neither leak a device (second create) nor leave a pad dead. */
+
+/* value slot of a declared key (0x130..0x13f) or axis; -1 = not accepted */
+static int bst_vmsg_gp_idx(uint32_t kind, uint32_t code)
+{
+    if (kind == VMSG_GP_KEY) {
+        return code >= 0x130 && code <= 0x13f ? (int)(code - 0x130) : -1;
+    }
+    switch (code) {
+    case 0: return 16;      /* ABS_X */
+    case 1: return 17;      /* ABS_Y */
+    case 2: return 18;      /* ABS_Z (right stick X) */
+    case 5: return 19;      /* ABS_RZ (right stick Y) */
+    case 9: return 20;      /* ABS_GAS */
+    case 10: return 21;     /* ABS_BRAKE */
+    case 16: return 22;     /* ABS_HAT0X */
+    case 17: return 23;     /* ABS_HAT0Y */
+    }
+    return -1;
+}
+
+static void bst_vmsg_gp_idx_split(int i, uint32_t *kind, uint32_t *code)
+{
+    static const uint8_t axes[8] = {0, 1, 2, 5, 9, 10, 16, 17};
+
+    if (i < 16) {
+        *kind = VMSG_GP_KEY;
+        *code = 0x130 + i;
+    } else {
+        *kind = VMSG_GP_ABS;
+        *code = axes[i - 16];
+    }
+}
+
+static bool bst_vmsg_gp_put(BstVmsgState *s, uint32_t kind, uint32_t code,
+                            int32_t value, uint32_t slot)
+{
+    uint8_t m[VMSG_GP_LEN];
+    bool axis = kind == VMSG_GP_ABS && code != 16 && code != 17;   /* hat taps must not merge */
+
+    stl_le_p(m + 0, 3);
+    stl_le_p(m + 4, kind);
+    stl_le_p(m + 8, code);
+    stl_le_p(m + 12, (uint32_t)value);
+    stl_le_p(m + 16, slot);
+    return bst_vmsg_enqueue_raw(s, m, sizeof(m), false,
+                                axis ? (0x80000000u | slot << 16 | (code & 0xffff)) : 0,
+                                axis ? VMSG_PUSH_AXIS_LIMIT : VMSG_PUSH_SLOTS,
+                                false);     /* a flush retry, not a new drop */
+}
+
+/* drop queued gamepad messages: a create or an update meant for a guest that is gone */
+static void bst_vmsg_gp_purge(BstVmsgState *s)
+{
+    unsigned n = 0, k, d;
+
+    for (unsigned i = s->qh; i != s->qt; i++) {
+        k = i % VMSG_PUSH_SLOTS;
+        if (s->pushlen[k] >= 4 && ldl_le_p(s->pushq[k]) == 3) {
+            continue;
+        }
+        d = (s->qh + n++) % VMSG_PUSH_SLOTS;
+        if (d != k) {
+            memcpy(s->pushq[d], s->pushq[k], s->pushlen[k]);
+            s->pushlen[d] = s->pushlen[k];
+            s->pushmove[d] = s->pushmove[k];
+            s->pushaxis[d] = s->pushaxis[k];
+        }
+    }
+    s->qt = s->qh + n;
+}
+
+/* Bring the guest in line: create wanted slots, send changed values of live slots, destroy
+ * unwanted ones, in that order, as far as the queue has room. Everything it cannot queue
+ * stays pending (gp_live, gp_dirty) for the next call. Never kicks (the caller does). */
+static void bst_vmsg_gp_flush(BstVmsgState *s)
+{
+    if (s->gp_flushing) {
+        return;
+    }
+    s->gp_flushing = true;
+    for (unsigned i = 0; s->gp_ready && i < VMSG_GP_SLOTS; i++) {
+        if ((s->gp_want >> i & 1) && !(s->gp_live >> i & 1) &&
+            bst_vmsg_gp_put(s, VMSG_GP_DEV, 0, 1, i)) {
+            s->gp_live |= 1u << i;
+            ost_input_printf("P %u 1", i);       /* the front-end re-sends what it holds */
+            fprintf(stderr, "[bstvmsg] gamepad slot %u created\n", i);
+        }
+    }
+    for (unsigned i = 0; i < VMSG_GP_SLOTS; i++) {
+        for (int v = 0; (s->gp_live >> i & 1) && s->gp_dirty[i] && v < VMSG_GP_VALS; v++) {
+            uint32_t kind, code;
+
+            if (!(s->gp_dirty[i] >> v & 1)) {
+                continue;
+            }
+            bst_vmsg_gp_idx_split(v, &kind, &code);
+            if (!bst_vmsg_gp_put(s, kind, code, s->gp_val[i][v], i)) {
+                break;                           /* full: the rest waits */
+            }
+            s->gp_sent[i][v] = s->gp_val[i][v];
+            s->gp_dirty[i] &= ~(1u << v);
+        }
+    }
+    for (unsigned i = 0; i < VMSG_GP_SLOTS; i++) {
+        if (!(s->gp_want >> i & 1) && (s->gp_live >> i & 1) &&
+            bst_vmsg_gp_put(s, VMSG_GP_DEV, 0, 0, i)) {
+            s->gp_live &= ~(1u << i);
+            memset(s->gp_sent[i], 0, sizeof(s->gp_sent[i]));   /* a new device starts at rest */
+            s->gp_dirty[i] = 0;
+            for (int v = 0; v < VMSG_GP_VALS; v++) {
+                if (s->gp_val[i][v]) {
+                    s->gp_dirty[i] |= 1u << v;
+                }
+            }
+            fprintf(stderr, "[bstvmsg] gamepad slot %u destroyed\n", i);
+        }
+    }
+    s->gp_flushing = false;
+}
+
+static void bst_vmsg_gp_timer(void *opaque)
+{
+    BstVmsgState *s = opaque;
+
+    if (bst_vmsg_find_sid(s, VMSG_INP_SID) >= 0) {
+        s->gp_ready = true;
+        bst_vmsg_gp_flush(s);
+        bst_vmsg_push_kick(s);
+    }
+}
+
+/* the guest's gamepad devices are gone (a reload of bstinput, a new guest): forget them */
+static void bst_vmsg_gp_forget_guest(BstVmsgState *s)
+{
+    s->gp_ready = false;
+    s->gp_live = 0;
+    for (unsigned i = 0; i < VMSG_GP_SLOTS; i++) {
+        memset(s->gp_sent[i], 0, sizeof(s->gp_sent[i]));
+        s->gp_dirty[i] = 0;
+        for (int v = 0; v < VMSG_GP_VALS; v++) {
+            if (s->gp_val[i][v]) {
+                s->gp_dirty[i] |= 1u << v;
+            }
+        }
+    }
+    bst_vmsg_gp_purge(s);
+}
+
+/* "inp" (re)attached: create the wanted slots again once bstinput has registered its
+ * receive callback. QEMU_CLOCK_VIRTUAL: a paused VM does not count the delay. */
+static void bst_vmsg_gp_attach(BstVmsgState *s)
+{
+    bst_vmsg_gp_forget_guest(s);
+    timer_mod(s->gp_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + VMSG_GP_SETTLE_MS);
+}
+
+static void bst_vmsg_gp_detach(BstVmsgState *s)
+{
+    timer_del(s->gp_timer);
+    bst_vmsg_gp_forget_guest(s);
+}
+
+/* `p <slot> <kind> <code> <value>` from the front-end */
+static void bst_vmsg_gp_line(BstVmsgState *s, const char *l)
+{
+    int slot, kind, code, value, v;
+
+    if (sscanf(l, "%d %d %d %d", &slot, &kind, &code, &value) != 4 ||
+        slot < 0 || slot >= VMSG_GP_SLOTS) {
+        return;
+    }
+    if (kind == VMSG_GP_DEV) {
+        if (value) {
+            s->gp_want |= 1u << slot;
+        } else {
+            /* the next pad on this slot must not inherit stale values: zero them (a live
+             * device gets its releases from the flush before the destroy) */
+            s->gp_want &= ~(1u << slot);
+            memset(s->gp_val[slot], 0, sizeof(s->gp_val[slot]));
+            s->gp_dirty[slot] = 0;
+            for (v = 0; v < VMSG_GP_VALS; v++) {
+                if (s->gp_sent[slot][v]) {
+                    s->gp_dirty[slot] |= 1u << v;
+                }
+            }
+        }
+    } else if ((kind == VMSG_GP_KEY || kind == VMSG_GP_ABS) && code >= 0 &&
+               ((s->gp_want | s->gp_live) >> slot & 1) &&
+               (v = bst_vmsg_gp_idx(kind, code)) >= 0) {
+        /* also while the device is not created yet (the settle delay after inp attaches,
+         * or detached): a release in that window must not be lost, or the value would be
+         * replayed on creation */
+        int lo = -32768, hi = 32767;
+
+        if (kind == VMSG_GP_KEY) {
+            lo = 0, hi = 1;
+            value = value != 0;
+        } else if (code == 9 || code == 10) {   /* ABS_GAS, ABS_BRAKE */
+            lo = 0, hi = 255;
+        } else if (code == 16 || code == 17) {  /* ABS_HAT0X, ABS_HAT0Y */
+            lo = -1, hi = 1;
+        }
+        s->gp_val[slot][v] = MIN(MAX(value, lo), hi);
+        if (s->gp_val[slot][v] != s->gp_sent[slot][v]) {
+            s->gp_dirty[slot] |= 1u << v;
+        } else {
+            s->gp_dirty[slot] &= ~(1u << v);
+        }
+    } else {
+        return;                         /* no device (yet) or not a declared key/axis */
+    }
+    bst_vmsg_gp_flush(s);
+    bst_vmsg_push_kick(s);
+}
+
+/* the front-end went away: nothing stays held and no pad stays behind (a destroy that does
+ * not fit the queue now is retried from the flush) */
+static void bst_vmsg_gp_reset(BstVmsgState *s)
+{
+    s->gp_want = 0;
+    for (unsigned i = 0; i < VMSG_GP_SLOTS; i++) {
+        memset(s->gp_val[i], 0, sizeof(s->gp_val[i]));
+        s->gp_dirty[i] = 0;
+        for (int v = 0; v < VMSG_GP_VALS; v++) {
+            if (s->gp_sent[i][v]) {
+                s->gp_dirty[i] |= 1u << v;
+            }
+        }
+    }
+    bst_vmsg_gp_flush(s);
     bst_vmsg_push_kick(s);
 }
 
@@ -622,6 +965,7 @@ static void ost_input_reset(BstVmsgState *s)
     }
     memset(s->capkeys, 0, sizeof(s->capkeys));
     s->capbtn = 0;
+    bst_vmsg_gp_reset(s);
     gr_set_pointer_lock(false);
     if (any) {
         bst_vmsg_emit(s);
@@ -699,6 +1043,9 @@ static void ost_input_line(BstVmsgState *s, char *l)
             gr_render_set_orientation(v);
         }
         return;
+    case 'p':                                    /* p <slot> <kind> <code> <value>: gamepad */
+        bst_vmsg_gp_line(s, l + 1);
+        return;
     case 'k':                                    /* k <evdev> <0/1>: key into the guest */
         if (sscanf(l + 1, "%d %d", &x, &v) == 2 && x > 0 && x < 768) {
             qemu_input_event_send_key_linux(NULL, (unsigned)x, v != 0);
@@ -754,6 +1101,9 @@ static void ost_input_event(void *opaque, QEMUChrEvent ev)
         s->input_open = true;
         s->inlen = 0;
         fprintf(stderr, "[bstvmsg] game controls connected\n");
+        if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
+            ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
+        }
     } else if (ev == CHR_EVENT_CLOSED) {
         s->input_open = false;
         ost_input_reset(s);
@@ -781,6 +1131,7 @@ static void bst_vmsg_init_done(Notifier *n, void *data)
      * (Binding to a console hides the handler from the unbound absolute-mode
      * check and VNC falls back to relative motion.)                      */
     qemu_input_handler_activate(s->ihs);
+    s->gp_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, bst_vmsg_gp_timer, s);
     fprintf(stderr, "[bstvmsg] touch: handler activated (abs=%d)\n",
             qemu_input_is_absolute(NULL));
 }
@@ -827,12 +1178,18 @@ static void bst_vmsg_bar0_write(void *opaque, hwaddr addr, uint64_t val,
         stl_le_p(s->shm + poff, 0);
         fprintf(stderr, "[bstvmsg] attach sid=0x%08x cid=%u goff=0x%x hoff=0x%x "
                 "poll=0x%x\n", (uint32_t)val, i, goff, hoff, poff);
+        if ((uint32_t)val == VMSG_INP_SID) {
+            bst_vmsg_gp_attach(s);
+        }
         break;
     }
     case 0x20: {
         BstVmsgConn *c = bst_vmsg_get_conn(s, cid);
         if (c) {
             c->in_use = 0;
+            if (c->service_id == VMSG_INP_SID) {
+                bst_vmsg_gp_detach(s);
+            }
             if (s->gcal_wait == (int)cid) {
                 s->gcal_wait = -1;
             }

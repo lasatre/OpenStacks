@@ -16,6 +16,8 @@ import os
 import sys
 from typing import Optional
 
+import weakref
+
 _SDL_INIT_JOYSTICK = 0x200
 _SDL_INIT_GAMECONTROLLER = 0x2000
 
@@ -29,6 +31,30 @@ _AX_LX, _AX_LY, _AX_RX, _AX_RY, _AX_LT, _AX_RT = range(6)
 DEADZONE = 0.15                      # stick radius treated as centred
 STICK_PRESS = 0.5                    # a stick direction counts as a "key" past this
 TRIGGER_PRESS = 0.3
+
+
+# One owner of the pads per process: with several instance tabs open every engine would
+# otherwise send the same pad to its own guest. The player window gives it to the current tab.
+_owner: Optional["weakref.ref"] = None
+
+
+def claim(owner) -> None:
+    global _owner
+    _owner = weakref.ref(owner)
+
+
+def release(owner) -> None:
+    global _owner
+    if _owner is not None and _owner() in (owner, None):
+        _owner = None
+
+
+def owner():
+    return _owner() if _owner is not None else None
+
+
+def owns(who) -> bool:
+    return owner() is who
 
 
 def _load() -> Optional[ctypes.CDLL]:

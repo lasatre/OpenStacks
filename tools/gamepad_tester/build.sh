@@ -1,10 +1,13 @@
 #!/bin/sh
-# Builds padtest.apk (debug-signed) with the Android SDK in $ANDROID_SDK
-# (default E:/Programs/Android/StudioTools). Output: ./out/padtest.apk.
-# Needs a JDK (javac, keytool). A dev tool for the gamepad checks; the APK is not shipped.
+# Builds padtest.apk (debug-signed). Windows-oriented (uses the SDK's .bat/.exe tools from a
+# POSIX shell such as Git Bash). Set ANDROID_SDK_ROOT (or ANDROID_HOME) to an Android SDK
+# with build-tools and a platform, e.g. ANDROID_SDK_ROOT=E:/Programs/Android/StudioTools.
+# Needs a JDK (javac, jar, keytool). A dev tool for the gamepad checks; the APK is not shipped.
+# Output: ./out/padtest.apk.
 set -e
 cd "$(dirname "$0")"
-SDK="${ANDROID_SDK:-E:/Programs/Android/StudioTools}"
+SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+[ -n "$SDK" ] || { echo "set ANDROID_SDK_ROOT (or ANDROID_HOME) to the Android SDK" >&2; exit 1; }
 BT="$SDK/build-tools/${BUILD_TOOLS:-34.0.0}"
 PLAT="$SDK/platforms/${PLATFORM:-android-34}/android.jar"
 rm -rf out && mkdir -p out/classes

@@ -1171,6 +1171,9 @@ class PlayerWindow(QMainWindow):
         self._with_pane("refresh_adb")
         pane = self.current_pane()
         self._show_mic()
+        if pane is not None and pane.controls is not None:
+            from .controls import gamepad
+            gamepad.claim(pane.controls.engine)      # the pads follow the tab in front
         self._show_gamepad()
         # the VNC/ADB input toggle only applies to the VNC display
         if pane is not None:

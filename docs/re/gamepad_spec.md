@@ -118,8 +118,8 @@ Android mapping (live `/system/usr/keylayout/Generic.kl` on Android13; there is 
 | key 317/318 | BUTTON_THUMBL / THUMBR |
 | axis 0x00/0x01 | AXIS_X / AXIS_Y (left stick) |
 | axis 0x02/0x05 | AXIS_Z / AXIS_RZ (right stick) |
-| axis 0x0a (BRAKE) | AXIS_LTRIGGER |
-| axis 0x09 (GAS) | AXIS_RTRIGGER |
+| axis 0x0a (ABS_BRAKE) | Android 13 Generic.kl: AXIS_LTRIGGER (InputReader also reports it as AXIS_BRAKE). Android 9: AXIS_BRAKE only [L] |
+| axis 0x09 (ABS_GAS) | Android 13: AXIS_RTRIGGER (also AXIS_GAS). Android 9: AXIS_GAS only [L] |
 | axis 0x10/0x11 | AXIS_HAT_X / AXIS_HAT_Y (D-pad; ViewRootImpl synthesises DPAD keys) |
 
 The same tables are in all four modules: Nougat64 has the same `xpad_common_btn`/`xPadAbs`
@@ -341,17 +341,26 @@ one `GLMBRH` rule) is not writable from adb root on Android13.
   - kind 0/1: dropped unless the slot is live. Keys are 0/1; axis values are clamped to what
     the device declares (sticks -32768..32767, triggers 0..255, hat -1..1) and only the eight
     declared axes are accepted, so nothing out of range reaches the guest.
-- **Queue:** the 64-entry push queue is shared with touch. An axis update replaces a queued
-  update of the same (slot, code) while only other axis updates sit behind it; keys and
-  create/destroy never reorder against it. Axis updates are accepted only while the queue holds
-  fewer than 48 entries, so a slow guest drops samples, not releases.
+- **Queue and the no-loss guarantee:** the 64-entry push queue is shared with touch. An axis
+  update replaces a queued update of the same (slot, code) while only other axis updates sit
+  behind it (the hat is never merged, so taps are kept); keys and create/destroy never reorder
+  against it. Axis updates are accepted only while the queue holds fewer than 48 entries.
+  A message that does not fit is not lost: QEMU keeps the last value the front-end asked for
+  per (slot, key/axis) and the last value queued; whatever differs is "dirty" and is retried
+  whenever a pop makes room (and on the next line from the front-end). So a drop can delay a
+  value or swallow a tap that was both pressed and released while the queue was full, but it
+  cannot leave a button or stick stuck. Create and destroy are state, not events: `gp_live`
+  changes only when the message was really queued, and a pending one is retried the same way,
+  so a drop can neither leak a device (second create) nor leave a pad dead, and a destroy that
+  is pending when the front-end reconnects simply keeps the existing device.
 - **Re-attach:** when `inp` attaches (module load, QEMU restart) the live set is forgotten and
   queued type-3 messages are purged; after 1 s (bstinput must register its receive callback
   first) every wanted slot is created again. When `inp` detaches the same reset happens. A
   guest reboot ends QEMU (`-no-reboot -no-shutdown` leaves it paused), so this is the path a
   restart takes.
-- **Front-end disconnect** (`CHR_EVENT_CLOSED`): every live slot is destroyed and the wanted set
-  cleared, so no phantom pad or held button stays.
+- **Front-end disconnect** (`CHR_EVENT_CLOSED`): held values are zeroed (released first), then
+  every live slot is destroyed and the wanted set cleared, so no phantom pad or held button
+  stays. The settle delay uses the VM clock (a paused VM does not count it).
 - **hcall 22:** section 4.1.
 - gcall 0x401 is not sent (section 2: only the console-mode app listens).
 
@@ -380,6 +389,11 @@ one `GLMBRH` rule) is not writable from adb root on Android13.
     changed values are sent, no keep-alive; 16 ms tick (the engine's, same as HD-Player's poll).
   - Native routing does not depend on window focus (HD-Player's poll thread doesn't either);
     game-controls routing keeps its focus rule.
+  - One owner of the pads per process (`gamepad.claim`): the player window gives them to the
+    tab in front. With several instance tabs only the owner's engine reads the pads; an engine
+    that loses them releases the pad keys its controls hold and zeroes then destroys its native
+    slots, and the new owner creates its own. Without this every tab would send the same pad to
+    its own guest.
 - **Slots** (`NativePads`): one per connected pad, the lowest free of four, kept while the pad
   lives; a fifth pad is ignored. HD-Player creates all four at once on every mode change; here
   only connected pads exist, so Android reports the right controller count. On unplug the held
@@ -422,9 +436,20 @@ last events; no permissions).
 - The test app sees the pad with all axes; held buttons and stick positions are reported
   (screenshots in the evidence folder).
 - Android 13 only: the app-level `InputDevice` name is `Synaptics-<id>` (the image's framework
-  renames it; the kernel and `dumpsys input` keep `BlueStacks Virtual Gamepad`), and triggers
-  arrive both as AXIS_BRAKE/GAS and AXIS_LTRIGGER/RTRIGGER. Android 9 reports BRAKE/GAS only
-  (the documented alternative; games that support pads read both).
+  renames it: the literal `Synaptics` is in `framework.jar`'s classes3.dex, not in services.jar
+  or the native input libraries; the kernel, InputReader and `dumpsys input` keep
+  `BlueStacks Virtual Gamepad`). Apps that match a pad by name or VID/PID (all 0) see an
+  unknown generic pad, as on BlueStacks. Triggers arrive both as AXIS_BRAKE/GAS and
+  AXIS_LTRIGGER/RTRIGGER (Generic.kl maps 0x0a/0x09 to LTRIGGER/RTRIGGER, InputReader adds
+  BRAKE/GAS). Android 9 reports BRAKE/GAS only (games that support pads read both).
+- Forced drops (VM paused with `stop`, 100+ pad messages, `cont`): "push queue full" appears
+  at the 48 and 64 limits; afterwards the test app shows nothing held and every axis at 0 (the
+  releases that were dropped were re-sent). With the front-end disconnecting while the queue is
+  full and a new one connecting, the guest has one create and no second device, and A/LB/X that
+  were held at the time are released.
+- Two tabs (Android13 + Pie64 in one app, one pad): `getevent` shows input only on the tab that
+  owns the pad, the other has no gamepad device; moving the ownership with a key held releases
+  it on the old guest before its device is destroyed.
 - Slots 0, 1 and 3 together: `BlueStacks Virtual Gamepad`, `...Gamepad1`, `...Gamepad3`; three
   creates of one slot give one device; slots 4, 7 and -1 and undeclared axes are ignored; axis
   values 99999 / 999 / 5 arrive as 32767 / 255 / 1.

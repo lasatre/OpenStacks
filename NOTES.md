@@ -1297,9 +1297,24 @@ Rumble (no EV_FF on the device; HD-Player's vibration is host-side), Guide butto
 reload without restarting QEMU. Nougat64 and Rvc64 (same tables, not booted). Linux (the same
 code; built on the Windows box only).
 
-**Gotchas.** Android 13's framework renames the device for apps (`InputDevice.getName()` is
-`Synaptics-<id>`; `dumpsys input` and the kernel keep the real name). Android 9 reports the
-triggers as AXIS_BRAKE/GAS only, Android 13 also as LTRIGGER/RTRIGGER. A guest `reboot` leaves
+**Review round (second commit).** (1) One pad owner per process: with several instance tabs
+every engine had sent the pad to its own guest; `gamepad.claim` now follows the current tab
+(`PlayerWindow._on_current_tab`), losers release their pad keys and zero then destroy their
+slots. Checked with Android13 and Pie64 in one app. (2) QEMU never loses a create/destroy or
+a value to a full queue: it keeps the requested and the queued value per (slot, key/axis) and
+retries the difference whenever a pop makes room; `gp_live` changes only when a message is
+queued. Forced with the VM paused (`stop` on the monitor, 100+ messages, front-end
+disconnect and reconnect, `cont`): one device, nothing stuck, dmesg one create per connection.
+(3) Hat updates are never merged. (4) hcall 22 is copied once from the shared window before it
+is validated; the package is limited to 150 bytes so the `N` line fits. (5) The settle timer
+uses the VM clock. (6) A detach in native mode lets an unslotted (fifth) pad take the slot.
+(7) The test hook's `setting` command no longer writes instances.conf.
+
+**Gotchas.** Android 13's framework renames the device for apps: `InputDevice.getName()` is
+`Synaptics-<id>` (the literal `Synaptics` is in `framework.jar`, classes3.dex), while the kernel,
+InputReader and `dumpsys input` keep the real name, and VID/PID are 0, so apps that match pads
+by name or VID/PID see an unknown generic pad (as on BlueStacks). Android 13's Generic.kl maps
+the triggers to LTRIGGER/RTRIGGER (InputReader adds BRAKE/GAS); Pie maps GAS/BRAKE only. A guest `reboot` leaves
 QEMU paused (`-no-reboot -no-shutdown`), so "reboot" means restarting the instance.
 `/data/downloads/.config_user.db` is not writable from adb root. Heredocs in this shell
 choke on unbalanced quotes; write files with an editor tool.

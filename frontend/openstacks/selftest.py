@@ -580,23 +580,30 @@ def check_gamepad_native() -> None:
 
 
 def check_gamepad_virtual_sdl() -> None:
-    """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU)."""
-    import os
+    """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
+    Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
     from .controls import padnative as pn
     from .controls.gamepad import Gamepads
-    from .controls.vpad_test import VirtualPad
     g = Gamepads()
     if not g.available:
         _record(SKIP, "gamepad virtual SDL pad", g.error or "SDL2 not available")
         return
+    try:
+        from .controls.vpad_test import VirtualPad
+        vp = VirtualPad(g.sdl)
+        res = vp.attach()
+    except AttributeError:              # an SDL older than 2.0.14 has no virtual joystick
+        _record(SKIP, "gamepad virtual SDL pad", "SDL lacks SDL_JoystickAttachVirtual")
+        g.close()
+        return
+    pid = vp.iid                        # vp.detach() forgets it
     out: list[str] = []
     n = pn.NativePads(out.append)
     events: list[str] = []
-    g.on_attach = lambda i, name: (n.attach(i), events.append("attach"))
-    g.on_detach = lambda i: (n.detach(i), events.append("detach"))
-    vp = VirtualPad(g.sdl)
+    g.on_attach = lambda i, name: (n.attach(i), events.append("attach")) if i == pid else None
+    g.on_detach = lambda i: (n.detach(i), events.append("detach")) if i == pid else None
     try:
-        if vp.attach() != "ok":
+        if res != "ok":
             _record(SKIP, "gamepad virtual SDL pad", "SDL has no virtual joystick support")
             return
         for _ in range(3):
@@ -606,8 +613,9 @@ def check_gamepad_virtual_sdl() -> None:
         vp.command("a 0 -32768")
         vp.command("a 5 32767")
         g.pump()
-        for i in g.pad_ids():
-            n.update(i, *g.raw(i))
+        raw = g.raw(pid)
+        if raw:
+            n.update(pid, *raw)
         got = set(out)
         ok = ("p 0 2 0 1" in got and "p 0 0 305 1" in got and "p 0 1 0 -32768" in got
               and "p 0 1 9 255" in got and "p 0 0 313 1" in got and events == ["attach"])

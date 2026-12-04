@@ -11,8 +11,10 @@ controller (the app then treats it as any other pad):
     a <n> <value>            SDL_GameControllerAxis n (LX LY RX RY LT RT), -32768..32767;
                              triggers rest at -32768 (0 is half pressed)
     setting <auto|controls|android>
-                             the Gamepad setting of every open player tab, through the same
-                             slot as the game-controls menu (saved to instances.conf)
+                             the Gamepad routing of every open player tab (in memory only,
+                             not saved to instances.conf)
+    launch <instance name>   start that instance and open its player tab (manager.launch_by_name)
+    owner <instance name>    give the pads to that tab's engine (as selecting the tab does)
     native <package> <0|1>   as an "N" line from QEMU (hcall 22: enableNativeGamePad of an app),
                              for packages no image reports a flag for
     ping                     answers "ok"
@@ -36,11 +38,30 @@ def _bridge():
     class Bridge(QObject):
         setting = Signal(str)
         native = Signal(str)
+        owner = Signal(str)
+        launch = Signal(str)
 
         def __init__(self):
             super().__init__()
             self.setting.connect(self._apply)
             self.native.connect(self._native)
+            self.owner.connect(self._owner)
+            self.launch.connect(self._launch)
+
+        def _launch(self, name: str) -> None:
+            from PySide6.QtWidgets import QApplication
+            for w in QApplication.topLevelWidgets():
+                if hasattr(w, "launch_by_name"):
+                    w.launch_by_name(name)
+
+        def _owner(self, name: str) -> None:
+            from PySide6.QtWidgets import QApplication
+            from . import gamepad
+            for w in QApplication.topLevelWidgets():
+                for pane in w.findChildren(QObject):
+                    inst = getattr(pane, "inst", None)
+                    if getattr(pane, "controls", None) is not None and getattr(inst, "name", "") == name:
+                        gamepad.claim(pane.controls.engine)
 
         def _native(self, text: str) -> None:
             from PySide6.QtWidgets import QApplication
@@ -53,8 +74,10 @@ def _bridge():
             from PySide6.QtWidgets import QApplication
             for w in QApplication.topLevelWidgets():
                 for pane in w.findChildren(QObject):
-                    if hasattr(pane, "_gamepad_chosen") and hasattr(pane, "controls"):
-                        pane._gamepad_chosen(mode)
+                    if getattr(pane, "controls", None) is not None and hasattr(pane, "_gamepad_chosen"):
+                        e = pane.controls.engine     # in memory only: never saved to instances.conf
+                        e.gamepad_setting = mode
+                        e.update_route()
     return Bridge()
 
 
@@ -63,6 +86,7 @@ class VirtualPad:
         self.sdl = sdl
         self.bridge = None
         self.index = -1
+        self.iid = -1                    # SDL instance id (what Gamepads reports as the pad id)
         self.joy = None
         sdl.SDL_JoystickAttachVirtual.argtypes = [ctypes.c_int] * 4
         sdl.SDL_JoystickAttachVirtual.restype = ctypes.c_int
@@ -72,6 +96,7 @@ class VirtualPad:
         sdl.SDL_JoystickClose.argtypes = [ctypes.c_void_p]
         sdl.SDL_JoystickSetVirtualButton.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint8]
         sdl.SDL_JoystickSetVirtualAxis.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int16]
+        sdl.SDL_JoystickInstanceID.argtypes = [ctypes.c_void_p]
 
     def attach(self) -> str:
         if self.joy:
@@ -80,7 +105,9 @@ class VirtualPad:
         if self.index < 0:
             return "err attach failed"
         self.joy = self.sdl.SDL_JoystickOpen(self.index)
-        if self.joy:                     # a trigger at rest is the axis minimum, not its centre
+        if self.joy:
+            self.iid = self.sdl.SDL_JoystickInstanceID(self.joy)
+            # a trigger at rest is the axis minimum, not its centre
             for ax in (4, 5):
                 self.sdl.SDL_JoystickSetVirtualAxis(self.joy, ax, -32768)
         return "ok" if self.joy else "err open failed"
@@ -90,7 +117,7 @@ class VirtualPad:
             return "err not attached"
         self.sdl.SDL_JoystickClose(self.joy)
         self.sdl.SDL_JoystickDetachVirtual(self.index)
-        self.joy, self.index = None, -1
+        self.joy, self.index, self.iid = None, -1, -1
         return "ok"
 
     def command(self, text: str) -> str:
@@ -104,6 +131,12 @@ class VirtualPad:
                 return self.detach()
             if p[0] == "native" and len(p) == 3 and p[2] in ("0", "1") and self.bridge:
                 self.bridge.native.emit(f"{p[2]} {p[1]}")
+                return "ok"
+            if p[0] == "launch" and len(p) == 2 and self.bridge:
+                self.bridge.launch.emit(p[1])
+                return "ok"
+            if p[0] == "owner" and len(p) == 2 and self.bridge:
+                self.bridge.owner.emit(p[1])
                 return "ok"
             if p[0] == "setting" and p[1] in ("auto", "controls", "android"):
                 if self.bridge is None:

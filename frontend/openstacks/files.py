@@ -315,7 +315,8 @@ class FileTransferDialog(QDialog):
             return
         dest = host_downloads()
         if not transfer.host_name_ok(e["name"]):    # never joined onto a host path
-            self.status.setText(f"{e['name']!r}: name not usable on this computer")
+            self.status.setText(f"{e['name']!r} can't be saved on this computer: "
+                                f"{transfer.host_name_problem(e['name'])}")
             return
 
         def fetch():
@@ -323,7 +324,7 @@ class FileTransferDialog(QDialog):
             # host path, and an existing download is not overwritten ("x (2).jpg")
             tmp = Path(tempfile.mkdtemp(dir=self._tmp))
             try:
-                src, _ = transfer.pull_tree(self.adb, remote, tmp)
+                src, _ = transfer.pull_tree(self.adb, remote, tmp)    # a file: nothing inside
                 return transfer.place(src, dest)
             finally:
                 transfer.rmtree(tmp)
@@ -399,21 +400,39 @@ class FileTransferDialog(QDialog):
         out = Path(tempfile.mkdtemp(dir=self._tmp))
         bad = [r for r in remotes if not transfer.host_name_ok(posixpath.basename(r.rstrip("/")))]
         if bad:                  # never joined onto a host path ("..\\x", "C:x", "CON" ...)
-            self.status.setText(f"{posixpath.basename(bad[0])!r}: name not usable on this "
-                                "computer")
+            n = posixpath.basename(bad[0].rstrip("/"))
+            self.status.setText(f"{n!r} can't be saved on this computer: "
+                                f"{transfer.host_name_problem(n)}")
             return []
+        # the fetch runs in a worker thread while this loop keeps the window painting (a
+        # drag needs the files before it starts, so the call itself stays synchronous)
+        res: dict = {"skipped": 0, "err": None}
+
+        def fetch():
+            try:
+                for r in remotes:             # names inside folders checked (NOTES 10af.3)
+                    _top, skipped = transfer.pull_tree(self.adb, r, out)
+                    res["skipped"] += len(skipped)
+            except (AdbError, OSError) as e:
+                res["err"] = e
+        import threading
+        th = threading.Thread(target=fetch, daemon=True)
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
-        QApplication.processEvents()
         try:
-            for r in remotes:                 # names inside folders checked (NOTES 10af.3)
-                transfer.pull_tree(self.adb, r, out)
-        except (AdbError, OSError) as e:
-            self.status.setText(f"drag failed: {e}")
-            return []
+            th.start()
+            while th.is_alive():
+                QApplication.processEvents()
+                th.join(0.03)
         finally:
             QApplication.restoreOverrideCursor()
-        self.status.setText("Drop into Explorer to save.")
+        if res["err"] is not None:
+            self.status.setText(f"drag failed: {res['err']}")
+            return []
+        self.status.setText("Drop into Explorer to save."
+                            + (f" {res['skipped']} entries inside folders skipped (links, "
+                               "unreadable, or names not usable on this computer)."
+                               if res["skipped"] else ""))
         return [out / posixpath.basename(r.rstrip("/")) for r in remotes
                 if transfer._child_of(out / posixpath.basename(r.rstrip("/")), out)]
 

@@ -317,7 +317,9 @@ def hmp_value(out: str):
 
 # Shutdown (NOTES 10af.1): QEMU exits ~0.3 s after `quit`; past this it is killed.
 SHUTDOWN_EXIT_WAIT = 5.0
-SYNC_TIMEOUT = 4.0           # adb connect + `shell sync` in the guest, in total
+SYNC_REACH_TIMEOUT = 4.0     # adb connect + get-state: an unreachable guest is skipped fast
+SYNC_FLUSH_TIMEOUT = 20.0    # `shell sync` of a reachable guest (its flush must finish)
+QUIT_TRIES = 3               # `quit` attempts, 1 s apart, before waiting for the exit
 
 
 def hmp_many(port: int, commands: list[str], timeout: float = 3.0) -> list[str]:
@@ -778,8 +780,11 @@ class QemuEngine:
     def get(self, name: str) -> "QemuInstance | None":
         return self.instances.get(name)
 
-    def stop(self, name: str, timeout: float = SHUTDOWN_EXIT_WAIT,
-             force: bool = False) -> bool:
+    def _stop_launched(self, name: str, timeout: float = SHUTDOWN_EXIT_WAIT,
+                       force: bool = False) -> bool:
+        """`quit` (or with force a kill) on a QEMU this process launched, through its handle.
+        No guest sync: internal to shutdown(), which syncs first. Callers use shutdown()
+        (NOTES 10af.9; this was the public stop() and lost the guest's last writes)."""
         obj = self.instances.get(name)
         if obj is None:
             return False
@@ -1053,7 +1058,7 @@ class QemuEngine:
         self.stopping.add(inst.name)
         try:
             t0 = time.monotonic()
-            synced = self._sync_guest(inst)
+            synced = self._sync_guest(inst)         # "done" | "unreachable" | ... | None
             t1 = time.monotonic()
             ok = self._shutdown(inst, timeout)
             t2 = time.monotonic()
@@ -1062,7 +1067,7 @@ class QemuEngine:
         if synced is not None:
             # appended only now: lines written while QEMU runs are overwritten by its own
             # output (its inherited handle writes at its own offset, not at the end)
-            self._log(inst.name, f"shutdown: guest sync {'done' if synced else 'FAILED (adb)'} "
+            self._log(inst.name, f"shutdown: guest sync {synced} "
                                  f"in {t1 - t0:.2f}s, QEMU "
                                  + (f"gone {t2 - t1:.2f}s after quit" if t2 - t1 < timeout
                                     else f"killed after {timeout:.0f}s"))
@@ -1075,14 +1080,40 @@ class QemuEngine:
                 pass
         return ok
 
-    def _sync_guest(self, inst: Instance) -> bool | None:
+    def _mon_lock(self, name: str) -> threading.Lock:
+        with self._mic_lock:
+            return self._mon_locks.setdefault(name, threading.Lock())
+
+    def _send_quit(self, name: str, port: int, alive) -> None:
+        """`quit` on the monitor, which serves one client at a time: hold the per-instance
+        monitor lock (the microphone/camera setters and pollers take it), so their connection
+        cannot be the reason `quit` never arrives, and try again (QUIT_TRIES, 1 s apart)
+        while QEMU is still there (NOTES 10af.9)."""
+        lock = self._mon_lock(name)
+        got = lock.acquire(timeout=6.0)           # a setter holds it for one 5 s exchange at most
+        try:
+            for _ in range(QUIT_TRIES):
+                try:
+                    hmp_many(port, ["quit"], timeout=2.0)
+                except OSError:
+                    pass
+                for _ in range(20):
+                    if not alive():
+                        return
+                    time.sleep(0.05)
+        finally:
+            if got:
+                lock.release()
+
+    def _sync_guest(self, inst: Instance) -> str | None:
         """The guest ignores system_powerdown, and `quit` alone drops whatever the guest has
         not written back yet (a file written a second before `quit` was gone after the next
         boot, with a journal recovery). Flush its page cache first."""
         if self.pid(inst.name) is None:
             return None
         from .adb import Adb
-        return Adb(port=int(inst.adb_port), adb_path=self.adb_path).sync_guest(SYNC_TIMEOUT)
+        return Adb(port=int(inst.adb_port), adb_path=self.adb_path).sync_guest(
+            SYNC_REACH_TIMEOUT, SYNC_FLUSH_TIMEOUT)
 
     def _log(self, name: str, line: str) -> None:
         try:
@@ -1093,14 +1124,11 @@ class QemuEngine:
 
     def _shutdown(self, inst: Instance, timeout: float) -> bool:
         if inst.name in self.instances:
-            return self.stop(inst.name, timeout=timeout)
+            return self._stop_launched(inst.name, timeout=timeout)
         pid = self.pid(inst.name)
         if pid is None or not _is_qemu(pid):
             return True
-        try:
-            self.monitor(inst, "quit", timeout=2.0)
-        except OSError:
-            pass
+        self._send_quit(inst.name, int(inst.monitor_port), lambda: _pid_alive(pid))
         for _ in range(int(timeout * 20)):
             if not _pid_alive(pid):
                 break
@@ -1345,10 +1373,9 @@ class QemuInstance:
         if not self.is_running():
             return True
         if not force:
-            try:
-                self.monitor_command("quit")
-            except OSError:
-                pass
+            port = self.monitor_port
+            if port is not None:
+                self.engine._send_quit(self.name, port, lambda: self.poll() is None)
             for _ in range(int(timeout * 20)):
                 if self.poll() is not None:
                     return True
@@ -1410,7 +1437,7 @@ if __name__ == "__main__":  # pragma: no cover
                 while eng.is_running(inst):
                     time.sleep(1)
             except KeyboardInterrupt:
-                eng.stop(name)
+                eng.shutdown(inst)
     else:
         argv, warn = eng.build_argv(inst, store.global_settings)
         print(subprocess.list2cmdline(argv))

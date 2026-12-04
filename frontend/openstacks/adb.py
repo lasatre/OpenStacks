@@ -320,20 +320,30 @@ class Adb:
         line = " ".join(shlex.quote(c) for c in cmd)
         return self._run("shell", self.SHELL_PREFIX + line, timeout=timeout)
 
-    def sync_guest(self, timeout: float = 4.0) -> bool:
+    def sync_guest(self, reach: float = 4.0, flush: float = 20.0) -> str:
         """`sync` in the guest before QEMU is stopped (shutdown: the guest ignores
         system_powerdown, and a bare `quit` loses what is still in the guest's page cache).
-        Bounded: one `adb connect` and one `shell sync` within `timeout` in total; any
-        failure (adb missing, guest not booted, hung) returns False and the caller goes on."""
-        t_end = time.monotonic() + timeout
+        Two bounds (NOTES 10af.9): reaching the guest (`adb connect` + `get-state` within
+        `reach` s) is skipped fast when adb is missing or the guest is not up; a reachable
+        guest gets `flush` s for the sync itself, since killing the adb client does not stop
+        a flush that is still running and `quit` would then cut it. Returns "done",
+        "unreachable" (adb missing, guest booting or gone) or "timeout"/"failed" (the guest
+        answered but the sync did not finish)."""
+        t_end = time.monotonic() + reach
         try:
             if not self._connected:
                 self._run("connect", self.serial, device=False,
                           timeout=max(0.5, min(2.0, t_end - time.monotonic())))
-            self._run("shell", "sync", timeout=max(0.5, t_end - time.monotonic()))
-            return True
+            if self._run("get-state", timeout=max(0.5, t_end - time.monotonic())).strip() \
+                    != "device":
+                return "unreachable"
         except AdbError:
-            return False
+            return "unreachable"
+        try:
+            self._run("shell", "sync", timeout=flush)
+            return "done"
+        except AdbError as e:
+            return "timeout" if "timed out" in str(e) else "failed"
 
     def install(self, apk, timeout: float = 600.0) -> str:
         """adb install -r <apk>, or install-multiple -r for a list of split
@@ -430,6 +440,16 @@ class Adb:
                            f"{(proc.stderr or b'').decode(errors='replace').strip()[:200]}")
         return proc.stdout or b""
 
+    def exec_out_stream(self, *cmd: str):
+        """`adb exec-out <cmd>` as a running process with its stdout as a pipe (big outputs:
+        the caller reads, then waits and kills on error). Arguments are shell-quoted."""
+        exe = self._require()
+        self.ensure_connected()
+        line = " ".join(shlex.quote(c) for c in cmd)
+        return subprocess.Popen([exe, "-s", self.serial, "exec-out", line],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
     def screencap_raw(self, timeout: float = 10.0) -> tuple[int, int, int, bytes]:
         """`exec-out screencap` without -p: (width, height, pixel format, pixels). The raw
         dump costs the guest about 0.07 s of CPU where the PNG encode costs about 0.45 s
@@ -438,12 +458,26 @@ class Adb:
         the size. Format 1 = RGBA_8888, 2 = RGBX_8888, 5 = BGRA_8888."""
         import struct
         exe = self._require()
-        try:
-            proc = subprocess.run([exe, "-s", self.serial, "exec-out", "screencap"],
-                                  capture_output=True, timeout=timeout,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except subprocess.TimeoutExpired as e:
-            raise AdbError("adb timed out: exec-out screencap") from e
+
+        def grab():
+            try:
+                return subprocess.run([exe, "-s", self.serial, "exec-out", "screencap"],
+                                      capture_output=True, timeout=timeout,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.TimeoutExpired as e:
+                raise AdbError("adb timed out: exec-out screencap") from e
+        proc = grab()
+        err = (proc.stderr or b"").decode(errors="replace").lower()
+        if proc.returncode != 0 and ("not found" in err or "offline" in err
+                                     or "no devices" in err):
+            # the adb server lost the device (restarted, `adb kill-server`): connect once and
+            # retry, instead of failing every time (NOTES 10af.9); a working device never
+            # pays for the connect
+            try:
+                self.connect()
+            except AdbError:
+                pass
+            proc = grab()
         out = proc.stdout or b""
         if proc.returncode != 0 or len(out) < 12:
             raise AdbError(f"screencap failed rc={proc.returncode}: "

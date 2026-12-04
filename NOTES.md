@@ -1906,6 +1906,59 @@ when it is plugged in), Linux.
 - **Open-file cap for every share slot.** `shfl_limits_init` ran only when slot 0 had a share; it
   now runs at every realize (it only logs when it lowers the cap). `nofile_qtest.py` passes.
 
+### 10af.9 Review round: shutdown, thumbnails, export over adb
+
+**Shutdown.** (1) The sync had one 4 s bound for everything, so a guest still flushing had its adb
+client killed and then got `quit`. Now two bounds (`Adb.sync_guest`): reaching the guest (`adb
+connect` + `get-state` = device, 4 s) is skipped fast when adb is missing or the guest is not up; a
+reachable guest gets 20 s for the `sync` itself. The qemu log says which case happened (`guest sync
+done|unreachable|timeout|failed`). (2) `quit` goes through `_send_quit`: it holds the per-instance
+monitor lock that the microphone/camera setters and pollers take (QEMU's monitor serves one client),
+and tries up to three times, 1 s apart, before waiting for the exit and killing. (3) The public
+`QemuEngine.stop()` had no sync; it is now the internal `_stop_launched()` and every caller (the CLI
+`__main__` too) uses `shutdown()`. (4) Closing the manager stops all running instances in parallel
+threads (each joined for at most 40 s). Measured on Android13 with a thread calling
+`poll_microphone` in a loop (266518 polls, 85 answered) during the shutdown: 0.48 s, `guest sync
+done in 0.21s, QEMU gone 0.26s after quit`, the marker written just before survived the next boot.
+An unlocked `quit` also got through in that test (QEMU's listener queues the connection until the
+poller's short exchange ends), so the lock mainly covers the 5 s setter exchanges. Through the app
+(player window closed with Shut down while the webcam streamed): `guest sync done in 0.09s`, marker
+survived. Selftest `check_shutdown_quit`: a fake monitor while another thread holds the monitor lock
+for 1.5 s still gets `quit` (1.87 s); one that ignores `quit` is killed after the retries (5.9 s); the
+sync on a dead adb port returns "unreachable" in 2 s.
+
+**Thumbnails.** `screencap_raw` never connected: after `adb kill-server` the new server did not know
+the instances and every fetch failed silently. On a "not found"/"offline"/"no devices" failure it now
+runs `adb connect` once and retries (a working device never pays for it). Checked: manager running
+with Android13, Android7 and Pie64, `adb kill-server`, then Settings opened in Android13: its
+thumbnail showed Settings 15 s later (`manager_thumb_after_killserver.png`). Each fetch's QThread is
+deleted when it finishes (it used to stay a child of the window). Raw header sizes measured: Pie64
+(Android 9) and Android13 16 bytes (dataspace word present), Android 7 12 bytes; both handled.
+
+**Export over adb.** Per-file pulls cost about 30 ms each: a folder of 500 small files (5 x 100) took
+**17.9 s** from Android13. Now the folder is copied as one `tar -c` stream over `adb exec-out`
+(`_pull_tree_tar`; tar is in all four images: toybox 0.8.6 on 13, 0.7.6 on 9, toolbox tar on 7.1),
+written out here member by member with Python's tarfile in stream mode, never with tar's or adb's
+own extraction: every path component through `host_name_ok`, no `.`/`..`/empty components, one top
+folder only, only folders and regular files created (O_EXCL, inside the private temp folder), links,
+hard links and devices skipped. Same 500 files: **0.3 s**, identical content (`diff -r`). The guest's
+`readlink -f` resolves a symlink given as the exported path (Android 7's readlink has no `-f`: the
+stream then starts with a symlink and that item falls back to the find route). Without tar the find
+route stays, now one adb call (three finds in one `sh`). Unreadable entries are no longer silent:
+tar's and find's complaints go to a guest temp file and are counted into the skipped total ("N
+unreadable entries (permission denied)"). Rejected top-level names say why (`host_name_problem`: a
+reserved device name, a character Windows does not allow, a trailing dot...). The file browser's
+drag-out fetch runs in a worker thread (the window keeps painting; the drag still waits for the
+files) and its status line shows the skipped count. Checked on Android13 and Android 7, tar route and
+forced find route: a folder with `..\..\pwned.txt`, `a\b.txt`, `CON`, `bad:dir/inner.txt`, a
+symlink, a `chmod 000` folder, a 300 KB random file and a 120+120-character path: good entries
+arrived, 7 skipped (8 on the find route, where adb itself cannot write the over-260-character path),
+nothing outside the destination; a 3 MB random file from Android 7 has the same md5 on both sides
+(`export_evil_tar.txt`, `export_evil_find.txt`, `export500_*.txt`). New selftest
+`check_export_tar_stream`: a crafted tar with `..` members, a backslash name, an absolute path, a
+second top folder, symlink/hard link out, a device and a member under a skipped folder creates
+nothing outside and passes the good files and the unreadable count.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

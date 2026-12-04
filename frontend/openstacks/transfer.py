@@ -79,6 +79,26 @@ def host_name_ok(name: str) -> bool:
     return True
 
 
+def host_name_problem(name: str) -> str:
+    """Why a guest file name cannot be one host path component ("" when it can), for
+    messages (NOTES 10af.9). Same rules as host_name_ok."""
+    if host_name_ok(name):
+        return ""
+    if not name or name in (".", ".."):
+        return "not a file name"
+    if "/" in name or "\\" in name:
+        return "contains a slash or backslash"
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return "contains control characters"
+    if sys.platform == "win32":
+        if any(c in ':*?"<>|' for c in name):
+            return 'contains a character Windows does not allow (: * ? " < > |)'
+        if name[-1] in ". ":
+            return "ends with a dot or a space, which Windows drops"
+        return "a name Windows reserves for devices (CON, NUL, COM1, ...)"
+    return "not usable here"
+
+
 def _child_of(src: Path, parent: Path) -> bool:
     """src is a direct entry of parent (lexically) and not a link or junction."""
     if os.path.dirname(os.path.abspath(src)) != os.path.abspath(parent):
@@ -423,36 +443,174 @@ def upload(adb: Adb, host_folder: str, paths: list[str], dest: str, log: Log = N
     return _summary("uploaded", done, failed, f"to {dest}")
 
 
-def _guest_find(adb: Adb, remote: str, test: list[str]) -> list[bytes]:
-    """Paths under `remote` (itself included) matching a find test, NUL-separated so any
-    name survives. -H: a symlink given as `remote` itself is followed (as adb pull did),
-    links inside are not."""
-    # through sh: find's complaints (an unreadable folder) must not mix into the list
-    script = " ".join(["find", "-H", _q(remote)] + [_q(t) for t in test]
-                      + ["-print0", "2>/dev/null;", "true"])
+_MARK = b"//"                   # never a find path (they start with the folder, no "//")
+
+
+def _guest_list(adb: Adb, remote: str) -> tuple[list[bytes], list[bytes], list[bytes], int]:
+    """(folders, regular files, other entries, unreadable count) under `remote`, itself
+    included: one adb call (three finds in one sh; the second and third walk a cached tree),
+    NUL-separated so any name survives. -H: a symlink given as `remote` itself is followed
+    (as adb pull did), links inside are not. find's complaints (an unreadable folder) go to
+    a guest temp file and are only counted, so they cannot mix into the list (NOTES 10af.9)."""
+    r = _q(remote)
+    script = (f"T=/data/local/tmp/.ost_find.$$; find -H {r} -type d -print0 2>$T; "
+              f"printf '\\0//\\0'; find -H {r} -type f -print0 2>/dev/null; "
+              f"printf '\\0//\\0'; find -H {r} ! -type d ! -type f -print0 2>/dev/null; "
+              f"printf '\\0//\\0'; grep -c . $T; rm -f $T; true")
     out = adb.exec_out("sh", "-c", script, timeout=600)
-    return [p for p in out.split(b"\0") if p]
+    parts = out.split(b"\0")
+    groups: list[list[bytes]] = [[]]
+    for p in parts:
+        if p == _MARK:
+            groups.append([])
+        elif p:
+            groups[-1].append(p)
+    while len(groups) < 4:
+        groups.append([])
+    try:
+        bad = int((groups[3][0] if groups[3] else b"0").strip() or 0)
+    except ValueError:
+        bad = 0
+    return groups[0], groups[1], groups[2], bad
+
+
+class _TailReader:
+    """File-like wrapper keeping the last bytes read: the guest's trailer line after the tar
+    archive may already sit in tarfile's read-ahead."""
+
+    def __init__(self, f):
+        self.f, self.tail = f, b""
+
+    def read(self, n=-1):
+        d = self.f.read(n)
+        self.tail = (self.tail + d)[-65536:]
+        return d
+
+
+def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
+                   skipped: list[str]) -> Optional[Path]:
+    """Copy `remote` as one `tar -c` stream over `adb exec-out` and write it out here, member
+    by member, never with tar's or adb's own extraction: every path component is checked with
+    host_name_ok, only folders and regular files are created (O_EXCL, inside `tmp`), links and
+    devices are skipped. One adb call for the whole tree, where per-file pulls cost about 30 ms
+    each (NOTES 10af.9). None when the guest has no tar (the caller pulls file by file).
+    Unreadable entries (tar's complaints, counted in a guest temp file) are reported in
+    `skipped` as a count line."""
+    import shutil as _sh
+    import tarfile
+    marker = b"OST_TAR_END "
+    r = _q(remote)
+    script = ("command -v tar >/dev/null 2>&1 || { printf 'OST_NO_TAR'; exit 0; }; "
+              f"R=$(readlink -f {r}) || R={r}; T=/data/local/tmp/.ost_tar.$$; "
+              'cd "$(dirname "$R")" && tar -cf - "$(basename "$R")" 2>$T; '
+              "printf '\\n" + marker.decode() + "%s\\n' \"$(grep -v 'had errors' $T | grep -c .)\"; rm -f $T; true")
+    proc = adb.exec_out_stream("sh", "-c", script)
+    try:
+        head = proc.stdout.peek(16)[:10] if hasattr(proc.stdout, "peek") else b""
+        if head.startswith(b"OST_NO_TAR"):
+            return None
+        root_abs = os.path.abspath(tmp)
+        top = tmp / name
+        first = None
+        made_top = False
+        tail = _TailReader(proc.stdout)   # tarfile reads ahead past the archive's end
+        with tarfile.open(fileobj=tail, mode="r|", encoding="utf-8",
+                          errors="surrogateescape") as tf:
+            for m in tf:
+                path = m.name.rstrip("/")
+                while path.startswith("./"):
+                    path = path[2:]
+                comps = path.split("/")
+                if first is None:
+                    first = comps[0]
+                ok_name = comps[0] == first and all(c and c not in (".", "..") for c in comps)
+                rel = comps[1:]
+                try:
+                    for c in rel:
+                        c.encode("utf-8")            # no undecodable bytes
+                except UnicodeEncodeError:
+                    ok_name = False
+                if not ok_name or not all(host_name_ok(c) for c in rel):
+                    skipped.append(m.name)
+                    continue
+                dst = top.joinpath(*rel)
+                if not os.path.abspath(dst).startswith(root_abs + os.sep):
+                    skipped.append(m.name)
+                    continue
+                if not rel:                          # the exported entry itself
+                    if m.isdir():
+                        os.mkdir(top)
+                        made_top = True
+                    elif m.isreg():
+                        with tf.extractfile(m) as src, open(top, "xb") as out:
+                            _sh.copyfileobj(src, out, 1 << 20)
+                        made_top = True
+                    else:
+                        return None                  # a link the guest's readlink could not
+                    continue                         # resolve (Android 7): find + pull it
+                if not made_top or not dst.parent.is_dir():
+                    skipped.append(m.name)           # under a skipped folder
+                    continue
+                try:
+                    if m.isdir():
+                        os.mkdir(dst)
+                    elif m.isreg():
+                        with tf.extractfile(m) as src, open(dst, "xb") as out:
+                            _sh.copyfileobj(src, out, 1 << 20)
+                    else:
+                        skipped.append(m.name)       # link, device, fifo
+                except FileExistsError:              # "A" and "a": one host name
+                    skipped.append(m.name)
+        rest = tail.tail + proc.stdout.read()
+        i = rest.rfind(marker)
+        if i >= 0:
+            try:
+                bad = int(rest[i + len(marker):].split()[0])
+            except (ValueError, IndexError):
+                bad = 0
+            if bad:
+                skipped.append(f"{bad} unreadable entr{'y' if bad == 1 else 'ies'} "
+                               "(permission denied)")
+        if not made_top:
+            raise OSError(f"{remote}: not found, not readable or not a regular file/folder")
+        return top
+    except tarfile.TarError as e:
+        raise OSError(f"{remote}: not found or not readable (tar: {e})") from e
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
 
 
 def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None) -> tuple[Path, list[str]]:
     """Copy a guest file or folder into `tmp` over adb without ever letting a guest name
-    reach a host path unchecked (NOTES 10af.3). `adb pull <folder>` joins the guest's child
-    names onto the host path itself: a child named `..\\x` would leave the folder on Windows
-    with an adb that does not check (adb 35 refuses the whole folder instead). So: list the
-    tree with `find`, check every component with host_name_ok, create the folders here, and
-    pull each file onto a host file this function created first (O_EXCL). A file that turned
-    into a folder meanwhile cannot be pulled onto that file ("not a directory"), so adb never
-    creates guest-named entries. Returns the copy and the guest paths that were skipped
-    (unusable names, links and other non-regular files, unreadable entries)."""
+    reach a host path unchecked (NOTES 10af.3, 10af.9). `adb pull <folder>` joins the
+    guest's child names onto the host path itself: a child named `..\\x` would leave the
+    folder on Windows with an adb that does not check (adb 35 refuses the whole folder
+    instead). First choice: one `tar -c` stream written out here entry by entry
+    (_pull_tree_tar). Without tar in the guest: list the tree with `find`, check every
+    component with host_name_ok, create the folders here, and pull each file onto a host
+    file this function created first (O_EXCL); a file that turned into a folder meanwhile
+    cannot be pulled onto that file ("not a directory"), so adb never creates guest-named
+    entries. Returns the copy and what was skipped (unusable names, links and other
+    non-regular files, unreadable entries)."""
     log = log or (lambda s: None)
     remote = remote.rstrip("/") or "/"
     rb = remote.encode()
     name = posixpath.basename(remote)
     top = tmp / name
-    dirs = _guest_find(adb, remote, ["-type", "d"])
-    files = _guest_find(adb, remote, ["-type", "f"])
-    others = _guest_find(adb, remote, ["!", "-type", "d", "!", "-type", "f"])
+    skipped: list[str] = []
+    got = _pull_tree_tar(adb, remote, tmp, name, skipped)
+    if got is not None:
+        _log_skipped(log, name, skipped)
+        return got, skipped
+    dirs, files, others, unreadable = _guest_list(adb, remote)
     skipped = [p.decode(errors="replace") for p in others]
+    if unreadable:
+        skipped.append(f"{unreadable} unreadable folder{'s' if unreadable > 1 else ''} "
+                       "(permission denied)")
     if rb in files:
         entries = [(rb, "f")]
     elif rb in dirs:
@@ -495,12 +653,16 @@ def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None) -> tuple[Path, 
             if p == rb:
                 raise OSError(str(e)) from e
             skipped.append(shown)
+    _log_skipped(log, name, skipped)
+    return top, skipped
+
+
+def _log_skipped(log, name: str, skipped: list[str]) -> None:
     for s in skipped[:20]:
         log(f"{name}: skipped {s!r} (link, special file, unreadable or a name not usable "
             "on this computer)")
     if len(skipped) > 20:
         log(f"{name}: ... and {len(skipped) - 20} more skipped")
-    return top, skipped
 
 
 def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
@@ -528,8 +690,9 @@ def export_files(adb: Adb, host_folder: str, remotes: list[str], local_dir: str,
             if not host_name_ok(name):
                 # never joined onto a host path: "..\\Documents", "C:x", "\\\\server\\x",
                 # "CON" ... (a guest app chooses its file names)
-                failed.append((r, "name not usable on this computer"))
-                log(f"{name!r}: name not usable on this computer; skipped")
+                why = host_name_problem(name)
+                failed.append((r, f"name not usable on this computer: {why}"))
+                log(f"{name!r}: name not usable on this computer ({why}); skipped")
                 continue
             how = None
             if share is not None:

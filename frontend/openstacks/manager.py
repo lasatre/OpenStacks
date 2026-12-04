@@ -534,11 +534,15 @@ class ManagerWindow(QMainWindow):
             return
         self._thumb_pending.add(inst.name)
         self._thumb_due[inst.name] = now + THUMB_INTERVAL
-        self._thumb_threads = [t for t in self._thumb_threads if t.isRunning()]
         adb = Adb(port=inst.adb_port,
                   adb_path=self.store.global_settings.resolved_adb_path() or None)
         th = _ThumbThread(inst, adb, self)
         th.done.connect(self._thumb_ready)
+        # one QThread per fetch (every 5 s per instance): freed when it ends, not kept
+        # as a child of the window for the session (NOTES 10af.9)
+        th.finished.connect(lambda t=th: self._thumb_threads.remove(t)
+                            if t in self._thumb_threads else None)
+        th.finished.connect(th.deleteLater)
         th.start()
         self._thumb_threads.append(th)
 
@@ -872,13 +876,21 @@ class _LaunchThread(QThread):
 
 
 def _shutdown_all(store: Store) -> None:
-    """Instance manager closed: no UI is left to use the VMs, stop them all."""
-    for inst in store.instances():
+    """Instance manager closed: no UI is left to use the VMs, stop them all, in parallel
+    (each one's guest sync and quit takes a moment; NOTES 10af.9)."""
+    import threading
+
+    def one(inst):
         try:
             if qemu_engine.is_running(inst):
                 qemu_engine.shutdown(inst)
         except Exception:                      # never block the exit
             pass
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in store.instances()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(40)                             # sync bound + quit + kill wait, with margin
 
 
 def main() -> None:

@@ -952,6 +952,9 @@ def check_export_hostile_names() -> None:
         def exec_out(self, *cmd, timeout=0):
             return b""                                   # find: nothing there
 
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(b"OST_NO_TAR")              # no tar: the find route
+
     with tempfile.TemporaryDirectory(prefix="ostpoc_") as d:
         prof = Path(d) / "Users" / "victim"
         docs = prof / "Documents"
@@ -1005,18 +1008,19 @@ def check_export_adb_tree() -> None:
     class FakeTreeAdb:
         pulls: list = []
 
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(b"OST_NO_TAR")              # this guest has no tar: find route
+
         def exec_out(self, *cmd, timeout=0):
-            argv = _shlex.split(cmd[2])                  # sh -c "find -H <p> <test> ..."
-            root, test = argv[2], argv[3:argv.index("-print0")]
-            hits = []
-            for path, (kind, _) in sorted(tree.items()):
-                if path != root and not path.startswith(root + "/"):
-                    continue
-                if test == ["-type", "d"] and kind == "d" or \
-                        test == ["-type", "f"] and kind == "f" or \
-                        test[0] == "!" and kind not in "df":
-                    hits.append(path.encode())
-            return b"\0".join(hits) + (b"\0" if hits else b"")
+            argv = _shlex.split(cmd[2])                  # sh -c "...find -H <p> -type d..."
+            root = argv[argv.index("find") + 2]
+            out = b""
+            for want in ("d", "f", "o"):
+                hits = [path.encode() for path, (kind, _) in sorted(tree.items())
+                        if (path == root or path.startswith(root + "/"))
+                        and (kind == want or want == "o" and kind not in "df")]
+                out += b"".join(h + b"\0" for h in hits) + b"\0//\0"
+            return out + b"0\n"
 
         def pull(self, remote, local):
             self.pulls.append(remote)
@@ -1092,6 +1096,92 @@ def check_nofile_qtest() -> None:
     _record(PASS if r.returncode == 0 else FAIL, "open-file limit qtest (soft = hard, cap)",
             "; ".join(fails[:2]) or r.stdout.strip().splitlines()[-1:][0] if r.stdout.strip()
             else r.stderr[-200:])
+
+
+class _FakeProc:
+    """A finished `adb exec-out` process whose stdout is `data` (selftest fakes)."""
+
+    def __init__(self, data: bytes):
+        import io
+        self.stdout = io.BufferedReader(io.BytesIO(data))
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def check_export_tar_stream() -> None:
+    """Export over adb, tar route (NOTES 10af.9): the guest's `tar -c` stream is written out
+    here entry by entry. A hostile archive (members with "..", a backslash name, an absolute
+    path, a different top folder, a symlink and a hard link pointing outside, a device, a
+    member under a skipped folder) must create nothing outside the destination, and the
+    good entries and the unreadable count must come through."""
+    import io
+    import os
+    import tarfile
+    from . import transfer
+
+    def tar_bytes(members) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            for name, kind, data in members:
+                ti = tarfile.TarInfo(name)
+                if kind == "d":
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                elif kind == "f":
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+                elif kind == "l":
+                    ti.type, ti.linkname = tarfile.SYMTYPE, data.decode()
+                    tf.addfile(ti)
+                elif kind == "h":
+                    ti.type, ti.linkname = tarfile.LNKTYPE, data.decode()
+                    tf.addfile(ti)
+                elif kind == "c":
+                    ti.type = tarfile.CHRTYPE
+                    tf.addfile(ti)
+        return buf.getvalue()
+
+    bs = "\\"
+    members = [("box", "d", b""), ("box/good.txt", "f", b"hello"), ("box/sub", "d", b""),
+               ("box/sub/deep.bin", "f", bytes(range(256))),
+               ("box/../escaped1.txt", "f", b"evil"), ("box/sub/../../escaped2.txt", "f", b"evil"),
+               (f"box/..{bs}..{bs}escaped3.txt", "f", b"evil"), ("/tmp/escaped4.txt", "f", b"evil"),
+               ("other/escaped5.txt", "f", b"evil"), ("box/lnk", "l", b"../../../../etc"),
+               ("box/hard", "h", b"/etc/passwd"), ("box/dev", "c", b""),
+               ("box/CON" if sys.platform == "win32" else "box/a/b", "d", b""),
+               ("box/CON/inner.txt" if sys.platform == "win32" else "box/x", "f", b"x")]
+    stream = tar_bytes(members) + b"\nOST_TAR_END 2\n"
+
+    class TarAdb:
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(stream)
+
+    with tempfile.TemporaryDirectory(prefix="osttar_") as d:
+        base = Path(d) / "a" / "b" / "c"
+        dest = base / "dest"
+        dest.mkdir(parents=True)
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(base / "tmp")
+        os.makedirs(tempfile.tempdir)
+        try:
+            res = transfer.export_files(TarAdb(), "", ["/sdcard/Download/box"], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        got = sorted(str(p.relative_to(dest)).replace(os.sep, "/") for p in dest.rglob("*"))
+        escaped = [str(p) for p in Path(d).rglob("escaped*")] + \
+            [str(p) for p in Path("/tmp").glob("escaped4.txt")]
+        want = ["box", "box/good.txt", "box/sub", "box/sub/deep.bin"] + \
+            ([] if sys.platform == "win32" else ["box/x"])
+        content = (dest / "box" / "sub" / "deep.bin").read_bytes() == bytes(range(256)) \
+            if (dest / "box" / "sub" / "deep.bin").exists() else False
+    ok = got == want and not escaped and content and "exported 1 of 1" in res and \
+        "entries inside folders skipped" in res
+    _record(PASS if ok else FAIL, "export over adb, tar stream: hostile members stay out",
+            f"copied={got} escaped={escaped} content={content}; {res[-110:]}")
 
 
 def check_shfl_host_c_test() -> None:
@@ -1397,13 +1487,24 @@ while True:
     c.close()
 """
     eng = QemuEngine()
-    for mode, want_rc0, limit in (("obey", True, 2.0), ("ignore", False, 4.5)):
-        p = subprocess.Popen([sys.executable, "-c", child, mode], stdout=subprocess.PIPE,
-                             text=True)
+    import threading
+    # "busy": another monitor user (the mic poller) holds the per-instance monitor lock for
+    # 1.5 s when the stop starts: quit waits for it instead of failing (NOTES 10af.9)
+    for mode, want_rc0, limit in (("obey", True, 2.0), ("busy", True, 3.5),
+                                  ("ignore", False, 8.0)):
+        p = subprocess.Popen([sys.executable, "-c", child,
+                              "ignore" if mode == "ignore" else "obey"],
+                             stdout=subprocess.PIPE, text=True)
+        holder = None
         try:
             port = int(p.stdout.readline())
             q = QemuInstance("selftest_sd", p, ["qemu", "-monitor",
                                                 f"telnet:127.0.0.1:{port},server,nowait"], eng)
+            if mode == "busy":
+                lk = eng._mon_lock("selftest_sd")
+                lk.acquire()
+                holder = threading.Timer(1.5, lk.release)
+                holder.start()
             t0 = time.monotonic()
             ok = q.stop(timeout=2.0)
             took = time.monotonic() - t0
@@ -1418,9 +1519,9 @@ while True:
     adb.path = adb.path or find_adb()
     if adb.path:
         t0 = time.monotonic()
-        r = adb.sync_guest(timeout=3.0)
+        r = adb.sync_guest(reach=3.0, flush=20.0)
         took = time.monotonic() - t0
-        _record(PASS if r is False and took < 5.0 else FAIL,
+        _record(PASS if r == "unreachable" and took < 5.0 else FAIL,
                 "shutdown: guest sync on a dead adb endpoint is bounded",
                 f"returned {r} in {took:.2f}s")
 
@@ -1590,6 +1691,7 @@ def main() -> int:
     check_transfer_host_side()
     check_export_hostile_names()
     check_export_adb_tree()
+    check_export_tar_stream()
     check_shfl_host_c_test()
     check_nofile_qtest()
     check_gamepad_native()

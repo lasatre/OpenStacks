@@ -370,27 +370,29 @@ def check_camera_helpers() -> None:
     # the frame mapping is only ever opened, never created (Windows: OpenFileMappingW)
     from .camera import _FrameMap
     import os as _os
-    name = (r"Local\openstacks-cam-selftest-absent" if sys.platform == "win32"
-            else f"/dev/shm/openstacks-cam-selftest-absent-{_os.getpid()}")
+    from .qemu_engine import camera_shm_prefix
+    pre = camera_shm_prefix(Instance(name="selftest"))        # where QEMU would put them
+    name = pre + ("absent" if sys.platform == "win32" else f"absent{_os.getpid()}")
     try:
         _FrameMap(name).close()
         bad.append("frame map created/opened a mapping that QEMU never made")
     except OSError:
         pass
     if sys.platform.startswith("linux"):
-        # a sparse frame file (holes SIGBUS on a full tmpfs) is refused, a reserved one is not
+        # a sparse frame file (an adopted pre-fix QEMU; holes SIGBUS on a full tmpfs) gets
+        # its pages reserved by the front-end; an allocated one is taken as it is
         from .camera import SHM_SIZE
         from .qemu_engine import _stranded
-        name = f"/dev/shm/openstacks-cam-selftest-sparse-{_os.getpid()}"
+        name = pre + f"sparse{_os.getpid()}"
         fd = _os.open(name, _os.O_RDWR | _os.O_CREAT | _os.O_EXCL, 0o600)
         try:
             _os.ftruncate(fd, SHM_SIZE)
             try:
                 _FrameMap(name).close()
-                bad.append("sparse frame file accepted")
-            except OSError:
-                pass
-            _os.posix_fallocate(fd, 0, SHM_SIZE)
+                if _os.fstat(fd).st_blocks * 512 < SHM_SIZE:
+                    bad.append("sparse frame file left sparse")
+            except OSError as e:
+                bad.append(f"sparse frame file refused although it could be reserved ({e})")
             try:
                 _FrameMap(name).close()
             except OSError as e:
@@ -1191,7 +1193,11 @@ def main() -> int:
     check_adopted_audio_driver()
     check_microphone_worker()
     check_camera_argv()
-    check_camera_helpers()
+    try:
+        check_camera_helpers()
+    except Exception as e:      # noqa: BLE001 - e.g. no usable /dev/shm: a result, not a crash
+        _record(FAIL, "camera helpers (crop, format pick, start bounds, YUYV)",
+                f"{type(e).__name__}: {e}")
     check_camera_c_test()
     check_camera_qtest()
     check_camera_bridge_offline()

@@ -140,6 +140,12 @@ brackets). Move an item to NOTES when it lands.
   the front-end's transform);
   frame scaling runs on the GUI thread (about 4 ms per 720p frame), move it to a worker if
   several instances stream at once.
+- **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
+  a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
+  a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's
+  processes) still unmounts under a running QEMU, which then dies with SIGBUS. Covering that
+  needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
+  e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
 - **Shared clipboard gaps** - text works both ways on the native display (NOTES 10ae). Open:
   the VNC display mode has no clipboard (the bridge rides the controls channel, which only the

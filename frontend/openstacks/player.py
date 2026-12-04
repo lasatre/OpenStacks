@@ -728,6 +728,13 @@ class PlayerPane(QWidget):
         apps that lock their orientation keep it, as on a phone."""
         cur = self.display.rotation() if self.native else 0
         target = 0 if cur & 1 else 1
+        # HD-Player's own command, gcall 0x3ed over the controls channel (no adb needed);
+        # pressed on the home screen it also sets the home rotation (rotation.py)
+        if self.controls is not None and self.controls.home_rotation.rotate_pressed(target):
+            self.flash(f"rotate: {('landscape', 'portrait')[target]} (gcall 0x3ed)"
+                       if self.inst.res_wh()[0] >= self.inst.res_wh()[1] else
+                       f"rotate: rotation {target} (gcall 0x3ed)")
+            return
         def job():
             self.adb.ensure_connected()
             self.adb.shell("settings", "put", "system", "accelerometer_rotation", "0")

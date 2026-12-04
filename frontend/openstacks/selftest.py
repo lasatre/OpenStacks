@@ -1558,6 +1558,45 @@ def check_gamepad_guide() -> None:
             f"fired={fired} keys sent for Guide={leaked}")
 
 
+def check_home_rotation() -> None:
+    """Home rotation (NOTES 10ag.1): gcall 0x3ed with the home rotation once when the launcher
+    returns rotated, nothing while an app is in front or when the rotation is already right,
+    one lock flip after RETRY_AFTER_S, and Rotate on the home screen moves the home rotation."""
+    from . import rotation as R
+    t = [0.0]
+    out: list[str] = []
+    h = R.HomeRotation(lambda l: out.append(l) or True, clock=lambda: t[0])
+    h.on_poll("app.lawnchair", 0)                               # boot: home, landscape
+    h.on_poll("com.android.settings", 1)                        # a portrait app
+    h.on_poll("com.android.settings", 1)
+    a = list(out)
+    h.on_poll("app.lawnchair", 1)                               # back home, still portrait
+    b = list(out)
+    t[0] += 0.5; h.on_poll("app.lawnchair", 1)                  # too early for the retry
+    c = list(out)
+    t[0] += 1.5; h.on_poll("app.lawnchair", 1)                  # retry: flip away and back
+    d = list(out)
+    t[0] += 1.5; h.on_poll("app.lawnchair", 1)                  # only one retry
+    e = list(out)
+    out.clear()
+    h.on_poll("app.lawnchair", 0)
+    sent = h.rotate_pressed(1)                                  # Rotate on the home screen
+    h.on_poll("app.lawnchair", 1); h.on_poll("com.cpuid.cpu_z", 1)
+    h.on_poll("app.lawnchair", 1)                               # home is portrait now
+    f = list(out)
+    h.on_poll("com.cpuid.cpu_z", 0); h.on_poll("app.lawnchair", 0)   # landscape app, home portrait
+    g = out[len(f):]
+    off = R.HomeRotation(lambda l: out.append(l) or True, enabled=False)
+    off.on_poll("app.lawnchair", 1); off.on_poll("x", 1); off.on_poll("app.lawnchair", 1)
+    closed = R.HomeRotation(lambda l: False)
+    closed.on_poll("x", 1); closed.on_poll("app.lawnchair", 1)
+    ok = (a == [] and b == ["g 1005 0"] and c == b and d == b + ["g 1005 1", "g 1005 0"]
+          and e == d and sent and f == ["g 1005 1"] and h.home_rot == 1
+          and g == ["g 1005 1"] and len(out) == 2 and closed.sent == [])
+    _record(PASS if ok else FAIL, "home rotation via gcall 0x3ed (launcher snap-back, Rotate)",
+            f"{a} {b} {d[len(b):]} {f} {g} home_rot={h.home_rot}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -1952,6 +1991,7 @@ def main() -> int:
     check_gamepad_native()
     check_gamepad_guide()
     check_gamepad_virtual_sdl()
+    check_home_rotation()
     check_hmp_parse()
     check_clipboard_helpers()
     check_clipboard_setting()

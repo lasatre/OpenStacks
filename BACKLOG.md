@@ -18,10 +18,6 @@ brackets). Move an item to NOTES when it lands.
   which games are opened.
 
 ## Display / UX
-- **Home screen stays portrait after a portrait app** - Android keeps rotation 1 when the
-  launcher returns, while BlueStacks snaps back to landscape (probably by forcing the
-  orientation over gcal / setGameOrientation; hcal 54 is its reply). The Rotate button works
-  around it [10o].
 - **Mouse wheel and multi-touch on the native display** - the embedded renderer window only
   forwards left-button drags (one finger) and keys [10m]. BlueStacks maps the wheel to
   scroll/zoom and has a multi-touch mode.

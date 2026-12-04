@@ -2027,6 +2027,47 @@ outside). The PoC scripts with the new marker: traversal, links, case collision,
 long paths all contained; truncations and the sparse bomb as above. Live: 500 files from Android13
 in 0.3 s, identical; hostile folder on Android13 and Android 7 as in 10af.9.
 
+## 10ag. Backlog batch B (home rotation, camera rotation, window size, wheel, VNC rotation, VNC clipboard)
+
+Display/UX BACKLOG items, one commit each on `backlog-b` (stacked on `backlog-a`). Evidence in
+`work/evidence/backlog-b/`.
+
+### 10ag.1 Home screen back to its rotation after a portrait app
+
+**Cause, measured** (spec `docs/re/home_rotation_spec.md` section 3, on Android13 and Pie64). BlueStacks'
+WindowManager hook turns the launcher's unspecified orientation into the *locked user rotation*,
+so the home screen only snaps back while the rotation mode is locked (case (a) of the spec).
+Apps switch it to free: launching CPU-Z on Android13 or the Dinosaur Unity game on Pie64 set
+`accelerometer_rotation=1` (`USER_ROTATION_FREE`; which component writes it was not traced). In free
+mode BlueStacks' rotation code keeps the last rotation, so after a portrait app (Settings forced
+portrait through `/data/downloads/.app.settings` `com.android.settings;small` on Android13, the
+portrait Dinosaur game on Pie64) Lawnchair stayed at `mRotation=1` with `mLastOrientation=-1`.
+With the mode locked at 0 the same sequence came back landscape by itself (Android13), so case
+(c) (a launcher orientation the hook does not normalize) does not apply to Lawnchair.
+HD-Player does nothing when the launcher returns; its Rotate button sends gcall 0x3ed.
+
+**Fix** (`openstacks/rotation.py`, `HomeRotation`): the controls session's 1.5 s adb poll now also
+emits package + rotation of the same poll (`PackageWatch.polled`) and the guest's HOME package
+(`cmd package resolve-activity`, once). When the launcher comes back to the front and the display
+is not at the home rotation, the front-end sends `g 1005 <home>` = gcall 0x3ed
+SetPreferredOrientation: the guest locks the mode at that rotation and re-evaluates
+(`setBstProposedRotation`). Once per launcher activation, within 6 s of it; if the rotation is
+still wrong 1.5 s after the send (the lock already held that rotation, so nothing was
+re-evaluated), one flip away and back. The Rotate button sends the same gcall instead of two adb
+`settings put` (adb stays the fallback when the controls channel is closed); pressed while the
+launcher is in front it also sets the home rotation, so a deliberately portrait home screen stays
+portrait. The home rotation starts at 0 (the panel's natural orientation, also for 720x1280
+instances) and is not saved. Skipped on Nougat images (Lawnchair 1.2 is portrait-only, 10r).
+Native display only for now (the poll and the channel live in the controls session).
+
+**Verified** (`work/evidence/backlog-b/rot_*.png`): Android13 CPU-Z (mode free) -> Settings
+(portrait) -> Home: landscape 2 s later, mode locked, `g 1005 0` sent once; Rotate on the home
+screen -> portrait home, CPU-Z -> Home stays portrait (no send), Rotate again -> landscape. Pie64:
+with the fix disabled Dinosaur -> Home stays portrait (free mode, rotation 1); enabled, landscape
+within a second. A boot whose Lawnchair came up portrait (the 10o case) was put back too. Selftest
+`check_home_rotation`. Not checked: Android 11 (same hook as 13 per the spec), Linux (no
+platform code involved).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

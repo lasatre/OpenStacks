@@ -22,6 +22,7 @@ import math
 AMP = 12.0              # % of the view per notch (a 900 px view: ~108 px, minus touch slop)
 SPEED = 350.0           # % of the view per second while a swipe moves
 HOLD_S = 0.10           # finger rests this long before lifting: no fling
+PENDING_MAX = 300.0      # leftover distance kept for the next swipe (a few screens)
 EDGE = 2.0              # fingers stay this far inside the view
 ZOOM_AMP = 8.0          # change of the finger distance per notch, % of the view width
 ZOOM_SPEED = 120.0
@@ -95,10 +96,13 @@ class WheelGestures:
                 self.pending = 0.0
             lo, hi = EDGE, 100.0 - EDGE
             want = self.target + sign * dist
-            self.target = max(lo, min(hi, want))
-            if want != self.target:       # clamped at the edge: the rest follows as a new swipe
-                self.pending = self.pending + (want - self.target)
-            self.rest_since = 0.0
+            new = max(lo, min(hi, want))
+            if want != new:               # clamped at the edge: the rest follows as a new swipe
+                self.pending = max(-PENDING_MAX, min(PENDING_MAX,
+                                                     self.pending + (want - new)))
+            if new != self.target:        # a finger already waiting at the edge keeps waiting,
+                self.target = new         # or a spin faster than HOLD_S would never lift it
+                self.rest_since = 0.0
             return
         if self.cid:
             self.reset()
@@ -151,8 +155,10 @@ class WheelGestures:
                     pend, axis = self.pending, self.axis
                     self.reset()
                     if pend:              # continue from the cursor with the leftover
-                        self._begin(axis, 1.0 if pend > 0 else -1.0, abs(pend),
-                                    *self._cursor, now)
+                        sg = 1.0 if pend > 0 else -1.0
+                        used = min(100.0 - 2 * EDGE, abs(pend))
+                        self._begin(axis, sg, used, *self._cursor, now)
+                        self.pending = sg * (abs(pend) - used)   # still more to go: carried on
                 return
             v, arrived = _step(self.pos[self.axis], self.target, SPEED, dt)
             self.pos[self.axis] = v

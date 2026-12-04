@@ -500,6 +500,10 @@ class Engine(QObject):
         return any(c.active and set(keys.MOUSE_WHEEL) & c.bound_names()
                    for c in self.controls)
 
+    def _wheel_blocked(self) -> bool:
+        """Pointer locked (aiming), or a Pan / exclusive touch active: no wheel gestures."""
+        return bool((self._caps and self._caps[2]) or self.exclusive or self.pan() is not None)
+
     def pan(self):
         from .runtime import Pan
         return next((c for c in self.controls if isinstance(c, Pan) and c.active), None)
@@ -541,8 +545,7 @@ class Engine(QObject):
                         n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
                         self.dispatch(n, True)
                         self.dispatch(n, False)
-                elif self.native_touch and not (self._caps and self._caps[2]) \
-                        and not self.exclusive and self.pan() is None:
+                elif self.native_touch and not self._wheel_blocked():
                     self.wheel.on_wheel(delta, mods, *self.cursor, now())
             elif kind == "M":
                 self.cursor = (self._pct(p[1]), self._pct(p[2]))
@@ -618,6 +621,9 @@ class Engine(QObject):
             if c.active:
                 c.tick(t)
         if self.wheel.active:
-            self.wheel.tick(t)
+            if self._wheel_blocked():
+                self.wheel.reset()       # a queued swipe must not start under an aim / skill
+            else:
+                self.wheel.tick(t)
         self.update_capture()
         self.ch.flush()

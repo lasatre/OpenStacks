@@ -2889,9 +2889,8 @@ static void gr_release_all_keys(void)
     g_btnFwd = 0;
 }
 
-static void gr_input_bh(void *opaque)
+static void gr_input_handle(GrInputEv *e)
 {
-    GrInputEv *e = (GrInputEv *)opaque;
     switch (e->kind) {
     case 0:
         if (e->down == 1 && (ost_input_buttons() & OST_BTN_LEFT)) {
@@ -2965,11 +2964,45 @@ static void gr_input_bh(void *opaque)
     g_free(e);
 }
 
+/* Input events come from the display's UI thread and are handled on the main loop, in the
+ * order they happened. One BH per event does not do that: QEMU's bottom halves run newest
+ * first (aio_bh_enqueue inserts at the head, aio_bh_poll takes the whole list and dequeues
+ * from the head), so events posted between two polls ran reversed (a key up before its
+ * down, F 0 / F 1 swapped). A mutex-protected FIFO is drained by a single BH, scheduled once
+ * while the queue is not empty. */
+static GMutex g_inMutex;
+static GQueue g_inQueue = G_QUEUE_INIT;
+static bool g_inScheduled;
+
+static void gr_input_drain(void *opaque)
+{
+    for (;;) {
+        g_mutex_lock(&g_inMutex);
+        GrInputEv *e = g_queue_pop_head(&g_inQueue);
+        if (!e) {
+            g_inScheduled = false;
+            g_mutex_unlock(&g_inMutex);
+            return;
+        }
+        g_mutex_unlock(&g_inMutex);
+        gr_input_handle(e);
+    }
+}
+
 static void gr_input_post(GrInputEv ev)
 {
     GrInputEv *e = g_new(GrInputEv, 1);
+    bool kick;
+
     *e = ev;
-    aio_bh_schedule_oneshot(qemu_get_aio_context(), gr_input_bh, e);
+    g_mutex_lock(&g_inMutex);
+    g_queue_push_tail(&g_inQueue, e);
+    kick = !g_inScheduled;
+    g_inScheduled = true;
+    g_mutex_unlock(&g_inMutex);
+    if (kick) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(), gr_input_drain, NULL);
+    }
 }
 
 static int g_orient;                 /* Phase-77: Surface.ROTATION_0..3 */

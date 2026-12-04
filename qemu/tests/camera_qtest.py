@@ -332,6 +332,17 @@ def main() -> int:
         fe.send(f"f 0 {W} {H}")
         fe.lines(0.5, until="a 0")
         check(q.readl(BAR1) == 1, "VM running again: frame delivered")
+        if not WIN:
+            # tmpfs holes SIGBUS whoever touches them when /dev/shm is full: all reserved
+            st = os.stat(shm)
+            check(st.st_blocks * 512 >= SHM_SIZE, f"frame file allocated ({st.st_blocks} blocks)")
+            # someone shrinks the file under QEMU: no SIGBUS, frames ignored from then on
+            q.writel(BAR0 + 0x20, 0)
+            q.writel(BAR1, 0)
+            os.truncate(shm, 4096)
+            fe.send(f"f 0 {W} {H}")
+            fe.lines(0.5)
+            check(proc.poll() is None, "frame file shrunk under QEMU: alive (no SIGBUS)")
         # front-end error text with control characters is logged escaped, rate-limited
         for _ in range(200):
             fe.send(b"e bad \x1b[31mtext\x07\n")

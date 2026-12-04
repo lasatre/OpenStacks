@@ -169,6 +169,10 @@ class _FrameMap:
             import stat
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size != SHM_SIZE:
                 raise OSError(f"{name}: not this user's {SHM_SIZE}-byte frame file")
+            # QEMU reserves every page (posix_fallocate): writing into a hole of a tmpfs file
+            # that is full or over quota (Fedora mounts /dev/shm with usrquota) would SIGBUS
+            if st.st_blocks * 512 < SHM_SIZE:
+                raise OSError(f"{name}: frame file not allocated (/dev/shm full?)")
             self._mm = mmap.mmap(fd, SHM_SIZE)
         finally:
             os.close(fd)
@@ -197,6 +201,24 @@ from PySide6.QtCore import QObject, QTimer, Qt, Signal          # noqa: E402
 from PySide6.QtNetwork import QAbstractSocket, QTcpSocket       # noqa: E402
 
 BUSY_TIMEOUT_S = 1.0           # a half whose `a <k>` never came is reused after this
+FRAME_ERRORS_MAX = 5           # this many failed conversions in a row: give up on the camera
+
+
+def cpu_frame_conversion() -> None:
+    """Keep QVideoFrame.toImage() off OpenGL (Linux/xcb). For a frame in CPU memory Qt 6.12
+    still makes a per-thread QRhi first (qEnsureThreadLocalRhi): with the OpenGL capability and
+    without Qt::AA_ForceRasterWidgets, a QOpenGLContext on a fallback surface. When GLX has no
+    usable driver, Qt's xcb GLX integration does not fail that create: it calls qFatal("Could
+    not initialize GLX") and the whole front-end aborts (Fedora 45 + the 0.4.1 AppImage: the
+    bundled libstdc++ kept Mesa from loading, NOTES 10ad). We want CPU pixels anyway, so
+    toImage's GPU round trip buys nothing; the front-end has no OpenGL widgets for the
+    attribute to affect. Windows keeps its D3D11 path (no qFatal there)."""
+    if sys.platform == "win32":
+        return
+    from PySide6.QtCore import QCoreApplication
+    attr = Qt.ApplicationAttribute.AA_ForceRasterWidgets
+    if not QCoreApplication.testAttribute(attr):
+        QCoreApplication.setAttribute(attr, True)
 
 
 class CameraBridge(QObject):
@@ -237,6 +259,7 @@ class CameraBridge(QObject):
         self._last = 0.0
         self.frames = 0
         self.dropped = 0
+        self._frame_errors = 0       # conversions that raised, in a row
         self._t_work = 0.0
         self._t_open = 0.0
         self._failed = False         # the last open failed (or the camera died): retry on
@@ -364,6 +387,7 @@ class CameraBridge(QObject):
     # -- camera ------------------------------------------------------------------------------
     def _create_capture(self, dev, fmt):
         """QCamera + session + sink for a device (selftest replaces this)."""
+        cpu_frame_conversion()
         from PySide6.QtMultimedia import QCamera, QMediaCaptureSession, QVideoSink
         cam = QCamera(dev, self)
         if fmt is not None:
@@ -423,7 +447,7 @@ class CameraBridge(QObject):
         self._cam.errorOccurred.connect(self._on_cam_error)
         self._sink.videoFrameChanged.connect(self._on_frame)
         self._device_name = dev.description()
-        self.frames = self.dropped = 0
+        self.frames = self.dropped = self._frame_errors = 0
         self._t_work = 0.0
         self._t_open = time.monotonic()
         self._busy = [0.0, 0.0]
@@ -501,6 +525,34 @@ class CameraBridge(QObject):
             self._fail(f"camera: {self._device_name} delivers no picture (in use by another "
                        "program, or blocked?); Android gets a black picture")
 
+    def _convert_and_write(self, frame, k: int) -> bool:
+        """One camera frame -> crop/scale to the guest's size -> BGRA into half k."""
+        img = frame.toImage()
+        if img.isNull():
+            return False
+        from PySide6.QtGui import QImage
+        tw, th = self._want
+        x, y, cw, ch = crop_rect(img.width(), img.height(), tw, th)
+        if (x, y, cw, ch) != (0, 0, img.width(), img.height()):
+            img = img.copy(x, y, cw, ch)
+        if (img.width(), img.height()) != (tw, th):
+            img = img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        img = img.convertToFormat(QImage.Format.Format_RGB32)   # B,G,R,X bytes (little endian)
+        if img.bytesPerLine() != tw * 4 or tw * th * 4 > SHM_HALF:
+            return False
+        self._map.write(k, img.constBits()[:tw * th * 4])
+        return True
+
+    def _give_up(self, text: str) -> None:
+        """The open camera is unusable: release it (deferred, not inside the sink's signal),
+        report once and retry only on a device/setting change, like a camera error."""
+        cam = self._cam
+        QTimer.singleShot(0, lambda c=cam: self._close_camera() if self._cam is c else None)
+        self._frame_errors = 0
+        self._failed = True
+        self._fail(text)
+
     def _free_half(self, now: float) -> int:
         for k in (self._next, 1 - self._next):
             if not self._busy[k] or now - self._busy[k] > BUSY_TIMEOUT_S:   # lost ack
@@ -517,27 +569,22 @@ class CameraBridge(QObject):
         if k < 0:
             self.dropped += 1          # QEMU still converting both halves
             return
-        img = frame.toImage()
-        if img.isNull():
-            return
-        from PySide6.QtGui import QImage
-        tw, th = self._want
-        x, y, cw, ch = crop_rect(img.width(), img.height(), tw, th)
-        if (x, y, cw, ch) != (0, 0, img.width(), img.height()):
-            img = img.copy(x, y, cw, ch)
-        if (img.width(), img.height()) != (tw, th):
-            img = img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
-                             Qt.TransformationMode.SmoothTransformation)
-        img = img.convertToFormat(QImage.Format.Format_RGB32)   # B,G,R,X bytes (little endian)
-        if img.bytesPerLine() != tw * 4:
-            return
+        # nothing from a backend or a bad frame may escape into Qt's signal dispatch: on
+        # repeated failures the camera closes and QEMU's black frames take over (+ a message)
         try:
-            self._map.write(k, img.constBits()[:tw * th * 4])
-        except (ValueError, TypeError, IndexError):
+            ok = self._convert_and_write(frame, k)
+        except Exception as e:        # noqa: BLE001
+            self._frame_errors += 1
+            if self._frame_errors >= FRAME_ERRORS_MAX:
+                self._give_up(f"camera: cannot read the camera's pictures ({type(e).__name__}:"
+                              f" {e}); Android gets a black picture")
             return
+        if not ok:
+            return
+        self._frame_errors = 0
         self._last = now
         self._t_work += time.monotonic() - now
         self._busy[k] = now
         self._next = 1 - k
         self.frames += 1
-        self._send(f"f {k} {tw} {th}")
+        self._send(f"f {k} {self._want[0]} {self._want[1]}")

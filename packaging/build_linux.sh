@@ -103,6 +103,16 @@ SYSTEM_OK=" ld-linux.so.2 ld-linux-x86-64.so.2 libanl.so.1 libBrokenLocale.so.1 
   libz.so.1 libjack.so.0 libpipewire-0.3.so.0 libxcb-dri3.so.0 libxcb-dri2.so.0 \
   libfribidi.so.0 libgmp.so.10 libpulse.so.0 "
 SYSTEM_OK=" $(echo $SYSTEM_OK) "
+# ...and they really are left to the system: PyInstaller copies some of them from the build
+# machine anyway (libstdc++, libgcc_s, libexpat, libz, libX11...). A copy in _internal shadows
+# the desktop's for everything the process loads later, including the GL driver: 0.4.1-dev
+# shipped Ubuntu 22.04's libstdc++ (GLIBCXX_3.4.30), Fedora 45's Mesa needs 3.4.32, so
+# libGLX_mesa failed to load, GLX had no configs and Qt aborted ("Could not initialize GLX")
+# the first time the camera converted a frame (NOTES 10ad). The bundle only targets systems at
+# least as new as the build machine (glibc), whose copies of these are at least as new.
+for n in $SYSTEM_OK; do
+  if [ -e "$B/$n" ]; then echo "unbundling $n (the system's is used)"; rm -f "$B/$n"; fi
+done
 todo="$B/PySide6/Qt/plugins/multimedia/libffmpegmediaplugin.so $B/PySide6/Qt/lib/libQt6Multimedia.so.6"
 todo="$todo $(ls "$B"/PySide6/QtMultimedia*.so 2>/dev/null || true)"
 seen=" "

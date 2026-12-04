@@ -708,6 +708,9 @@ class QemuEngine:
                 self.pid_path(name).unlink()
             except OSError:
                 pass
+            # Linux: QEMU's own unlink of its frame file never runs (gr_render leaves through
+            # _exit before QEMU's exit notifiers), so the 7 MB /dev/shm file goes here
+            remove_stale_camera_shm(Instance(name=name))
         return ok
 
     def pid(self, inst: Instance | str) -> int | None:
@@ -721,9 +724,39 @@ class QemuEngine:
         # file is only trusted when that process carries the same tag.
         pid = self._read_pidfile(name)
         if pid is not None and _pid_alive(pid) and name in procs.tags_of(pid):
-            return pid
-        found = procs.instance_pids(name)
+            found = [pid]
+        else:
+            found = procs.instance_pids(name)
+        found = [p for p in found if not self._reap_stranded(name, p)]
         return found[0] if found else None
+
+    def _reap_stranded(self, name: str, pid: int) -> bool:
+        """Linux: a QEMU whose executable's file system is gone - started from an AppImage
+        whose front-end has exited, which unmounts /tmp/.mount_*. It cannot be adopted: the
+        next code or library page it has not touched yet faults in from a dead FUSE mount and
+        it dies with SIGBUS (Fedora, 0.4.1-dev: seconds after the front-end died, in
+        libost_renderer recreating its display window; NOTES 10ad). AppImages since then keep
+        their mount while a QEMU runs (AppRun), so this is for older ones. Kill it now (SIGKILL runs none of its code; its disk writes
+        are already in the host page cache) and report it. True when `pid` was such a QEMU."""
+        if paths.WINDOWS or not _stranded(pid):
+            return False
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            return False
+        msg = (f"[openstacks] killed QEMU {pid} of {name}: it was started from an AppImage "
+               "that is no longer mounted (its front-end exited) and could not keep running\n")
+        try:
+            with open(self.qemu_log_path(name), "a", encoding="utf-8") as f:
+                f.write(msg)
+        except OSError:
+            pass
+        try:
+            self.pid_path(name).unlink()
+        except OSError:
+            pass
+        remove_stale_camera_shm(Instance(name=name))
+        return True
 
     def state(self, name: str) -> str:
         """'stopping' | 'running' | 'stopped' (manager list, player status)."""
@@ -977,7 +1010,10 @@ class QemuEngine:
             self.pid_path(inst.name).unlink()
         except OSError:
             pass
-        return not _pid_alive(pid)
+        if not _pid_alive(pid):
+            remove_stale_camera_shm(inst)
+            return True
+        return False
 
     def is_running(self, inst: Instance | str) -> bool:
         name = inst.name if isinstance(inst, Instance) else inst
@@ -988,6 +1024,18 @@ class QemuEngine:
             return int(self.pid_path(name).read_text(encoding="ascii").strip())
         except (OSError, ValueError):
             return None
+
+
+def _stranded(pid: int) -> bool:
+    """Linux: the process's executable lives on a mount that has gone away (the kernel then
+    reports the path relative to the detached mount, e.g. /OpenStacks/qemu/qemu-system-x86_64,
+    which does not exist). A binary that was merely replaced reads "... (deleted)" and is still
+    fully backed by its inode: not stranded."""
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return False
+    return not exe.endswith(" (deleted)") and not os.path.exists(exe)
 
 
 def _is_qemu(pid: int) -> bool:

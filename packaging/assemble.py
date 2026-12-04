@@ -47,7 +47,22 @@ X-AppImage-Version={version}
 APPRUN = """#!/bin/sh
 # AppImage entry: the PyInstaller front-end; QEMU and its libraries sit next to it
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/OpenStacks/OpenStacks" "$@"
+"$HERE/OpenStacks/OpenStacks" "$@"
+rc=$?
+# QEMU outlives the front-end by design (a restarted front-end adopts it), but it runs from
+# this AppImage's mount, which the runtime removes as soon as this script exits: QEMU would
+# then die with SIGBUS on the first code page it had not used yet (NOTES 10ad). So stay until
+# every QEMU started from this mount has exited.
+q="$HERE/OpenStacks/qemu/qemu-system-x86_64"
+while :; do
+  alive=
+  for e in /proc/[0-9]*/exe; do
+    if [ "$(readlink "$e" 2>/dev/null)" = "$q" ]; then alive=1; break; fi
+  done
+  [ -n "$alive" ] || break
+  sleep 2
+done
+exit $rc
 """
 
 

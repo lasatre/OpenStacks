@@ -27,7 +27,6 @@ brackets). Move an item to NOTES when it lands.
 - **Player window minimum height** - the side bar's buttons keep the player's screen area at
   least 582 px high (16:9: 1035 px wide); a scrollable or two-column bar would allow smaller
   windows [10ag.3].
-- **VNC console is not rotated** - the readback frame is the unrotated panel (display=vnc only).
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].
 

@@ -1734,6 +1734,45 @@ def check_camera_rotation() -> None:
             f"angles={angles}")
 
 
+def check_vnc_rotation() -> None:
+    """VNC display follows the guest's rotation (NOTES 10ag.5): the RFB client takes a
+    DesktopSize rectangle (signed -223 on the wire; it used to drop the connection) and the
+    pixels after it at the new size; VncDisplay reads rotation 1 from a portrait frame of a
+    landscape panel, 3 when QEMU's "O" line says so, 0 again for a landscape frame."""
+    import socket
+    import struct
+    import types
+    from .display import VncDisplay
+    from .vnc import RfbClient
+    a, b = socket.socketpair()
+    c = RfbClient()
+    c.sock = a
+    c._alloc_frame(4, 2)
+    b.sendall(struct.pack(">BxH", 0, 2)
+              + struct.pack(">4Hi", 0, 0, 2, 4, -223)
+              + struct.pack(">4Hi", 0, 0, 2, 4, 0) + bytes(range(32)))
+    c.read_message()
+    a.close()
+    b.close()
+    resized = (c.width, c.height) == (2, 4) and bytes(c.frame) == bytes(range(32))
+    # the widget's rotation logic on a stand-in (no QApplication needed)
+    seen: list[int] = []
+    d = types.SimpleNamespace(_panel=(1600, 900), _img=object(), _rotation=0, _rot_hint=None,
+                              rotationChanged=seen.append, _fb_w=900, _fb_h=1600)
+    upd = lambda: VncDisplay._update_rotation(d)       # noqa: E731
+    upd()
+    r1 = d._rotation
+    d._rot_hint = 3
+    upd()
+    r3 = d._rotation
+    d._fb_w, d._fb_h = 1600, 900
+    upd()
+    ok_disp = (r1, r3, d._rotation, seen) == (1, 3, 0, [1, 3, 0])
+    ok = resized and ok_disp
+    _record(PASS if ok else FAIL, "VNC: DesktopSize resize, display rotation from the frame",
+            f"resized={resized} rotations={r1},{r3},{d._rotation} callbacks={seen}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -2132,6 +2171,7 @@ def main() -> int:
     check_window_state()
     check_wheel_gestures()
     check_camera_rotation()
+    check_vnc_rotation()
     check_hmp_parse()
     check_clipboard_helpers()
     check_clipboard_setting()

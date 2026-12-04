@@ -136,6 +136,7 @@ struct BstPgaipcState {
     QemuConsole *con;
     QEMUTimer *con_timer;
     unsigned con_seq;
+    int con_orient;             /* rotation the console was last drawn with */
 };
 
 /* ------------------------------------------------------------------ */
@@ -577,26 +578,41 @@ static void bst_pgaipc_realize(PCIDevice *pdev, Error **errp)
 }
 
 /* Phase-67: copy each new renderer frame (RGBA) into the console surface
- * (x8r8g8b8 = B,G,R,X in memory) at <= 30 Hz on the main loop.          */
+ * (x8r8g8b8 = B,G,R,X in memory) at <= 30 Hz on the main loop.
+ * NOTES 10ag.5: turned by the guest's display rotation like the native window shows it
+ * (the readback is the unrotated panel), so VNC clients see an upright picture; the
+ * console then is h x w for rotations 1 and 3. Pointer input from a console UI comes in
+ * these turned coordinates and bstvmsg maps it back (gr_view_to_panel).               */
 static void pga_con_tick(void *opaque)
 {
     BstPgaipcState *s = opaque;
     unsigned seq;
     int w, h;
     const uint8_t *src = gr_render_frame(&seq, &w, &h);
+    int o = gr_render_orientation() & 3;
 
-    if (src && seq != s->con_seq) {
+    if (src && (seq != s->con_seq || o != s->con_orient)) {
+        int cw = (o & 1) ? h : w, ch = (o & 1) ? w : h;
         DisplaySurface *ds = qemu_console_surface(s->con);
-        if (!ds || surface_width(ds) != w || surface_height(ds) != h) {
-            qemu_console_set_surface(s->con, qemu_create_displaysurface(w, h));
+        if (!ds || surface_width(ds) != cw || surface_height(ds) != ch) {
+            qemu_console_set_surface(s->con, qemu_create_displaysurface(cw, ch));
             ds = qemu_console_surface(s->con);
         }
         uint8_t *dst = surface_data(ds);
         int stride = surface_stride(ds);
-        for (int y = 0; y < h; y++) {
-            const uint8_t *sp = src + (size_t)y * w * 4;
+        for (int y = 0; y < ch; y++) {
             uint8_t *dp = dst + (size_t)y * stride;
-            for (int x = 0; x < w; x++, sp += 4, dp += 4) {
+            for (int x = 0; x < cw; x++, dp += 4) {
+                /* console pixel (x, y) -> panel pixel (px, py): the inverse of the turn,
+                 * the same map gr_view_to_panel applies to pointer coordinates */
+                int px, py;
+                switch (o) {
+                case 1:  px = w - 1 - y; py = x;         break;
+                case 2:  px = w - 1 - x; py = h - 1 - y; break;
+                case 3:  px = y;         py = h - 1 - x; break;
+                default: px = x;         py = y;         break;
+                }
+                const uint8_t *sp = src + ((size_t)py * w + px) * 4;
                 dp[0] = sp[2];
                 dp[1] = sp[1];
                 dp[2] = sp[0];
@@ -604,6 +620,7 @@ static void pga_con_tick(void *opaque)
             }
         }
         s->con_seq = seq;
+        s->con_orient = o;
         qemu_console_update_full(s->con);
     }
     timer_mod(s->con_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 33);

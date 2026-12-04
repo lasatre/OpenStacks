@@ -30,7 +30,7 @@ from typing import Callable
 from PySide6.QtCore import QThread, Signal
 
 DEFAULT_RETRIES = 6
-DESKTOP_SIZE_ENC = 0xFFFFFF21   # -223
+DESKTOP_SIZE_ENC = -223         # pseudo-encoding (signed on the wire)
 RAW_ENC = 0
 
 
@@ -152,11 +152,13 @@ class RfbClient:
         for _ in range(nrect):
             rect = readn(self.sock, 12)
             rx, ry, rw, rh = struct.unpack(">2H2H", rect[0:8])
-            enc = struct.unpack(">i", rect[8:12])[0]
-            if enc == DESKTOP_SIZE_ENC:                  # DesktopResize
-                self._alloc_frame(rx, ry)
+            enc = struct.unpack(">i", rect[8:12])[0]   # signed: pseudo-encodings < 0
+            if enc == -223:                              # DesktopSize: the new size is w x h
+                # (QEMU resizes the console when the guest rotates, NOTES 10ag.5; this used
+                # to compare against the unsigned 0xFFFFFF21 and dropped the connection)
+                self._alloc_frame(rw, rh)
                 continue
-            if enc == 0xFFFFFFFF:                        # lastRect pseudo
+            if enc == -224:                              # LastRect pseudo
                 break
             if enc != RAW_ENC:
                 raise RfbError(f"unexpected encoding {enc}")

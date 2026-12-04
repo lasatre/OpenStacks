@@ -279,8 +279,9 @@ class PlayerPane(QWidget):
         self.tabs.addTab(self.display, "Screen")
         self.screen_window: Optional[ScreenWindow] = None
         self._screen_placeholder: Optional[QWidget] = None
-        if self.native:
-            self.display.rotationChanged = self._on_rotation
+        if not self.native:
+            self.display.set_panel(*inst.res_wh())      # its rotation follows the frames
+        self.display.rotationChanged = self._on_rotation
         self.console = ConsolePane(
             qemu_engine.serial_log_path(self.inst),
             title_hint=f"serial console: logs/{self.inst.name}.serial.log "
@@ -673,7 +674,7 @@ class PlayerPane(QWidget):
     # -- screen pop-out ----------------------------------------------------------
     def _screen_size(self) -> tuple[int, int]:
         w, h = self.inst.res_wh()
-        if self.native and self.display.rotation() & 1:
+        if self.display.rotation() & 1:
             w, h = h, w
         return w, h
 
@@ -739,7 +740,7 @@ class PlayerPane(QWidget):
         """Toggle Android between its natural orientation and 90 degrees.
         Android then reports the rotation (hcal 7) and the display follows;
         apps that lock their orientation keep it, as on a phone."""
-        cur = self.display.rotation() if self.native else 0
+        cur = self.display.rotation()
         target = 0 if cur & 1 else 1
         # HD-Player's own command, gcall 0x3ed over the controls channel (no adb needed);
         # pressed on the home screen it also sets the home rotation (rotation.py)

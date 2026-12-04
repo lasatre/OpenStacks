@@ -2973,6 +2973,11 @@ static void gr_input_post(GrInputEv ev)
 }
 
 static int g_orient;                 /* Phase-77: Surface.ROTATION_0..3 */
+
+int gr_render_orientation(void)
+{
+    return qatomic_read(&g_orient);
+}
 /* where gx_show_in put the guest's picture inside the display window (letterbox) */
 static int g_cx, g_cy, g_cw, g_ch;
 

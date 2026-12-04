@@ -2170,6 +2170,36 @@ swipe, two for a pinch. Selftest `check_wheel_gestures`. The Linux QEMU build co
 (first-run screens); a horizontal tilt wheel was not available (the code path is the Shift one with
 the sign reversed, covered by the selftest).
 
+### 10ag.5 VNC display follows the rotation
+
+With `display=vnc` the console is the renderer's readback, which is the unrotated panel: a portrait
+app showed sideways in the player and in any VNC viewer, and clicks landed where the panel, not the
+picture, had them.
+
+**QEMU.** `pga_con_tick` (bst_pgaipc) turns the frame while copying it into the console surface, by
+the guest's rotation (`gr_render_orientation()`, the value hcall 7 / the front-end's `o` line set):
+the console is h x w for rotations 1 and 3, each console pixel taken from the panel pixel that
+`gr_view_to_panel` maps pointer coordinates to, so picture and input use one map. A rotation alone
+(no new frame) redraws too. QEMU's VNC server sends the new size as DesktopSize. Pointer input from a
+console UI now arrives in turned coordinates: bstvmsg's touch handler maps an absolute event whose
+`src` is a console (VNC passes its console; the native window posts with `NULL` and already sends
+panel coordinates) through `gr_view_to_panel`.
+
+**Front-end.** `RfbClient` never handled DesktopSize: it compared the signed encoding with
+`0xFFFFFF21` and took the new size from the rectangle's x/y; the first resize dropped the connection
+(error "unexpected encoding -223"). Fixed (signed -223, size from w/h; LastRect is -224).
+`VncDisplay` derives the rotation from the frame (portrait frame of a landscape panel = 1, or 3 when
+an `O` line says so, 10ag.6) and reports changes, so the window fits the new aspect, the Rotate
+button toggles from the right state and the camera turns its frames (10ag.2) in VNC mode too. The
+adb input bridge (`input tap` takes rotated coordinates) is right now as well.
+
+**Verified** on Android13 switched to `display=vnc` for the test (in memory, never saved): Rotate ->
+the player shows the home screen upright in a portrait window, a click on the Play Store icon opened
+it; `user_rotation 3` -> upright, the same click opened it; back to landscape at 1600x900. A raw VNC
+grab (`work/vncgrab.py`) gives 900x1600 upright (`vnc_a13_*.png`). Selftest `check_vnc_rotation`
+(DesktopSize through a socket pair, the display's rotation logic). Linux: the QEMU change is
+platform-independent and compiles in OpenStacksDev; not run there.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

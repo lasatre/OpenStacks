@@ -162,6 +162,7 @@ typedef struct BstVmsgState {
     QemuInputHandlerState *ihs;
     Notifier init_done;
     int tx, ty;
+    int vx, vy;                     /* the last absolute point as the UI sent it */
     bool tdown, tdirty;
 
     /* game controls (docs/keymapping_plan.md): contacts 1..15 injected by the
@@ -924,9 +925,18 @@ static void bst_vmsg_input_event(DeviceState *dev, QemuConsole *src,
     case INPUT_EVENT_KIND_ABS: {
         InputMoveEvent *m = &evt->abs;
         if (m->axis == INPUT_AXIS_X) {
-            s->tx = m->value;
+            s->vx = m->value;
         } else if (m->axis == INPUT_AXIS_Y) {
-            s->ty = m->value;
+            s->vy = m->value;
+        }
+        if (src) {
+            /* from a console UI (VNC): the console shows the picture turned by the
+             * display rotation (bst_pgaipc pga_con_tick, NOTES 10ag.5), so the point is in
+             * turned coordinates; the native window (src NULL) already sends panel ones */
+            gr_view_to_panel(s->vx, s->vy, &s->tx, &s->ty);
+        } else {
+            s->tx = s->vx;
+            s->ty = s->vy;
         }
         if (s->tdown) {
             s->tdirty = true;

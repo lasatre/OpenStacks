@@ -54,6 +54,8 @@ class WheelGestures:
         self.pos = [0.0, 0.0]
         self.target = 0.0
         self.rest_since = 0.0         # arrived at the target at this time (0 = moving)
+        self.pending = 0.0            # signed distance the clamped swipe could not make
+        self._cursor = (50.0, 50.0)
         # zoom
         self.zids = [0, 0]
         self.centre = (50.0, 50.0)
@@ -85,15 +87,27 @@ class WheelGestures:
             sign = 1.0 if delta > 0 else -1.0
         else:
             sign = 1.0 if delta > 0 else -1.0
-        dist = max(2.0, min(100.0, abs(notches) * AMP))
+        dist = min(100.0, abs(notches) * AMP)      # raw delta: no minimum per event
         axis = 0 if horiz else 1
+        self._cursor = (x, y)
         if self.cid and self.axis == axis:
+            if self.pending * sign < 0:
+                self.pending = 0.0
             lo, hi = EDGE, 100.0 - EDGE
-            self.target = max(lo, min(hi, self.target + sign * dist))
+            want = self.target + sign * dist
+            self.target = max(lo, min(hi, want))
+            if want != self.target:       # clamped at the edge: the rest follows as a new swipe
+                self.pending = self.pending + (want - self.target)
             self.rest_since = 0.0
             return
         if self.cid:
             self.reset()
+        self._begin(axis, sign, dist, x, y, now)
+
+    def _begin(self, axis: int, sign: float, dist: float, x: float, y: float,
+               now: float) -> None:
+        dist = min(100.0 - 2 * EDGE, max(2.0, dist))   # the floor applies to a new gesture only
+        self.pending = 0.0
         self.axis = axis
         start = [min(100.0 - EDGE, max(EDGE, x)), min(100.0 - EDGE, max(EDGE, y))]
         s = start[axis]
@@ -134,7 +148,11 @@ class WheelGestures:
         if self.cid:
             if self.rest_since:
                 if now - self.rest_since >= HOLD_S:
+                    pend, axis = self.pending, self.axis
                     self.reset()
+                    if pend:              # continue from the cursor with the leftover
+                        self._begin(axis, 1.0 if pend > 0 else -1.0, abs(pend),
+                                    *self._cursor, now)
                 return
             v, arrived = _step(self.pos[self.axis], self.target, SPEED, dt)
             self.pos[self.axis] = v
@@ -155,6 +173,7 @@ class WheelGestures:
         if self.cid:
             self._up(self.cid)
             self.cid = 0
+        self.pending = 0.0
         for i in self.zids:
             if i:
                 self._up(i)

@@ -541,7 +541,8 @@ class Engine(QObject):
                         n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
                         self.dispatch(n, True)
                         self.dispatch(n, False)
-                elif self.native_touch:
+                elif self.native_touch and not (self._caps and self._caps[2]) \
+                        and not self.exclusive and self.pan() is None:
                     self.wheel.on_wheel(delta, mods, *self.cursor, now())
             elif kind == "M":
                 self.cursor = (self._pct(p[1]), self._pct(p[2]))

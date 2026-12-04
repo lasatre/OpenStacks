@@ -133,8 +133,11 @@ brackets). Move an item to NOTES when it lands.
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
 - **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
-  10ad); open: Linux capture built and qtest-covered but not live-tested with a webcam; no
-  rotation for portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0);
+  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix); open: no rotation for
+  portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0; confirmed with
+  GrapheneOS Camera: the picture is 90 degrees off in portrait; needs the display rotation in
+  CameraBridge and the right direction per facing, since QEMU mirrors the back camera after
+  the front-end's transform);
   frame scaling runs on the GUI thread (about 4 ms per 720p frame), move it to a worker if
   several instances stream at once.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.

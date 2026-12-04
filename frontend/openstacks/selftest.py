@@ -377,6 +377,29 @@ def check_camera_helpers() -> None:
         bad.append("frame map created/opened a mapping that QEMU never made")
     except OSError:
         pass
+    if sys.platform.startswith("linux"):
+        # a sparse frame file (holes SIGBUS on a full tmpfs) is refused, a reserved one is not
+        from .camera import SHM_SIZE
+        from .qemu_engine import _stranded
+        name = f"/dev/shm/openstacks-cam-selftest-sparse-{_os.getpid()}"
+        fd = _os.open(name, _os.O_RDWR | _os.O_CREAT | _os.O_EXCL, 0o600)
+        try:
+            _os.ftruncate(fd, SHM_SIZE)
+            try:
+                _FrameMap(name).close()
+                bad.append("sparse frame file accepted")
+            except OSError:
+                pass
+            _os.posix_fallocate(fd, 0, SHM_SIZE)
+            try:
+                _FrameMap(name).close()
+            except OSError as e:
+                bad.append(f"allocated frame file refused ({e})")
+        finally:
+            _os.close(fd)
+            _os.unlink(name)
+        if _stranded(_os.getpid()):
+            bad.append("this process counted as stranded (its executable exists)")
     _record(FAIL if bad else PASS, "camera helpers (crop, format pick, start bounds, YUYV)",
             "; ".join(bad[:6]) if bad else f"{len(crops)} crops, {len(picks)} picks, colours")
 
@@ -532,12 +555,44 @@ def check_camera_bridge_offline() -> None:
             br._on_cam_error(1, "unplugged")
             pump()
             fatal_ok = not br.capturing
+            # frames: one is cropped/scaled into a half and announced; a backend that keeps
+            # failing to convert closes the camera with a message (QEMU sends black)
+            from PySide6.QtGui import QImage
+            br._inputs_changed()
+            wrote: list = []
+
+            class RecMap(Map):
+                def write(self, _k, data): wrote.append(len(data))
+
+            class Frm:
+                def __init__(self, im): self.im = im
+                def toImage(self):
+                    if self.im is None:
+                        raise RuntimeError("backend says no")
+                    return self.im
+
+            img = QImage(800, 600, QImage.Format.Format_RGB32)
+            img.fill(0x336699)
+            br._map = RecMap()
+            peer.readAll()
+            br._last = 0.0
+            br._on_frame(Frm(img))
+            pump()
+            sent = bytes(peer.readAll())
+            frame_ok = br.capturing and wrote == [640 * 480 * 4] and b"f 0 640 480" in sent
+            for _ in range(cammod.FRAME_ERRORS_MAX):
+                br._last = 0.0
+                br._busy = [0.0, 0.0]
+                br._on_frame(Frm(None))
+            pump()
+            bad_ok = not br.capturing and any("cannot read" in m for m in msgs)
+            fatal_ok = fatal_ok and frame_ok and bad_ok
         ok = (early and off_ok and on_ok and same_ok and stop_ok and off_now and reopened
               and disc_ok and retry_ok and fatal_ok and name_ok)
         _record(PASS if ok else FAIL, "camera bridge enforces Off, hello, stop/disconnect (fake QEMU)",
                 f"before-hello={early} off={off_ok} on={on_ok} same-start={same_ok} stop={stop_ok} "
                 f"off-now={off_now} reopen={reopened} disconnect={disc_ok} retry={retry_ok} "
-                f"fatal-error={fatal_ok} foreign-name={name_ok} creates={len(created)}")
+                f"fatal-error+frames={fatal_ok} foreign-name={name_ok} creates={len(created)}")
     finally:
         br.stop()
         srv.close()

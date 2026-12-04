@@ -262,8 +262,11 @@ Behaviour notes:
   writes; owner-only DACL plus a medium no-read-up label, so low-integrity processes of the
   same user can't read frames; an existing mapping of that name is refused; the front-end
   opens it with OpenFileMappingW and never creates one), Linux a file `/dev/shm/openstacks-cam-<uid>-<instance>-<nonce>` (RAM; created by QEMU with
-  O_EXCL|O_NOFOLLOW 0600 after removing a stale one it owns, mapped read-only by QEMU, removed
-  at exit; the front-end checks owner, type and size before mapping it). The nonce is new per launch
+  O_EXCL|O_NOFOLLOW 0600 after removing a stale one it owns, every page reserved with
+  posix_fallocate (a hole in a full or over-quota tmpfs is SIGBUS for whoever touches it),
+  mapped read-only by QEMU, which keeps the fd and checks the size before each frame (a shrunk
+  file means no more host frames, never SIGBUS), removed at exit; the front-end checks owner,
+  type, size and allocation before mapping it). The nonce is new per launch
   (a front-end still holding the previous QEMU's view never collides); QEMU announces the
   name in `hello`, and the front-end opens only its own instance's names of that shape, never
   an arbitrary path from the socket. A half is rewritten only after its `a <k>`, so QEMU never reads
@@ -281,7 +284,9 @@ Behaviour notes:
   stream, not HD-Player's 33 ms still-capture polling). Backend: Media Foundation on Windows
   (`QT_MEDIA_BACKEND=windows`), FFmpeg/V4L2 on Linux.
 - Format choice (`pick_format`): the smallest camera format covering the requested size at
-  >= 29 fps, uncompressed first, else the closest. Each frame: `toImage()`, centre crop to the
+  >= 29 fps, uncompressed first, else the closest. Each frame: `toImage()` (kept off OpenGL
+  on Linux with `Qt::AA_ForceRasterWidgets`: Qt's GLX integration aborts the process when GLX
+  has no driver; 5 failed conversions in a row close the camera, QEMU sends black), centre crop to the
   guest's aspect (`crop_rect`), smooth scale to exactly w x h, `Format_RGB32` (B,G,R,X bytes),
   copied into a free half, `f <k> w h`. Capped at 32 fps. Any size the guest asks for works
   (HD-Player refuses sizes the webcam lacks). Cost on the GUI thread, measured: 3.8 ms per
@@ -355,8 +360,8 @@ prompt appeared), app from source unless noted.
   the setting off mid-stream closed the webcam within the same second.
 
 ## 7. Open points
-- Linux capture is built (FFmpeg backend, `/dev/shm` mapping covered by the qtest) but not
-  live-tested with a webcam (WSL has none).
+- Linux capture is live-tested on Fedora 45 (FFmpeg backend, V4L2 UVC webcam; NOTES 10ad for
+  the GLX abort it first hit).
 - Rotation (HP's `+0x1d8` crop-rotate path) is not reproduced; the guest's `*_camera_orient`
   props stay 0. Portrait instances show the landscape webcam picture.
 - Frame conversion runs on the GUI thread (about 4 ms per 720p frame); move it to a worker if

@@ -150,6 +150,8 @@ struct BstCameraState {
     HANDLE shm_handle;
 #endif
     char *shm_path;             /* POSIX: file to unlink at exit */
+    int shm_fd;                 /* POSIX: open while shm_path is set (size checks) */
+    bool shm_bad;               /* POSIX: the file shrank: no more host frames */
     Notifier exit_notifier;
     bool exit_notifier_added;
 };
@@ -329,6 +331,26 @@ static void cam_complete(BstCameraState *s)
     cam_update_irq(s);
 }
 
+/* POSIX: reading a page of a MAP_SHARED file beyond its end raises SIGBUS. The file is this
+ * user's (0600, O_EXCL) and nothing of ours shrinks it, but anything running as the user could:
+ * check the size before each frame (one fstat at <= 30 fps) and stop using it for good. */
+static bool cam_shm_intact(BstCameraState *s)
+{
+#ifndef _WIN32
+    struct stat st;
+
+    if (s->shm_bad) {
+        return false;
+    }
+    if (s->shm_path && (fstat(s->shm_fd, &st) != 0 || st.st_size < (off_t)BSTCAM_SHM_SIZE)) {
+        s->shm_bad = true;
+        cam_log(s, "frame file %s shrank or vanished: no host frames", s->shm_path);
+        return false;
+    }
+#endif
+    return true;
+}
+
 static void cam_host_frame(BstCameraState *s, unsigned k, uint32_t w, uint32_t h)
 {
     unsigned slot;
@@ -340,8 +362,8 @@ static void cam_host_frame(BstCameraState *s, unsigned k, uint32_t w, uint32_t h
         cam_sync_soon(s);
         return;
     }
-    if (!s->shm || !s->streaming || !s->camera) {
-        return;
+    if (!s->shm || !s->streaming || !s->camera || !cam_shm_intact(s)) {
+        return;                             /* (a shrunk file: QEMU's black frames) */
     }
     if (w != s->sw || h != s->sh) {         /* from before a size change: drop */
         cam_log(s, "frame %ux%u dropped (stream is %ux%u)", w, h, s->sw, s->sh);
@@ -715,20 +737,28 @@ static bool cam_map_shm(BstCameraState *s)
         cam_log(s, "cannot create %s: %s", s->shm_name, strerror(errno));
         return false;
     }
-    if (ftruncate(fd, BSTCAM_SHM_SIZE) != 0) {
-        cam_log(s, "ftruncate %s: %s", s->shm_name, strerror(errno));
+    /* every page reserved now, not a sparse ftruncate: on a full or over-quota tmpfs (Fedora
+     * mounts /dev/shm with usrquota) touching a hole of a shared mapping is SIGBUS for
+     * whoever touches it; here it is an error with no host frames instead */
+    errno = posix_fallocate(fd, 0, BSTCAM_SHM_SIZE);
+    if (errno != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+        || st.st_size != (off_t)BSTCAM_SHM_SIZE) {
+        cam_log(s, "cannot allocate %s (%u bytes): %s: no host frames", s->shm_name,
+                (unsigned)BSTCAM_SHM_SIZE, errno ? strerror(errno) : "wrong size");
         close(fd);
         unlink(s->shm_name);
         return false;
     }
     p = mmap(NULL, BSTCAM_SHM_SIZE, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
     if (p == MAP_FAILED) {
         cam_log(s, "mmap %s: %s", s->shm_name, strerror(errno));
+        close(fd);
         unlink(s->shm_name);
         return false;
     }
     s->shm = p;
+    s->shm_fd = fd;
+    s->shm_bad = false;
     s->shm_path = g_strdup(s->shm_name);
     s->exit_notifier.notify = cam_exit_notify;
     qemu_add_exit_notifier(&s->exit_notifier);
@@ -759,6 +789,7 @@ static void cam_unmap_shm(BstCameraState *s)
     }
     if (s->shm_path) {
         unlink(s->shm_path);
+        close(s->shm_fd);
         g_free(s->shm_path);
         s->shm_path = NULL;
     }

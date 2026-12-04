@@ -1489,6 +1489,75 @@ libva bundled and fails without it, and the frozen app loads the FFmpeg backend 
 formats). Elsewhere in the bundle (not camera): the Wayland client libs and a bundled
 libgbm.so.1 (on the excludelist) are left as they were.
 
+**Linux crash: front-end abort, then QEMU SIGBUS (Fedora 45, 0.4.1-dev.36a036e).** The PR #32
+AppImage on a Fedora 45 KDE laptop (Ryzen 6900HS, USB2.0 HD UVC webcam): opening the camera
+(GrapheneOS Camera, Android11) killed the front-end (SIGABRT) and about 20 s later QEMU
+(SIGBUS), twice. From the cores (gdb on the laptop against the extracted AppImage):
+- Front-end: main thread, `CameraBridge._on_frame` -> `QVideoFrame::toImage()` ->
+  `qImageFromVideoFrame` -> `qEnsureThreadLocalRhi(OpenGL)` ->
+  `QRhiGles2InitParams::newFallbackSurface` -> `QOpenGLContext::create()` -> the xcb GLX
+  integration -> `qFatal("Could not initialize GLX")` (journal: `qglx_findConfig: Failed to
+  finding matching FBConfig`, then that line). Even a CPU (YUYV) frame gets a per-thread QRhi in
+  Qt 6.12; the GL branch is taken when the QPA has the OpenGL capability and
+  `Qt::AA_ForceRasterWidgets` is off (disassembly of `qEnsureThreadLocalRhi`), and a failing GLX
+  context create is fatal, not an error. GLX had no configs because Mesa never loaded: the
+  bundle's `_internal/libstdc++.so.6` (Ubuntu 22.04, up to GLIBCXX_3.4.30) shadowed Fedora's,
+  and Fedora 45's `libgallium` -> `libSPIRV-Tools.so` needs GLIBCXX_3.4.32
+  (`LD_PRELOAD=<bundled libstdc++> python3 -c 'ctypes.CDLL("libGLX_mesa.so.0")'` fails with
+  exactly that; libexpat/libzstd from the bundle are harmless). The core has no
+  libGLX_mesa/libgallium mapped; QEMU (own libc++) loaded Mesa fine. The rest of the UI never
+  makes a GL context, so only the camera hit it.
+- QEMU: thread `grx_thread` -> `ost_renderer_drop_window` -> ... `EglWindowSurface` dtor,
+  SIGBUS BUS_ADRERR with si_addr == pc, inside the r-x mapping of `libost_renderer.so`, whose
+  path the core lists as `/OpenStacks/qemu/libost_renderer.so`: the `/tmp/.mount_*` it ran from
+  was gone. The AppImage runtime unmounts its squashfs when its child (the front-end) exits;
+  QEMU outlives the front-end by design (a restarted front-end adopts it), but under an AppImage
+  any code page it has not touched yet then faults in from a dead FUSE mount. The user restarted
+  OpenStacks, it adopted the old QEMU, re-embedding the window ran never-used renderer code:
+  SIGBUS. The camera mapping (`/dev/shm/openstacks-cam-*`, 0x709000 bytes, mapped in both cores)
+  was not involved.
+
+Fixes: (1) build_linux.sh removes from `_internal` every library its own "left to the system"
+list names (libstdc++, libgcc_s, libexpat, libz, libX11, libX11-xcb, freetype, fontconfig,
+harfbuzz, com_err, uuid, gpg-error); the bundled fontconfig was also what printed
+`Fontconfig error: ... invalid attribute 'xsi:nil'` on Fedora. (2) camera.py sets
+`AA_ForceRasterWidgets` (not on Windows) before the first capture, so `toImage()` never makes a
+GL context (it falls through to a CPU conversion; the app has no GL widgets); a conversion that
+raises is caught, 5 in a row close the camera with a message and QEMU's black frames take over.
+(3) The AppImage's AppRun no longer `exec`s the front-end: it runs it, then stays (polling
+`/proc/*/exe` every 2 s) until every QEMU started from its mount has exited, so the mount
+outlives a front-end crash and the restarted front-end really can adopt the QEMU. Live on the
+laptop: without it, a SIGKILLed front-end left QEMU stranded (`/proc/<pid>/exe` =
+`/OpenStacks/qemu/qemu-system-x86_64`) and it SIGBUSed by itself 10 s later, in
+`libost_renderer.so` while recreating the display window X had destroyed with its embedder (so
+QEMU cannot police this itself: any watchdog would run unpaged code from the dead mount, and
+PR_SET_PDEATHSIG is tied to the QThread that spawns QEMU). With it, the same kill left QEMU
+running, it recreated its window, a relaunched front-end adopted it and the camera streamed
+again. (4) qemu_engine: a QEMU whose `/proc/<pid>/exe` path no longer exists (not "(deleted)")
+is stranded (AppImages from before (3)); it is killed (SIGKILL, so none of its code runs)
+instead of adopted, with a line in its qemu log. Stopping an instance now also removes its
+`/dev/shm` frame files: on Linux gr_render leaves through `_exit` (`gx_fast_exit`, registered
+after QEMU's atexit) so bstcamera's own unlink never ran on a normal quit; they used to stay
+until the next launch. (5) SIGBUS hardening of the frame file although it was not the cause: QEMU reserves
+it with `posix_fallocate` instead of a sparse ftruncate (Fedora's /dev/shm has `usrquota`; a
+hole in a full tmpfs is SIGBUS for the writer), keeps the fd and fstat-checks the size before
+each frame (shrunk: "no host frames", black); the front-end refuses a file whose blocks are not
+allocated. qtest: two new Linux checks (allocated; truncated under QEMU -> alive, logged).
+Selftest: the bridge test now feeds frames (one written + announced; failing conversions close
+the camera with a message), Linux: sparse file refused, allocated accepted, `_stranded` false.
+
+Verified on the laptop (AppImage from WSL, same Android11 instance, GrapheneOS Camera): Qt logs
+`ensureRhi: No RHI backend. Using CPU conversion.`, live preview, 29.5 fps at 1.4 ms per frame
+(640x480 YUYV), no Fontconfig errors, no cores; the front-end-kill/adopt sequence above. Windows:
+Android13 + C920 preview (1280x720 NV12), selftest, camera qtest. Evidence (shows the rooms,
+local only): `work/evidence/camera_linux/`.
+
+Rotation report (portrait instance: the picture turns with the display): ours, not the
+GrapheneOS app's. Confirmed on the laptop (`user_rotation=1`: the scene shows 90 degrees off).
+Camera apps rotate the preview by sensor orientation minus display rotation, assuming the
+sensor turned with the device; a webcam doesn't, and our HAL props say orientation 0.
+HD-Player compensates on the host (crop-rotate path, 4.x); we don't yet (BACKLOG).
+
 **Gotchas.** Media Foundation gives no error when another program holds the webcam, just no
 frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camera.open` needs a
 faked Application context like tools/mic_probe (null op package name otherwise). The Camera app

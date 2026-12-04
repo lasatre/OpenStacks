@@ -5,6 +5,8 @@
 - Double-click a folder to open it; double-click a file to download it to the host
   download folder and open it there.
 - Buttons: upload files / folder, download (to a chosen folder), new folder, delete.
+- With the instance's shared folder mounted (NOTES 10ab) uploads and downloads go through
+  it (transfer.py) instead of adb, and "Go to..." lists the shared folder itself.
 
 All adb work runs on one worker thread, in order, so the window never blocks except when
 dragging out (Explorer needs the files to exist when the drag starts).
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDial
                                QStyle, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout)
 
+from . import transfer
 from .adb import Adb, AdbError
 
 HOME = "/sdcard"
@@ -125,9 +128,12 @@ class _List(QTreeWidget):
 
 
 class FileTransferDialog(QDialog):
-    def __init__(self, adb: Adb, title: str, parent=None, start: str = HOME):
+    def __init__(self, adb: Adb, title: str, parent=None, start: str = HOME,
+                 shared_folder: str = "", shared_folder_ro: bool = False):
         super().__init__(parent)
         self.adb = adb
+        self.shared_folder = shared_folder      # host side of /mnt/windows/BstSharedFolder
+        self.shared_folder_ro = shared_folder_ro
         self.cwd = start
         self.history: list[str] = []
         self._tmp = Path(tempfile.mkdtemp(prefix="openstacks_drag_"))
@@ -147,6 +153,8 @@ class FileTransferDialog(QDialog):
         self.places.addItem("Go to...")
         for label, p in PLACES:
             self.places.addItem(label, p)
+        if shared_folder:
+            self.places.addItem(f"Shared folder ({shared_folder})", transfer.GUEST_SHARE)
         self.places.activated.connect(self._place_chosen)
         self.btn_refresh = self._tool(st.standardIcon(QStyle.SP_BrowserReload), "Refresh (F5)",
                                       self.refresh)
@@ -337,14 +345,10 @@ class FileTransferDialog(QDialog):
             return
 
         def job():
-            for p in paths:
-                self.adb.push(p, dest + "/")
-                if os.path.isfile(p) and dest.startswith(("/sdcard", "/storage")):
-                    self.adb.media_scan(posixpath.join(dest, os.path.basename(p)))
-            return len(paths)
+            return transfer.upload(self.adb, self.shared_folder, paths, dest)
 
-        def done(n):
-            self.status.setText(f"Uploaded {n} item(s) to {dest}")
+        def done(msg):
+            self.status.setText(msg[:1].upper() + msg[1:])
             if dest == self.cwd:
                 self.refresh()
         name = os.path.basename(paths[0]) + (f" + {len(paths) - 1} more" if len(paths) > 1 else "")
@@ -373,15 +377,19 @@ class FileTransferDialog(QDialog):
             return
 
         def job():
-            for r in remotes:
-                self.adb.pull(r, d)
-            return len(remotes)
+            return transfer.export_files(self.adb, self.shared_folder, remotes, d,
+                                         read_only=self.shared_folder_ro)
         self._submit(f"Downloading {len(remotes)} item(s)", job,
-                     lambda n: self.status.setText(f"Downloaded {n} item(s) to {d}"))
+                     lambda msg: self.status.setText(msg))
 
     def pull_for_drag(self, remotes: list[str]) -> list[Path]:
         """Synchronous pull into a fresh temp folder (Explorer needs real files)."""
         out = Path(tempfile.mkdtemp(dir=self._tmp))
+        bad = [r for r in remotes if not transfer.host_name_ok(posixpath.basename(r.rstrip("/")))]
+        if bad:                  # never joined onto a host path ("..\\x", "C:x", "CON" ...)
+            self.status.setText(f"{posixpath.basename(bad[0])!r}: name not usable on this "
+                                "computer")
+            return []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
         QApplication.processEvents()
@@ -394,7 +402,8 @@ class FileTransferDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         self.status.setText("Drop into Explorer to save.")
-        return [out / posixpath.basename(r) for r in remotes]
+        return [out / posixpath.basename(r.rstrip("/")) for r in remotes
+                if transfer._child_of(out / posixpath.basename(r.rstrip("/")), out)]
 
     def _new_folder(self) -> None:
         name, ok = QInputDialog.getText(self, "New folder", "Folder name:")

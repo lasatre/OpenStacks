@@ -11,6 +11,7 @@ Run via:  python -m openstacks.manager
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -18,7 +19,7 @@ from typing import Optional
 from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QProgressDialog,
+                               QFileDialog, QProgressDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPushButton,
@@ -165,6 +166,31 @@ class InstanceEditDialog(QDialog):
                                "player shows an indicator while an app is recording.")
         form.addRow("Microphone", self.ck_mic)
 
+        # shared folder (NOTES 10ab): a host folder (removable drives too) that Android
+        # mounts at /mnt/windows/BstSharedFolder; also speeds up Import / Files transfers
+        self.ed_share = QLineEdit(getattr(i, "shared_folder", "") or "")
+        self.ed_share.setPlaceholderText("off - choose a folder or a drive to share it")
+        b_share = QPushButton("Browse...")
+        b_share.clicked.connect(self._pick_share)
+        b_clear = QPushButton("Off")
+        b_clear.setToolTip("Stop sharing a folder")
+        b_clear.clicked.connect(lambda: self.ed_share.setText(""))
+        self.ck_share_ro = QCheckBox("Read-only for Android: apps can open the files but "
+                                     "not change, add or delete them")
+        self.ck_share_ro.setChecked(bool(getattr(i, "shared_folder_ro", False)))
+        share_row = QHBoxLayout()
+        share_row.addWidget(self.ed_share, 1)
+        share_row.addWidget(b_share)
+        share_row.addWidget(b_clear)
+        share_box = QVBoxLayout()
+        share_box.addLayout(share_row)
+        share_box.addWidget(self.ck_share_ro)
+        hint = QLabel("In Android: <b>/mnt/windows/BstSharedFolder</b> (file managers and apps "
+                      "that take a path). Takes effect at the next start of the instance.")
+        hint.setWordWrap(True)
+        share_box.addWidget(hint)
+        form.addRow("Shared folder", share_box)
+
         self.ed_append = QLineEdit(i.extra_append)
         self.ed_append.setPlaceholderText("extra kernel args / KEY=VALUE props for -append")
         form.addRow("Extra -append", self.ed_append)
@@ -173,6 +199,12 @@ class InstanceEditDialog(QDialog):
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+
+    def _pick_share(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Folder to share with Android",
+                                             self.ed_share.text().strip())
+        if d:
+            self.ed_share.setText(os.path.normpath(d))
 
     def apply_to(self, inst: Instance) -> None:
         inst.name = self.ed_name.text().strip()
@@ -189,6 +221,9 @@ class InstanceEditDialog(QDialog):
         inst.renderer = self.cb_renderer.currentData()
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
+        share = self.ed_share.text().strip()
+        inst.shared_folder = os.path.normpath(share) if share else ""
+        inst.shared_folder_ro = self.ck_share_ro.isChecked()
         if self.cb_image.isEnabled():
             inst.image = self.cb_image.currentData()
 
@@ -613,9 +648,29 @@ class ManagerWindow(QMainWindow):
         if errs:
             QMessageBox.critical(self, "Invalid", "\n".join(errs))
             return
+        from .qemu_engine import shared_folder_valid
+        if work.shared_folder and not shared_folder_valid(work.shared_folder):
+            QMessageBox.critical(self, "Shared folder",
+                                 f"{work.shared_folder!r} is not a full folder path.\n"
+                                 "Use something like D:\\ or C:\\Users\\me\\Shared "
+                                 "(a bare drive letter such as D: is not enough).")
+            return
+        if work.shared_folder and not Path(work.shared_folder).is_dir():
+            ans = QMessageBox.question(
+                self, "Shared folder",
+                f"{work.shared_folder} does not exist right now (an unplugged drive?).\n"
+                "Keep it? It is attached whenever it exists when the instance starts.")
+            if ans != QMessageBox.Yes:
+                return
+        share_changed = ((work.shared_folder, work.shared_folder_ro)
+                         != (inst.shared_folder, inst.shared_folder_ro))
         for f in fields(work):
             setattr(inst, f.name, getattr(work, f.name))
         self.store.update(inst)
+        if share_changed and qemu_engine.is_running(inst):
+            self.statusBar().showMessage(
+                f"{inst.name}: the shared folder changes at the next start of the instance",
+                8000)
         # the microphone setting reaches a running instance at once, with or without a player
         # window (the player also re-sends it on a restart and corrects a device that drifts)
         if qemu_engine.is_running(inst):

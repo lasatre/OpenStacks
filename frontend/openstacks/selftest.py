@@ -282,6 +282,231 @@ def check_microphone_worker() -> None:
             f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
 
 
+def check_shared_folder_argv() -> None:
+    """Shared folder setting -> vbox-vmmdev sf0-* options (commas doubled) and the
+    bst.shared_folders prop, decided once: BstSharedFolder only when the device really gets
+    the share; empty when off, missing (unplugged drive), not a full path, or when the QEMU
+    build has no sf0-path. Runs on a default instance with a temporary logs folder and a
+    simulated QEMU property list (the real instances.conf and logs/ are not touched)."""
+    from . import qemu_engine as qe
+    gs = GlobalSettings()
+    orig = qe.qemu_device_props
+    results = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="ostsf_") as logs, \
+                tempfile.TemporaryDirectory(prefix="ost share,x ") as d:
+            eng = QemuEngine(logs_dir=logs)
+
+            def run(sf, ro=False, props="sf0-path=<str>"):
+                qe.qemu_device_props = lambda *_a, **_k: props
+                inst = Instance(name="selftest_sf", shared_folder=sf, shared_folder_ro=ro)
+                argv, warn = eng.build_argv(inst, gs)
+                dev = next((a for a in argv if a.startswith("vbox-vmmdev")), "")
+                pf = Path(logs) / "selftest_sf.bst.props"
+                text = pf.read_text(encoding="utf-8") if pf.exists() else ""
+                line = next((l for l in text.splitlines()
+                             if l.startswith("bst.shared_folders=")), None)
+                return dev, warn, line
+
+            results["off"] = run("")
+            results["on"] = run(d)
+            results["ro"] = run(d, ro=True)
+            results["noprop"] = run(d, props="addr=<str>")
+            results["bare"] = run(d[:2] if sys.platform == "win32" else "relative/dir")
+            esc = d.replace(",", ",,")
+        results["missing"] = run(d)                      # the folder is gone by now
+    except Exception as e:
+        _record(SKIP, "shared folder argv", f"cannot build (qemu missing?): {e}")
+        return
+    finally:
+        qe.qemu_device_props = orig
+    empty = "bst.shared_folders="
+    ok = {
+        "off": "sf0-" not in results["off"][0] and results["off"][2] == empty,
+        "on": f",sf0-name=BstSharedFolder,sf0-path={esc},sf0-ro=off" in results["on"][0]
+              and results["on"][2] == "bst.shared_folders=BstSharedFolder",
+        "ro": "sf0-ro=on" in results["ro"][0],
+        "missing": "sf0-" not in results["missing"][0] and results["missing"][2] == empty
+                   and any("not found" in w for w in results["missing"][1]),
+        "no sf0-path in QEMU": "sf0-" not in results["noprop"][0]
+                               and results["noprop"][2] == empty
+                               and any("no shared-folder support" in w
+                                       for w in results["noprop"][1]),
+        "bare drive / relative": "sf0-" not in results["bare"][0]
+                                 and results["bare"][2] == empty,
+        "default off": Instance().shared_folder == "",
+    }
+    bad = [k for k, v in ok.items() if not v]
+    _record(FAIL if bad else PASS, "shared folder argv/props (off, on, ro, missing, no "
+            "sf0-path, bare drive, commas)", f"failed: {bad}" if bad else results["on"][0])
+
+
+def check_transfer_host_side() -> None:
+    """transfer.py host-side guarantees: imports are copies (a change to the staged copy
+    never reaches the original), place() never overwrites (files, folders with dots, many
+    collisions), read-only staging trees are removed, stale staging folders are swept."""
+    import os
+    import stat as _stat
+    from . import transfer
+    with tempfile.TemporaryDirectory(prefix="osttr_") as d:
+        root = Path(d)
+        src = root / "src"
+        src.mkdir()
+        orig = src / "photo.jpg"
+        orig.write_bytes(b"ORIGINAL")
+        staged = root / "staged.jpg"
+        transfer._copy_item(orig, staged)
+        staged.write_bytes(b"CHANGED BY THE GUEST")
+        copy_ok = orig.read_bytes() == b"ORIGINAL"
+
+        dest = root / "dest"
+        dest.mkdir()
+        (dest / "a.txt").write_text("keep")
+        names = []
+        for i in range(3):
+            f = root / f"t{i}"
+            f.mkdir()
+            (f / "a.txt").write_text(f"new{i}")
+            names.append(transfer.place(f / "a.txt", dest).name)
+        files_ok = (names == ["a (2).txt", "a (3).txt", "a (4).txt"]
+                    and (dest / "a.txt").read_text() == "keep")
+        (dest / "v1.2").mkdir()
+        dsrc = root / "dsrc" / "v1.2"
+        dsrc.mkdir(parents=True)
+        (dsrc / "x").write_text("x")
+        placed = transfer.place(dsrc, dest)
+        dir_ok = placed.name == "v1.2 (2)" and (placed / "x").exists()
+
+        ro = root / "Bst-1-0badc0de"
+        (ro / "0").mkdir(parents=True)
+        rf = ro / "0" / "ro.txt"
+        rf.write_text("r")
+        os.chmod(rf, _stat.S_IREAD)
+        os.chmod(ro / "0", _stat.S_IREAD | _stat.S_IEXEC)
+        transfer.rmtree(ro)
+        rm_ok = not ro.exists()
+
+        old = time.time() - 2 * transfer.STALE_AFTER_S
+        stale = root / "Bst-1796380765925-deadbeef"       # ours, marker an hour old
+        fresh = root / "Bst-1796380765926-cafef00d"       # ours, in use (fresh marker)
+        user = root / "Bst-2024"                          # a user's folder
+        bst = root / "Bst-1796380765927"                  # BlueStacks' own naming
+        nomark = root / "Bst-1796380765928-0badf00d"      # our pattern but no marker
+        for f in (stale, fresh, user, bst, nomark):
+            f.mkdir()
+            (f / "holiday.jpg").write_text("x")
+            os.utime(f, (old, old))
+        transfer.heartbeat(stale)
+        transfer.heartbeat(fresh)
+        os.utime(stale / transfer.MARKER, (old, old))
+        transfer.SharedFolder(None, str(root)).sweep()
+        sweep_ok = (not stale.exists() and fresh.exists() and user.exists() and bst.exists()
+                    and nomark.exists())
+    ok = copy_ok and files_ok and dir_ok and rm_ok and sweep_ok
+    _record(PASS if ok else FAIL, "transfer: copies not links, never overwrite, read-only "
+            "cleanup, stale sweep", f"copy={copy_ok} files={files_ok}({names}) dir={dir_ok} "
+            f"readonly-rm={rm_ok} sweep={sweep_ok}")
+
+
+def check_import_dest() -> None:
+    from .transfer import import_dest
+    cases = {"a.JPG": "/sdcard/Pictures/OpenStacks", "b.png": "/sdcard/Pictures/OpenStacks",
+             "c.mp4": "/sdcard/Movies/OpenStacks", "d.mp3": "/sdcard/Music",
+             "e.zip": "/sdcard/Download", "f.apk": "/sdcard/Download"}
+    bad = {k: import_dest(k) for k, v in cases.items() if import_dest(k) != v}
+    _record(FAIL if bad else PASS, "import destinations by type", str(bad) if bad else "ok")
+
+
+
+def check_export_hostile_names() -> None:
+    """Export refuses guest file names that would leave the destination folder on the host
+    (review PoC: a guest file named ..\\..\\..\\..\\Documents moved the user's Documents into
+    Downloads). Fake adb, both routes: adb pull, and the shared folder with the guest
+    printing the completion marker itself (a root guest can)."""
+    import os
+    import re as _re
+    from . import transfer
+    evil = [r"..\..\..\..\Documents", "C:Documents", r"\\server\share", "CON", "a:b",
+            "../../Documents", "Documents."] if sys.platform == "win32" else \
+        ["..", "../../Documents"]
+
+    class FakeAdb:
+        def __init__(self, share_mount):
+            self.share_mount = share_mount
+
+        def shell(self, *cmd, timeout=0):
+            text = " ".join(cmd)
+            if cmd[:2] == ("cat", "/proc/mounts"):
+                return (f"BstSharedFolder {transfer.GUEST_SHARE} vboxsf rw,nosuid 0 0\n"
+                        if self.share_mount else "")
+            m = _re.findall(r"(OST_[0-9a-f]+:)", text)
+            return (m[-1] + "\n") if m else ""          # a hostile guest echoes any marker
+
+        def pull(self, r, local):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="ostpoc_") as d:
+        prof = Path(d) / "Users" / "victim"
+        docs = prof / "Documents"
+        docs.mkdir(parents=True)
+        (docs / "thesis.docx").write_text("precious")
+        dest = prof / "Downloads"
+        dest.mkdir()
+        share = Path(d) / "share"
+        share.mkdir()
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(prof / "AppData" / "Local" / "Temp")
+        os.makedirs(tempfile.tempdir)
+        try:
+            r1 = transfer.export_files(FakeAdb(False), "",
+                                       ["/sdcard/Download/" + n for n in evil], str(dest))
+            r2 = transfer.export_files(FakeAdb(True), str(share),
+                                       ["/sdcard/Download/" + n for n in evil], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        intact = (docs / "thesis.docx").exists() and not any(dest.iterdir())
+        refused = r1.startswith(f"exported 0 of {len(evil)}") and \
+            r2.startswith(f"exported 0 of {len(evil)}")
+        leftovers = [e.name for e in share.iterdir()]
+    ok = intact and refused and not leftovers
+    _record(PASS if ok else FAIL, "export refuses hostile guest names (review PoC, adb and "
+            "share routes)", f"Documents intact={intact} refused={refused} "
+            f"share leftovers={leftovers}; {r1[:70]}")
+
+
+def check_shfl_host_c_test() -> None:
+    """Build and run the C test of the shared-folder host layer (qemu/tests/shfl_host_test.c:
+    path validation and confinement, links, read-only shares) when a C compiler is around."""
+    import os
+    import shutil
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / "qemu" / "tests" / "shfl_host_test.c"
+    if not src.exists():
+        _record(SKIP, "shfl host C test", "not a source checkout")
+        return
+    msys_gcc = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
+    gcc = shutil.which("gcc") or (str(msys_gcc) if msys_gcc.exists() else None)
+    if not gcc:
+        _record(SKIP, "shfl host C test", "no gcc")
+        return
+    env = dict(os.environ)
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="ostshfl_") as d:
+        exe = Path(d) / ("shfl_host_test" + (".exe" if sys.platform == "win32" else ""))
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            _record(FAIL, "shfl host C test", "compile failed: " + cc.stderr[-300:])
+            return
+        work = Path(d) / "fs"
+        work.mkdir()
+        r = subprocess.run([str(exe), str(work)], capture_output=True, text=True,
+                           errors="replace", env=env, timeout=300)
+        tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
+        _record(PASS if r.returncode == 0 else FAIL,
+                "shfl host C test (path confinement, links, read-only)", "; ".join(tail[-6:]))
+
+
 def check_hmp_parse() -> None:
     """qom-get replies come back wrapped in the monitor's line-editor echo."""
     from .qemu_engine import hmp_value
@@ -411,6 +636,11 @@ def main() -> int:
     check_microphone_none_backend()
     check_adopted_audio_driver()
     check_microphone_worker()
+    check_shared_folder_argv()
+    check_import_dest()
+    check_transfer_host_side()
+    check_export_hostile_names()
+    check_shfl_host_c_test()
     check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()

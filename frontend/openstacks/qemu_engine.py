@@ -191,6 +191,56 @@ def qemu_device_map(qemu_path: str, timeout: float = 30.0) -> dict[str, str]:
 
 MIC_DEV = "/machine/peripheral/bstaudio0"
 
+# Shared folder (vmmdev VBoxSharedFolders service, NOTES 10ab): one share, under the name
+# BlueStacks uses, so the image's own mountsf mounts it at /mnt/windows/BstSharedFolder.
+SHARE_NAME = "BstSharedFolder"
+GUEST_SHARE_PATH = "/mnt/windows/" + SHARE_NAME
+
+
+def shared_folder_valid(p: str) -> bool:
+    """An absolute path with a root: "D:\\" or "/media/x", not a bare "D:" (which means
+    the current folder of drive D) or a relative path."""
+    pp = Path(p)
+    return bool(p) and pp.is_absolute() and bool(pp.root)
+
+
+def shared_folder_for(inst: Instance) -> str | None:
+    """The host folder to attach for this instance: the setting, if it is a valid absolute
+    path to an existing directory right now (a removable drive may be unplugged)."""
+    p = (getattr(inst, "shared_folder", "") or "").strip()
+    if not shared_folder_valid(p):
+        return None
+    try:
+        return os.path.normpath(p) if Path(p).is_dir() else None
+    except OSError:
+        return None
+
+
+def qemu_opt_escape(value: str) -> str:
+    """A value inside a QEMU -device option list: commas are doubled."""
+    return value.replace(",", ",,")
+
+
+_DEVICE_PROPS: dict[tuple[str, str], str] = {}
+
+
+def qemu_device_props(qemu_path: str, dev: str, timeout: float = 30.0) -> str:
+    """`qemu -device <dev>,help` output; "" on failure. Only answers are cached: a
+    failure or timeout (busy disk, antivirus scan) is retried next time."""
+    key = (qemu_path, dev)
+    if key in _DEVICE_PROPS:
+        return _DEVICE_PROPS[key]
+    try:
+        proc = subprocess.run([qemu_path, "-device", f"{dev},help"], capture_output=True,
+                              text=True, errors="replace", timeout=timeout,
+                              creationflags=NO_WINDOW)
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode == 0 and out.strip():
+        _DEVICE_PROPS[key] = out
+    return out
+
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -308,7 +358,12 @@ class QemuEngine:
         # the proven shapes: bstpgaipc gets gr=on when inst.pgaipc_gr, and
         # hvmem pins ram_size_mib (boot_bst_grbridge.cmd: 512).
         supported = set(qemu_device_map(qemu))
-        for dev in (inst.device_list() or list(DEFAULT_BST_DEVICES)):
+        devices = inst.device_list() or list(DEFAULT_BST_DEVICES)
+
+        # shared folder (NOTES 10ab), decided once: the device options and the
+        # bst.shared_folders prop (write_props) must agree
+        share = self.share_to_attach(inst, qemu, supported, devices, warnings)
+        for dev in devices:
             if supported and dev not in supported:
                 warnings.append(
                     f"-device {dev} unsupported by {qemu}; skipped (stock-QEMU "
@@ -340,7 +395,7 @@ class QemuEngine:
                 # HD-Player-style bst.* host props (oem/version/abi_list/adb gate,
                 # graphics, locale...) from bluestacks.conf (dev/NOTES.md 10h/10i)
                 try:
-                    pf = self.write_props(inst)
+                    pf = self.write_props(inst, share)
                     opts += ",propsfile=" + str(pf).replace(",", ",,")
                 except OSError as e:
                     warnings.append(f"bst props not written ({e}); using built-ins")
@@ -361,6 +416,9 @@ class QemuEngine:
                 # (backend none = no sound server: nothing to record from, mic stays off so
                 # the indicator never claims the host microphone is in use)
                 opts += ",mic=on" if self.mic_effective(inst) else ",mic=off"
+            if dev == "vbox-vmmdev" and share:
+                opts += (f",sf0-name={SHARE_NAME},sf0-path={qemu_opt_escape(share)}"
+                         f",sf0-ro={'on' if inst.shared_folder_ro else 'off'}")
             argv += ["-device", f"{dev}{opts}"]
 
         # Debug-boot behaviour of the proven shells: freeze the console at a
@@ -382,7 +440,32 @@ class QemuEngine:
             warnings.append("global priority=high not wired yet (needs ProcessPriorityClass)")
         return argv, warnings
 
-    def write_props(self, inst: Instance) -> Path:
+    @staticmethod
+    def share_to_attach(inst: Instance, qemu: str, supported: set, devices: list[str],
+                        warnings: list[str]) -> str | None:
+        """The host folder the vbox-vmmdev device gets, or None (with a warning saying why
+        when one is configured)."""
+        cfg = (getattr(inst, "shared_folder", "") or "").strip()
+        if not cfg:
+            return None
+        if not shared_folder_valid(cfg):
+            warnings.append(f"shared folder {cfg!r} is not a full path (e.g. D:\\ or "
+                            "C:\\Users\\me\\Shared): not attached")
+            return None
+        share = shared_folder_for(inst)
+        if share is None:
+            warnings.append(f"shared folder {cfg!r} not found (drive unplugged?): "
+                            "not attached this time")
+            return None
+        if "vbox-vmmdev" not in devices or (supported and "vbox-vmmdev" not in supported):
+            return None
+        if supported and "sf0-path" not in qemu_device_props(qemu, "vbox-vmmdev"):
+            warnings.append("this QEMU build has no shared-folder support "
+                            "(vbox-vmmdev sf0-path): shared folder not attached")
+            return None
+        return share
+
+    def write_props(self, inst: Instance, share: str | None = None) -> Path:
         from . import bstprops
         w, h = inst.res_wh()
         ov = {"fb_width": w, "fb_height": h, "dpi": inst.dpi, "cpus": inst.cpus,
@@ -392,6 +475,10 @@ class QemuEngine:
         if inst.magisk:
             # Magisk root: BlueStacks' own setuid su must not hand out silent root
             ov["enable_root_access"] = "0"
+        # the guest's mountsf mounts exactly the shares listed here: only ours, and none
+        # when no folder is attached (a value forwarded from bluestacks.conf would make it
+        # try Documents/Pictures/InputMapper, which this host does not serve)
+        ov["shared_folders"] = SHARE_NAME if share else ""
         path = self.serial_log_path(inst).with_name(f"{inst.name}.bst.props")
         path.parent.mkdir(parents=True, exist_ok=True)
         ov.setdefault("instance", inst.image)

@@ -14,10 +14,11 @@ specs). `README.md` is user-facing.
 
 | Path | What |
 |---|---|
-| `qemu/hw/misc/` | The QEMU devices. `bst_vmsg.c` (host calls, props, input/touch frames), `bst_pgaipc.c` (HST transport for GL clients), `gr_render.c` (render bridge: gfxstream or BlueStacks' `libOpenglRender.dll`; `gr_display_x11.c.inc` for Linux), `bst_audio.c`, `hvmem.c`, `vmmdev.c`. The only canonical device source. |
+| `qemu/hw/misc/` | The QEMU devices. `bst_vmsg.c` (host calls, props, input/touch frames), `bst_pgaipc.c` (HST transport for GL clients), `gr_render.c` (render bridge: gfxstream or BlueStacks' `libOpenglRender.dll`; `gr_display_x11.c.inc` for Linux), `bst_audio.c`, `hvmem.c`, `vmmdev.c` (VirtualBox VMMDev: guest props, shared folders in `vmmdev_shfl*.c.inc`). The only canonical device source. |
 | `qemu/apply_to_tree.py` | Copies the devices into a QEMU 11.1 tree and applies text patches to QEMU itself (each marked `bst-patch: ...`). `qemu/build.cmd` / `build.sh` fetch QEMU into `deps/` and build. |
+| `qemu/tests/` | Standalone tests: `shfl_host_test.c` (shared-folder host layer, run by selftest when gcc exists), `shfl_probe.c` (static guest tool sending raw HGCM requests through `/dev/vboxguest`). |
 | `renderer/` | `ost_renderer.dll/.so`: gfxstream host renderer. Upstream is pinned in `build_gfxstream.cmd/.sh`; our changes are `renderer/gfxstream-patches/*.patch`, applied in order to `deps/gfxstream`. |
-| `frontend/openstacks/` | The app. `manager.py` (instance list), `player.py` (player window, one tab per instance), `qemu_engine.py` (argv + process lifecycle), `config.py` (instances.conf), `images.py` (download, patch, re-patch), `adb.py`, `native.py` / `display.py` (screen), `controls/` (game controls: BlueStacks keymap files, `engine.py` touch output, `runtime.py` control types such as Pan/DPad), `selftest.py`. |
+| `frontend/openstacks/` | The app. `manager.py` (instance list), `player.py` (player window, one tab per instance), `qemu_engine.py` (argv + process lifecycle), `config.py` (instances.conf), `images.py` (download, patch, re-patch), `adb.py`, `transfer.py` (Import/Export through the shared folder, adb fallback), `native.py` / `display.py` (screen), `controls/` (game controls: BlueStacks keymap files, `engine.py` touch output, `runtime.py` control types such as Pan/DPad), `selftest.py`. |
 | `patches/` | Image patches run after download (`patches/README.md`): debloat + Lawnchair, wallpaper, Magisk, GL read-back rule, HPP app hotfix. Images re-patch themselves when these files change. |
 | `packaging/` | PyInstaller spec, `assemble.py` (release folder/ZIP), `build_linux.sh` (AppImage), `set_version.py`. |
 | `tools/` | Dev scripts: `prepare_assets.py`, `mon.py` (QEMU monitor), `shot.py`, `grade.py`, `re/`. |

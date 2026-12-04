@@ -185,8 +185,9 @@ def check_microphone_argv(store: Store | None = None) -> None:
 
 
 def check_microphone_none_backend(store: Store | None = None) -> None:
-    """No sound backend (Linux without PulseAudio): mic=off whatever the setting says, and the
-    engine never wants the device's mic on (so no false in-use dot, no re-send loop)."""
+    """The sound backend is probed per launch and remembered per instance: with audiodev none
+    mic=off whatever the setting says and the engine never wants the device's mic on (no
+    false in-use dot, no re-send loop); a later launch with a backend turns it back on."""
     from dataclasses import replace
     from . import qemu_engine as qe
     store = store or Store()
@@ -195,19 +196,65 @@ def check_microphone_none_backend(store: Store | None = None) -> None:
     if src is None:
         _record(SKIP, "microphone none backend", "no instances in conf")
         return
-    orig = qe.audio_driver
+    orig = qe.probe_audio_driver
+    eng = QemuEngine()
     try:
-        qe.audio_driver = lambda: "none"
-        inst = replace(src, microphone=True)
-        argv, _w = QemuEngine().build_argv(inst, store.global_settings)
-        dev = next((a for a in argv if a.startswith("bstaudio")), "")
-        ok = ("mic=off" in dev and "mic=on" not in dev and not QemuEngine().mic_effective(inst)
-              and "-audiodev" in argv and "none,id=snd0" in argv[argv.index("-audiodev") + 1])
-        _record(PASS if ok else FAIL, "microphone with audiodev none stays off", dev)
+        a = replace(src, name="selftest_a", microphone=True)
+        b = replace(src, name="selftest_b", microphone=True)
+        qe.probe_audio_driver = lambda: "none"
+        argv, _w = eng.build_argv(a, store.global_settings)
+        dev = next((x for x in argv if x.startswith("bstaudio")), "")
+        none_ok = ("mic=off" in dev and "mic=on" not in dev and not eng.mic_effective(a)
+                   and "none,id=snd0" in argv[argv.index("-audiodev") + 1])
+        qe.probe_audio_driver = lambda: "dsound"
+        eng.build_argv(b, store.global_settings)
+        per_inst = (not eng.mic_effective(a)) and eng.mic_effective(b)      # a still "none"
+        eng.build_argv(a, store.global_settings)                            # relaunch, server back
+        relaunch = eng.mic_effective(a)
+        ok = none_ok and per_inst and relaunch
+        _record(PASS if ok else FAIL, "microphone: per-launch backend, none keeps it off",
+                f"none={none_ok} per-instance={per_inst} relaunch={relaunch}")
     except Exception as e:
         _record(SKIP, "microphone none backend", f"cannot build: {e}")
     finally:
-        qe.audio_driver = orig
+        qe.probe_audio_driver = orig
+
+
+def check_microphone_worker() -> None:
+    """set_microphone worker: a poll is refused while a set is queued, a crashing monitor does
+    not lose the request, and the worker unregisters itself when done."""
+    import time as _t
+    eng = QemuEngine()
+    inst = Instance(name="selftest_w", monitor_port=1)
+    st = eng._mic_state(inst.name)
+    st["want"] = True                                  # a set queued, nothing started yet
+    stale = eng.poll_microphone(inst) is None
+    st["want"] = None
+    calls = []
+    eng.is_running = lambda i: True
+    def boom(i, cmds, timeout=3.0):
+        calls.append(cmds[0])
+        raise ValueError("not an OSError")
+    eng.monitor_many = boom
+    import openstacks.qemu_engine as qe
+    orig_sleep = real_sleep = qe.time.sleep
+    qe.time.sleep = lambda x: None
+    got = []
+    try:
+        eng.set_microphone(inst, True, lambda ok, msg: got.append((ok, msg)))
+        for _ in range(100):
+            if got:
+                break
+            real_sleep(0.05)
+    finally:
+        qe.time.sleep = orig_sleep
+    for _ in range(50):
+        if st["thread"] is None:
+            break
+        real_sleep(0.02)
+    ok = stale and len(calls) == 8 and got and got[0][0] is False and st["thread"] is None
+    _record(PASS if ok else FAIL, "microphone worker (stale poll, exceptions, unregister)",
+            f"stale={stale} attempts={len(calls)} done={got} thread={st['thread']}")
 
 
 def check_hmp_parse() -> None:
@@ -337,6 +384,7 @@ def main() -> int:
     check_argv_shape()
     check_microphone_argv()
     check_microphone_none_backend()
+    check_microphone_worker()
     check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()

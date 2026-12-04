@@ -50,7 +50,7 @@ from .console import ConsolePane
 from .notify import NotificationWatch, describe, notifier
 from .display import (AdbInputBridge, InputBridge, InputWorker, VncDisplay,
                       VncInputBridge)
-from .qemu_engine import ENGINE as qemu_engine, audio_driver
+from .qemu_engine import ENGINE as qemu_engine
 from .vnc import VncClientThread
 
 
@@ -1086,6 +1086,9 @@ class PlayerWindow(QMainWindow):
         if pane is None:
             self.statusBar().showMessage("No instance tab focused.", 3000)
             return
+        if qemu_engine.audio_driver_for(pane.inst) == "none":
+            pane.flash("microphone unavailable: no sound server was found when this instance started")
+            return
         pane.inst.microphone = not pane.inst.microphone
         self.store.update(pane.inst)
         pane.apply_microphone()
@@ -1097,7 +1100,8 @@ class PlayerWindow(QMainWindow):
         pane = self.current_pane()
         if pane is None:
             return
-        on, live = bool(pane.inst.microphone), pane._mic_shown()
+        no_sound = qemu_engine.audio_driver_for(pane.inst) == "none"
+        on, live = bool(pane.inst.microphone) and not no_sound, pane._mic_shown() and not no_sound
         name = "mic_live" if live else "mic" if on else "mic_off"
         act = self._mic_btn.defaultAction()
         act.setProperty("ostIcon", name)
@@ -1105,7 +1109,7 @@ class PlayerWindow(QMainWindow):
         act.setToolTip("Microphone: in use by an app (click to turn off)" if live else
                        "Microphone: on, idle (click to turn off)" if on else
                        "Microphone: off (click to let apps use the host microphone)")
-        if audio_driver() == "none":
+        if no_sound:
             act.setToolTip("Microphone: unavailable (no sound server found, the instance has no audio)")
 
     def _toggle_input_mode(self) -> None:

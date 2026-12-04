@@ -916,10 +916,13 @@ build has `none dbus dsound wav`, no wasapi). Linux keeps `pa` (PipeWire through
 pipewire-pulse); QEMU's paaudio connects the record stream (uncorked, no
 PA_STREAM_START_CORKED) inside `audio_be_open_in`, which bstaudio only calls at capture start,
 so the host's "recording" indicator follows the guest's recording. The Linux path is built
-(argv differs only by `mic=`) but **not live-tested**. With no PulseAudio server the audiodev is
-`none`: the front-end then treats the setting as off everywhere (`mic_effective`: argv `mic=off`,
-no qom-set to on, no mismatch re-send, no red dot, tooltip says no sound server); selftest
-checks it.
+(argv differs only by `mic=`) but **not live-tested**. The backend is probed at every launch
+(`probe_audio_driver`, a PulseAudio server can come and go) and remembered per instance
+(`audio_driver_for`; an instance started by another process is judged by probing now). With no
+server the audiodev is `none`: the front-end then treats the setting as off for that instance
+(`mic_effective`: argv `mic=off`, no qom-set to on, no mismatch re-send, no red dot, the rail
+button shows the off icon and a click only says there is no sound server); selftest checks it,
+including a relaunch once the server is back.
 
 **dsound without a recording device.** dsound's `realize()` created DirectSoundCapture
 unconditionally and failed the whole audiodev on error, so a PC with no recording device (or
@@ -935,12 +938,15 @@ reasoned from `dsoundaudio.c`.
 **Watchdog.** While the input is open the capture timer ticks once per period and the read
 callback counts the bytes it delivers. A tick with no bytes (and the guest not backlogged)
 counts as idle; after 5 idle ticks (25 before the first data after an open, dsound starts
-slowly) the input is STALLED: every tick in which the callback delivered nothing completes the
-current period with zeros, paced from an epoch at the period rate, so the guest's recording
-keeps moving in real time instead of blocking in ALSA. Any bytes from the callback end the
-stall at once (`delivering again`), and a tick that saw bytes never zero-fills, so real data and
-zeros do not interleave. While stalled the input is reopened every 5 s without ending the
-stall and without counting a new `capture-sessions`; STALLED is logged once per episode. The
+slowly) the input is STALLED: every tick completes the current period with zeros, paced from
+an epoch at the period rate (the first fill is on the stall tick, no gap), so the guest's
+recording keeps moving in real time instead of blocking in ALSA. The stall ends (`delivering
+again`) only once a whole period's worth of bytes has come from the callback, so a trickle is
+not recovery; real data and zeros are not interleaved after that. While stalled the input is
+reopened every 5 s without ending the stall; if the reopen (or the very first open) fails, the
+silence path keeps trying every 5 s while the mic is on and the capture runs (a replugged USB
+mic comes back mid-recording), logging only the first failure. A capture bumps
+`capture-sessions` once however many reopens it needs; STALLED is logged once per episode. The
 read callback stops pulling when `buffer/period - 1` periods are waiting for the guest (the
 rest stays in QEMU's buffer, no wrap-around over unread periods). Test hook: `qom-set
 .../bstaudio0 x-mic-drop on|off` makes the read callback ignore the input. Evidence

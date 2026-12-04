@@ -225,6 +225,7 @@ class QemuEngine:
 
     def __init__(self, logs_dir: str | Path | None = None):
         self._mic: dict[str, dict] = {}
+        self._audio_drv: dict[str, str] = {}      # instance name -> audiodev driver it started with
         self._mic_lock = threading.Lock()
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
         self.instances: dict[str, "QemuInstance"] = {}
@@ -347,7 +348,8 @@ class QemuEngine:
                 # Phase-69: real playback through the host's DirectSound / PulseAudio
                 # (PipeWire desktops serve the latter through pipewire-pulse). QEMU
                 # refuses to start when its PulseAudio server is unreachable: none then.
-                drv = audio_driver()
+                drv = probe_audio_driver()           # per launch: a PulseAudio server can come and go
+                self._audio_drv[inst.name] = drv     # what this instance was started with
                 if drv == "none":
                     warnings.append("no PulseAudio server found: the instance has no sound")
                 # capture (NOTES 10aa): the audiodev's input side is on by default for
@@ -618,15 +620,20 @@ class QemuEngine:
             return self._mic.setdefault(name, {"lock": threading.Lock(), "want": None,
                                                "thread": None, "inst": None, "done": None})
 
+    def audio_driver_for(self, inst: Instance) -> str:
+        """The backend this instance was launched with (by this process); an instance started
+        elsewhere is judged by probing now."""
+        return self._audio_drv.get(inst.name) or probe_audio_driver()
+
     def mic_effective(self, inst: Instance) -> bool:
         """What the device's `mic` should be: the setting, unless there is no sound backend
         (audiodev none: nothing to record from; the dot must not claim the host mic is in use)."""
-        return bool(getattr(inst, "microphone", False)) and audio_driver() != "none"
+        return bool(getattr(inst, "microphone", False)) and self.audio_driver_for(inst) != "none"
 
     def set_microphone(self, inst: Instance, on: bool, done=None) -> None:
         """Make the running device's `mic` equal `on` (and the sound backend allows it),
         whatever windows are open. `done(ok, message)` is called from the worker."""
-        on = bool(on) and audio_driver() != "none"
+        on = bool(on) and self.audio_driver_for(inst) != "none"
         st = self._mic_state(inst.name)
         with self._mic_lock:
             st["want"], st["inst"], st["done"] = on, inst, done
@@ -642,6 +649,10 @@ class QemuEngine:
             with self._mic_lock:                     # never leave a dead worker registered
                 if st["thread"] is threading.current_thread():
                     st["thread"] = None
+                    if st["want"] is not None:       # died (unexpected exception) with a request
+                        st["thread"] = threading.Thread(    # still queued: hand it on
+                            target=self._mic_worker, args=(st,), daemon=True)
+                        st["thread"].start()
 
     def _mic_loop(self, st: dict) -> None:
         err = ""
@@ -666,8 +677,8 @@ class QemuEngine:
                         ok, err = True, ""
                         break
                     err = "the device did not take the setting"
-                except OSError as e:
-                    err = f"monitor: {e}"
+                except Exception as e:               # OSError: monitor not up / busy; others: log it
+                    err = f"monitor: {e!r}"
                 with self._mic_lock:
                     if st["want"] is not None:       # superseded: do the newer request
                         break
@@ -680,11 +691,15 @@ class QemuEngine:
                 except Exception:
                     pass
 
+    def _mic_set_pending(self, st: dict) -> bool:
+        with self._mic_lock:
+            return st["thread"] is not None or st["want"] is not None
+
     def poll_microphone(self, inst: Instance) -> dict | None:
         """{'mic', 'active', 'sessions'} from the device, or None if unreachable."""
         st = self._mic_state(inst.name)
-        if not st["lock"].acquire(blocking=False):
-            return None                              # a set is in flight
+        if self._mic_set_pending(st) or not st["lock"].acquire(blocking=False):
+            return None                              # a set is queued or in flight
         try:
             o = self.monitor_many(inst, [f"qom-get {MIC_DEV} mic",
                                          f"qom-get {MIC_DEV} capture-active",
@@ -693,6 +708,8 @@ class QemuEngine:
             return None
         finally:
             st["lock"].release()
+        if self._mic_set_pending(st):
+            return None                              # a set arrived while we read: stale
         mic, act, ses = (hmp_value(x) for x in o)
         if not isinstance(mic, bool) or not isinstance(act, bool):
             return None
@@ -783,15 +800,10 @@ def _is_qemu(pid: int) -> bool:
         k32.CloseHandle(h)
 
 
-_AUDIO_DRV: list[str] = []
-
-
-def audio_driver() -> str:
-    """-audiodev backend for this host: dsound (Windows), pa (a reachable PulseAudio server,
-    PipeWire included) or none. Decided once per process, like the QEMU command lines."""
-    if not _AUDIO_DRV:
-        _AUDIO_DRV.append("dsound" if paths.WINDOWS else "pa" if _pulse_available() else "none")
-    return _AUDIO_DRV[0]
+def probe_audio_driver() -> str:
+    """-audiodev backend for a launch: dsound (Windows), pa (a PulseAudio server reachable
+    right now, PipeWire included) or none (QEMU refuses an unreachable pa server)."""
+    return "dsound" if paths.WINDOWS else "pa" if _pulse_available() else "none"
 
 
 def _pulse_available() -> bool:

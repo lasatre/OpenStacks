@@ -160,7 +160,8 @@ def check_microphone_argv(store: Store | None = None) -> None:
     """Microphone setting -> bstaudio mic=on|off (default off), audiodev kept for input."""
     store = store or Store()
     eng = QemuEngine()
-    src = store.get_instance(store.default_name()) if store.default_name() else         (store.instances()[0] if store.instances() else None)
+    src = (store.get_instance(store.default_name()) if store.default_name()
+           else (store.instances()[0] if store.instances() else None))
     if src is None:
         _record(SKIP, "microphone argv", "no instances in conf")
         return
@@ -181,6 +182,19 @@ def check_microphone_argv(store: Store | None = None) -> None:
           and "mic=on" in res[True][0] and res[True][1])
     _record(PASS if ok else FAIL, "microphone argv (default off, mic=on|off, audiodev)",
             f"off: {res[False][0]}; on: {res[True][0]}")
+
+
+def check_hmp_parse() -> None:
+    """qom-get replies come back wrapped in the monitor's line-editor echo."""
+    from .qemu_engine import hmp_value
+    echo = "qom-get /machine/peripheral/bstaudio0 mic" + '\x1b' + "[K" + '\r\n'
+    cases = [(echo + "true" + '\r\n' + "(qemu) ", True), (echo + "false" + '\r\n' + "(qemu) ", False),
+             (echo + "7" + '\r\n' + "(qemu) ", 7), (echo + "(qemu) ", None), ("", None)]
+    redraw = ("(qemu) q" + '\x1b' + "[K" + "qo" + '\x1b' + "[K" + "qom-get x y" + '\r\n' + "false" + '\r\n' + "(qemu) ")
+    cases.append((redraw, False))
+    cases.append((echo + "true" + "\r\n(qemu) \r\n(qemu) ", True))   # stacked prompts
+    bad = [(o, hmp_value(o)) for o, want in cases if hmp_value(o) != want]
+    _record(FAIL if bad else PASS, "hmp qom-get parsing", f"{bad}" if bad else "bool/int/empty ok")
 
 
 def check_serial_path_alignment() -> None:
@@ -296,6 +310,7 @@ def main() -> int:
     check_append()
     check_argv_shape()
     check_microphone_argv()
+    check_hmp_parse()
     check_serial_path_alignment()
     check_adb_presence()
     check_adb_graceful_failures()

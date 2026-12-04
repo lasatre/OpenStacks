@@ -7,7 +7,7 @@ Build (host: a JDK plus Android Studio's `r8.jar`; no Android SDK needed). Put a
 `android/media/AudioRecord.java` next to `Rec.java` (the 5-int constructor, `getMinBufferSize`,
 `getState`, `startRecording`, `read`, `stop`, `release`), then:
 
-    javac -d out android/media/AudioRecord.java dev/Rec.java    (Rec.java lives in package dev)
+    javac -d out android/media/AudioRecord.java tools/mic_probe/Rec.java    (Rec.java is in package dev)
     delete out/android
     java -cp r8.jar com.android.tools.r8.D8 --min-api 28 --output . out/dev/Rec.class
 

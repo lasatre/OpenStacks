@@ -196,6 +196,8 @@ class InstanceEditDialog(QDialog):
 # -- main window ---------------------------------------------------------------------
 
 class ManagerWindow(QMainWindow):
+    micFailed = Signal(str)             # set-microphone worker -> GUI thread
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.store = Store()
@@ -223,6 +225,7 @@ class ManagerWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.statusBar().showMessage("Tip: double-click an instance to open its player.")
+        self.micFailed.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self._player = None          # PlayerWindow, created lazily
         self._thumbs: dict[str, QPixmap] = {}
         self._thumb_pending: set[str] = set()
@@ -603,14 +606,24 @@ class ManagerWindow(QMainWindow):
         dlg.ed_name.setDisabled(True)     # rename not offered (ports/engines indirection)
         if dlg.exec() != QDialog.Accepted:
             return
-        dlg.apply_to(inst)
-        errs = inst.validate()
+        from dataclasses import fields, replace
+        work = replace(inst)                 # validate a copy: a rejected dialog changes nothing
+        dlg.apply_to(work)
+        errs = work.validate()
         if errs:
             QMessageBox.critical(self, "Invalid", "\n".join(errs))
             return
+        for f in fields(work):
+            setattr(inst, f.name, getattr(work, f.name))
         self.store.update(inst)
+        # the microphone setting reaches a running instance at once, with or without a player
+        # window (the player also re-sends it on a restart and corrects a device that drifts)
+        if qemu_engine.is_running(inst):
+            qemu_engine.set_microphone(
+                inst, bool(inst.microphone),
+                lambda ok, msg: None if ok else self.micFailed.emit(msg))
         if self._player is not None:
-            self._player.apply_microphone(inst)      # running instance: no restart needed
+            self._player.apply_microphone(inst)
             self._player._with_pane("refresh_adb")  # force status text refresh
         self.refresh()
 

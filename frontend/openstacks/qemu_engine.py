@@ -34,6 +34,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,10 +189,43 @@ def qemu_device_map(qemu_path: str, timeout: float = 30.0) -> dict[str, str]:
     return found
 
 
+MIC_DEV = "/machine/peripheral/bstaudio0"
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _hmp_clean(out: str) -> str:
+    return _ANSI.sub("", out)
+
+
+def hmp_value(out: str):
+    """Value printed by an HMP command such as qom-get. The reply is wrapped in the monitor's
+    line-editor echo (escape codes, and the prompt redrawn once per typed character on a
+    connection's later commands); the value is the last non-empty line before the final
+    prompt. True/False for booleans, an int for numbers, else the string; None if absent."""
+    clean = _hmp_clean(out).replace("\r", "")
+    body = clean.rstrip()
+    while body.endswith("(qemu)"):        # the banner's prompt can stack up with the reply's
+        body = body[:-len("(qemu)")].rstrip()
+    lines = [l.strip() for l in body.split("\n") if l.strip()]
+    if not lines:
+        return None
+    v = lines[-1]
+    if v in ("true", "false"):
+        return v == "true"
+    try:
+        return int(v)
+    except ValueError:
+        return None if ("qom-" in v or "(qemu)" in v) else v
+
+
 class QemuEngine:
     """Builds argv and owns the running QemuInstance objects."""
 
     def __init__(self, logs_dir: str | Path | None = None):
+        self._mic: dict[str, dict] = {}
+        self._mic_lock = threading.Lock()
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
         self.instances: dict[str, "QemuInstance"] = {}
         self.stopping: set[str] = set()   # names being shut down (manager: STOPPING)
@@ -322,7 +356,10 @@ class QemuEngine:
                 # switchable at run time via qom-set)
                 argv += ["-audiodev", drv + ",id=snd0"]
                 opts += ",audiodev=snd0"
-                opts += ",mic=on" if getattr(inst, "microphone", False) else ",mic=off"
+                # (backend none = no sound server: nothing to record from, mic stays off so
+                # the indicator never claims the host microphone is in use)
+                opts += ",mic=on" if getattr(inst, "microphone", False) and drv != "none" \
+                    else ",mic=off"
             argv += ["-device", f"{dev}{opts}"]
 
         # Debug-boot behaviour of the proven shells: freeze the console at a
@@ -540,6 +577,12 @@ class QemuEngine:
 
     def monitor(self, inst: Instance, command: str, timeout: float = 3.0) -> str:
         """Run one HMP command on the instance's telnet monitor."""
+        return self.monitor_many(inst, [command], timeout)[0]
+
+    def monitor_many(self, inst: Instance, commands: list[str],
+                     timeout: float = 3.0) -> list[str]:
+        """Run several HMP commands over one monitor connection (QEMU serves one client)."""
+        res = []
         with socket.create_connection(("127.0.0.1", int(inst.monitor_port)),
                                       timeout=timeout) as s:
             s.settimeout(timeout)
@@ -549,17 +592,97 @@ class QemuEngine:
                 if not chunk:
                     break
                 buf += chunk
-            s.sendall(command.encode() + b"\r\n")
-            out = b""
-            try:
-                while b"(qemu)" not in out:
-                    chunk = s.recv(4096)
-                    if not chunk:
+            for command in commands:
+                s.sendall(command.encode() + b"\r\n")
+                out = b""
+                try:
+                    # the prompt is redrawn while the command is echoed: wait for the one
+                    # that follows the whole command (and its reply)
+                    while True:
+                        txt = _hmp_clean(out.decode(errors="replace"))
+                        if command in txt and txt.rstrip().endswith("(qemu)"):
+                            break
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        out += chunk
+                except socket.timeout:
+                    pass
+                res.append(out.decode(errors="replace"))
+        return res
+
+    # -- microphone (bstaudio `mic` / `capture-active` / `capture-sessions`, NOTES 10aa) -----
+    # One serialized worker per instance: the monitor takes a single client, the latest
+    # request wins, and a request made before the monitor listens is retried.
+    def _mic_state(self, name: str) -> dict:
+        with self._mic_lock:
+            return self._mic.setdefault(name, {"lock": threading.Lock(), "want": None,
+                                               "thread": None, "inst": None, "done": None})
+
+    def set_microphone(self, inst: Instance, on: bool, done=None) -> None:
+        """Make the running device's `mic` equal `on`, whatever windows are open.
+        `done(ok, message)` is called from the worker when the request is settled."""
+        st = self._mic_state(inst.name)
+        with self._mic_lock:
+            st["want"], st["inst"], st["done"] = bool(on), inst, done
+            if st["thread"] is not None and st["thread"].is_alive():
+                return
+            st["thread"] = threading.Thread(target=self._mic_worker, args=(st,), daemon=True)
+            st["thread"].start()
+
+    def _mic_worker(self, st: dict) -> None:
+        err = ""
+        while True:
+            with self._mic_lock:
+                want, inst, done = st["want"], st["inst"], st["done"]
+                st["want"] = None
+            if want is None:
+                return
+            ok = False
+            for attempt in range(8):                 # the monitor may not listen yet
+                if not self.is_running(inst):
+                    ok, err = True, "not running"    # started later with the right mic= option
+                    break
+                try:
+                    with st["lock"]:
+                        o = self.monitor_many(inst, [
+                            f"qom-set {MIC_DEV} mic {'on' if want else 'off'}",
+                            f"qom-get {MIC_DEV} mic"], timeout=5.0)
+                    if hmp_value(o[1]) is want:
+                        ok, err = True, ""
                         break
-                    out += chunk
-            except socket.timeout:
-                pass
-            return out.decode(errors="replace")
+                    err = "the device did not take the setting"
+                except OSError as e:
+                    err = f"monitor: {e}"
+                with self._mic_lock:
+                    if st["want"] is not None:       # superseded: do the newer request
+                        break
+                time.sleep(1.0)
+            with self._mic_lock:
+                newer = st["want"] is not None
+            if not newer and done is not None:
+                try:
+                    done(ok, "" if ok else f"microphone setting not applied ({err})")
+                except Exception:
+                    pass
+
+    def poll_microphone(self, inst: Instance) -> dict | None:
+        """{'mic', 'active', 'sessions'} from the device, or None if unreachable."""
+        st = self._mic_state(inst.name)
+        if not st["lock"].acquire(blocking=False):
+            return None                              # a set is in flight
+        try:
+            o = self.monitor_many(inst, [f"qom-get {MIC_DEV} mic",
+                                         f"qom-get {MIC_DEV} capture-active",
+                                         f"qom-get {MIC_DEV} capture-sessions"], timeout=2.0)
+        except OSError:
+            return None
+        finally:
+            st["lock"].release()
+        mic, act, ses = (hmp_value(x) for x in o)
+        if not isinstance(mic, bool) or not isinstance(act, bool):
+            return None
+        return {"mic": mic, "active": act, "sessions": ses if isinstance(ses, int) else 0}
 
     def send_key(self, inst: Instance, qcode: str) -> None:
         """Press+release one key on the guest PS/2 keyboard (instant, no adb).

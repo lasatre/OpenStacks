@@ -231,7 +231,8 @@ class PlayerPane(QWidget):
 
     statusChanged = Signal(str)
     micChanged = Signal(bool, bool)       # (microphone enabled, guest is recording)
-    _micResult = Signal(object)           # poll thread -> GUI thread (True/False/None)
+    _micResult = Signal(object)           # poll thread -> GUI thread (dict or None)
+    _micFailed = Signal(str)              # set-microphone worker -> GUI thread
 
     def __init__(self, inst: Instance, store: Store, parent=None):
         super().__init__(parent)
@@ -320,8 +321,12 @@ class PlayerPane(QWidget):
         # microphone in-use indicator: poll bstaudio's capture-active over the monitor
         # (1.5 s, only while the setting is on and the instance runs; NOTES 10aa)
         self._mic_busy = False
-        self._mic_active = False
+        self._mic_active = False          # the device says the guest is recording
+        self._mic_closed = False          # shutdown(): ignore late poll results
+        self._mic_sessions = None         # last capture-sessions counter seen
+        self._mic_hold_until = 0.0        # show the dot at least until then (short captures)
         self._micResult.connect(self._mic_done)
+        self._micFailed.connect(self.flash)
         self._mic_timer = QTimer(self)
         self._mic_timer.setInterval(1500)
         self._mic_timer.timeout.connect(self._poll_mic)
@@ -352,6 +357,8 @@ class PlayerPane(QWidget):
         self._emit_status()
 
     def shutdown(self) -> None:
+        self._mic_closed = True
+        self._mic_timer.stop()
         t, w, b, c, d = (self.vnc_thread, self.input_worker, self.boot_watch,
                          self.console, self.diagnostics)
         if self.notes is not None:
@@ -387,6 +394,7 @@ class PlayerPane(QWidget):
             if pid and pid != self._vol_pid:
                 self._vol_pid = pid
                 self.apply_volume()
+                self.apply_microphone()          # also after a QEMU restart
         icon = {"stopped": "○", "starting": "◍", "offline": "◌",
                 "unauthorized": "⊙", "adb-online": "◐", "ready": "●"
                 }.get(state, "○")
@@ -468,46 +476,56 @@ class PlayerPane(QWidget):
     _MIC_DEV = "/machine/peripheral/bstaudio0"
 
     def apply_microphone(self) -> None:
-        """Push the microphone setting to the running device (qom-set, no restart)."""
-        inst, on = self.inst, bool(self.inst.microphone)
-        self._mic_active = self._mic_active and on
-        self.micChanged.emit(on, self._mic_active)
+        """Push the microphone setting to the running device (qom-set, no restart). One
+        serialized worker per instance, the latest request wins (qemu_engine)."""
+        on = bool(self.inst.microphone)
+        self.micChanged.emit(on, self._mic_shown())
+        qemu_engine.set_microphone(
+            self.inst, on, lambda ok, msg: None if ok else self._micFailed.emit(msg))
 
-        def job():
-            try:
-                qemu_engine.monitor(inst, f"qom-set {self._MIC_DEV} mic {'on' if on else 'off'}")
-            except OSError:
-                pass                         # not up yet: started with the right mic= option
-        threading.Thread(target=job, daemon=True).start()
+    def _mic_shown(self) -> bool:
+        """Red dot: the device reports a capture (or one ended < 2 s ago, see _mic_done)."""
+        return self._mic_active or time.monotonic() < self._mic_hold_until
 
     def _poll_mic(self) -> None:
-        if (not self.inst.microphone or self._mic_busy
-                or not qemu_engine.is_running(self.inst)):
-            if self._mic_active:
-                self._mic_active = False
+        """Every 1.5 s while the instance runs (whatever the setting says, so a device that
+        disagrees with it is noticed): read mic / capture-active / capture-sessions."""
+        if self._mic_closed or self._mic_busy:
+            return                      # a poll in flight keeps the state it has
+        if not qemu_engine.is_running(self.inst):
+            if self._mic_active or self._mic_hold_until:
+                self._mic_active, self._mic_hold_until = False, 0.0
                 self.micChanged.emit(bool(self.inst.microphone), False)
             return
         self._mic_busy = True
         inst = self.inst
 
         def job():
-            active = None
             try:
-                out = qemu_engine.monitor(inst, f"qom-get {self._MIC_DEV} capture-active")
-                # HMP echoes the line editor's escape codes first; the value is the last line
-                lines = [l.strip() for l in out.split("(qemu)")[0].splitlines() if l.strip()]
-                if lines and lines[-1] in ("true", "false"):
-                    active = lines[-1] == "true"
-            except OSError:
-                pass
-            self._micResult.emit(active)
+                r = qemu_engine.poll_microphone(inst)
+            except Exception:
+                r = None
+            self._micResult.emit(r)
         threading.Thread(target=job, daemon=True).start()
 
-    def _mic_done(self, active) -> None:
+    def _mic_done(self, r) -> None:
         self._mic_busy = False
-        if active is not None and active != self._mic_active:
-            self._mic_active = active
-            self.micChanged.emit(bool(self.inst.microphone), active)
+        if self._mic_closed or r is None:
+            return
+        want = bool(self.inst.microphone)
+        if r["mic"] != want:            # the device disagrees with the setting: say it again
+            self.flash("microphone: device out of step with the setting, re-sending")
+            self.apply_microphone()
+        if self._mic_sessions is not None and r["sessions"] != self._mic_sessions:
+            self._mic_hold_until = time.monotonic() + 2.0   # a capture shorter than the poll
+            QTimer.singleShot(2100, self._mic_expire)
+        self._mic_sessions = r["sessions"]
+        self._mic_active = r["active"]
+        self.micChanged.emit(want, self._mic_shown())
+
+    def _mic_expire(self) -> None:
+        if not self._mic_closed and time.monotonic() >= self._mic_hold_until:
+            self.micChanged.emit(bool(self.inst.microphone), self._mic_shown())
 
     def _set_adb_state(self, text: str) -> None:
         self._adb_state = text
@@ -1072,12 +1090,12 @@ class PlayerWindow(QMainWindow):
         pane = self.current_pane()
         if pane is None:
             return
-        on, live = bool(pane.inst.microphone), pane._mic_active
-        name = "mic_live" if (on and live) else "mic" if on else "mic_off"
+        on, live = bool(pane.inst.microphone), pane._mic_shown()
+        name = "mic_live" if live else "mic" if on else "mic_off"
         act = self._mic_btn.defaultAction()
         act.setProperty("ostIcon", name)
         act.setIcon(icon(name))
-        act.setToolTip("Microphone: in use by an app (click to turn off)" if on and live else
+        act.setToolTip("Microphone: in use by an app (click to turn off)" if live else
                        "Microphone: on, idle (click to turn off)" if on else
                        "Microphone: off (click to let apps use the host microphone)")
 
@@ -1231,7 +1249,7 @@ class PlayerWindow(QMainWindow):
     def _on_mic_changed(self, pane: PlayerPane) -> None:
         i = self.tabs.indexOf(pane)
         if i >= 0:      # recording: a dot on the tab so it shows even from another tab
-            self.tabs.setTabText(i, pane.inst.name + ("  ● mic" if pane._mic_active else ""))
+            self.tabs.setTabText(i, pane.inst.name + ("  ● mic" if pane._mic_shown() else ""))
         if pane is self.current_pane():
             self._show_mic()
 

@@ -106,6 +106,20 @@ def _draw(name: str, p: QPainter) -> None:
         path.lineTo(18, 13.5)
         path.closeSubpath()
         p.drawPath(path)
+    elif name in ("mic", "mic_off", "mic_live"):  # microphone (slashed = off, red dot = recording)
+        p.drawRoundedRect(QRectF(9, 4, 6, 10), 3, 3)
+        p.drawArc(QRectF(6, 8, 12, 9), 180 * 16, 180 * 16)
+        p.drawLine(QPointF(12, 17), QPointF(12, 20))
+        p.drawLine(QPointF(9, 20), QPointF(15, 20))
+        if name == "mic_off":
+            p.drawLine(QPointF(5, 4.5), QPointF(19, 19.5))
+        elif name == "mic_live":
+            from PySide6.QtGui import QColor
+            p.save()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(224, 44, 44))
+            p.drawEllipse(QRectF(15, 3, 6, 6))
+            p.restore()
     else:                                   # unknown: a dot
         p.drawEllipse(QRectF(10, 10, 4, 4))
 

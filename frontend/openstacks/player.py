@@ -230,6 +230,8 @@ class PlayerPane(QWidget):
     """One instance's screen + its private bridges/threads."""
 
     statusChanged = Signal(str)
+    micChanged = Signal(bool, bool)       # (microphone enabled, guest is recording)
+    _micResult = Signal(object)           # poll thread -> GUI thread (True/False/None)
 
     def __init__(self, inst: Instance, store: Store, parent=None):
         super().__init__(parent)
@@ -314,6 +316,16 @@ class PlayerPane(QWidget):
             self.adb, lambda: qemu_engine.is_running(self.inst), parent=self)
         self.boot_watch.stateUpdated.connect(self._on_boot_state)
         self.boot_watch.start()
+
+        # microphone in-use indicator: poll bstaudio's capture-active over the monitor
+        # (1.5 s, only while the setting is on and the instance runs; NOTES 10aa)
+        self._mic_busy = False
+        self._mic_active = False
+        self._micResult.connect(self._mic_done)
+        self._mic_timer = QTimer(self)
+        self._mic_timer.setInterval(1500)
+        self._mic_timer.timeout.connect(self._poll_mic)
+        self._mic_timer.start()
 
         # Android notifications -> the desktop (QEMU logs them, see notify.py)
         self.notes: Optional[NotificationWatch] = None
@@ -451,6 +463,51 @@ class PlayerPane(QWidget):
             except OSError:
                 pass                         # not up yet: applied again on boot
         threading.Thread(target=job, daemon=True).start()
+
+    # -- microphone ---------------------------------------------------------------
+    _MIC_DEV = "/machine/peripheral/bstaudio0"
+
+    def apply_microphone(self) -> None:
+        """Push the microphone setting to the running device (qom-set, no restart)."""
+        inst, on = self.inst, bool(self.inst.microphone)
+        self._mic_active = self._mic_active and on
+        self.micChanged.emit(on, self._mic_active)
+
+        def job():
+            try:
+                qemu_engine.monitor(inst, f"qom-set {self._MIC_DEV} mic {'on' if on else 'off'}")
+            except OSError:
+                pass                         # not up yet: started with the right mic= option
+        threading.Thread(target=job, daemon=True).start()
+
+    def _poll_mic(self) -> None:
+        if (not self.inst.microphone or self._mic_busy
+                or not qemu_engine.is_running(self.inst)):
+            if self._mic_active:
+                self._mic_active = False
+                self.micChanged.emit(bool(self.inst.microphone), False)
+            return
+        self._mic_busy = True
+        inst = self.inst
+
+        def job():
+            active = None
+            try:
+                out = qemu_engine.monitor(inst, f"qom-get {self._MIC_DEV} capture-active")
+                # HMP echoes the line editor's escape codes first; the value is the last line
+                lines = [l.strip() for l in out.split("(qemu)")[0].splitlines() if l.strip()]
+                if lines and lines[-1] in ("true", "false"):
+                    active = lines[-1] == "true"
+            except OSError:
+                pass
+            self._micResult.emit(active)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _mic_done(self, active) -> None:
+        self._mic_busy = False
+        if active is not None and active != self._mic_active:
+            self._mic_active = active
+            self.micChanged.emit(bool(self.inst.microphone), active)
 
     def _set_adb_state(self, text: str) -> None:
         self._adb_state = text
@@ -878,6 +935,8 @@ class PlayerWindow(QMainWindow):
             button(method, ic, tip, key)
         self._vol_btn = button("volume", "volume", "Volume / mute", "",
                                lambda _=False: self._volume_popup())
+        self._mic_btn = button("mic", "mic_off", "Microphone", "",
+                               lambda _=False: self._toggle_mic())
         # VNC display only: switch input between VNC and adb
         b = button("input_mode", "input", "Input: VNC (click to switch to ADB)", "",
                    lambda _=False: self._toggle_input_mode())
@@ -997,6 +1056,31 @@ class PlayerWindow(QMainWindow):
         pop.move(pos.x() - pop.width() - 4, pos.y() - pop.height() // 2 + b.height() // 2)
         pop.show()
 
+    def _toggle_mic(self) -> None:
+        pane = self.current_pane()
+        if pane is None:
+            self.statusBar().showMessage("No instance tab focused.", 3000)
+            return
+        pane.inst.microphone = not pane.inst.microphone
+        self.store.update(pane.inst)
+        pane.apply_microphone()
+        pane.flash("microphone " + ("on" if pane.inst.microphone else "off"))
+
+    def _show_mic(self) -> None:
+        """Rail button: slashed mic = off, mic = on, mic + red dot = an app is recording."""
+        from .icons import icon
+        pane = self.current_pane()
+        if pane is None:
+            return
+        on, live = bool(pane.inst.microphone), pane._mic_active
+        name = "mic_live" if (on and live) else "mic" if on else "mic_off"
+        act = self._mic_btn.defaultAction()
+        act.setProperty("ostIcon", name)
+        act.setIcon(icon(name))
+        act.setToolTip("Microphone: in use by an app (click to turn off)" if on and live else
+                       "Microphone: on, idle (click to turn off)" if on else
+                       "Microphone: off (click to let apps use the host microphone)")
+
     def _toggle_input_mode(self) -> None:
         pane = self.current_pane()
         if pane is None:
@@ -1010,6 +1094,7 @@ class PlayerWindow(QMainWindow):
     def _on_current_tab(self, idx: int) -> None:
         self._with_pane("refresh_adb")
         pane = self.current_pane()
+        self._show_mic()
         # the VNC/ADB input toggle only applies to the VNC display
         if pane is not None:
             from .icons import icon
@@ -1125,6 +1210,7 @@ class PlayerWindow(QMainWindow):
         pane = PlayerPane(inst, self.store, self)
         pane.statusChanged.connect(
             lambda text: self.statusBar().showMessage(text))
+        pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
         i = self.tabs.addTab(pane, QIcon(), inst.name)
         self.tabs.setTabToolTip(i, f"{inst.name}: adb {inst.adb_port}, "
                                    f"vnc {inst.vnc_port}, {inst.resolution}@{inst.dpi}dpi")
@@ -1133,6 +1219,21 @@ class PlayerWindow(QMainWindow):
         pane.refresh_adb()
         QTimer.singleShot(0, lambda: self.fit_to_screen(pane))   # after the layout settles
         return pane
+
+    def apply_microphone(self, inst: Instance) -> None:
+        """Manager-facing: the instance's microphone setting changed."""
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, PlayerPane) and w.inst.name == inst.name:
+                w.inst.microphone = inst.microphone
+                w.apply_microphone()
+
+    def _on_mic_changed(self, pane: PlayerPane) -> None:
+        i = self.tabs.indexOf(pane)
+        if i >= 0:      # recording: a dot on the tab so it shows even from another tab
+            self.tabs.setTabText(i, pane.inst.name + ("  ● mic" if pane._mic_active else ""))
+        if pane is self.current_pane():
+            self._show_mic()
 
     def close_quietly(self) -> None:
         """Close without asking (the manager is exiting and stops every instance itself)."""

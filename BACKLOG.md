@@ -84,7 +84,7 @@ brackets). Move an item to NOTES when it lands.
 - **Live shared folder** - files move over adb (Files window, drag & drop) [10s]. A mounted
   host folder needs the VBoxSharedFolders HGCM service in vmmdev; vboxsf.ko already loads
   and only stubs answer.
-- **Microphone** - bstaudio capture delivers silence [10g].
+- **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume, no silence fallback if the host device stalls.
 - **Shared clipboard** - copy/paste between the host and the guest doesn't work. The VNC
   console already parses ServerCutText / extended clipboard; the native display has no
   path. Options: BlueStacks' own clipboard host calls (find them in libhostcall_jni), or an

@@ -882,6 +882,66 @@ guest reads for the getters (label getters and glGetUCTList answered with zeros)
 and logged once ("gles2: BlueStacks opcode N ... consumed"). Dropped draws (BaseVertex,
 Compressed*Cache) would show as missing geometry/textures; not seen yet.
 
+## 10aa. Microphone (bstaudio capture, #15 step 1)
+
+Capture used to deliver silence (10g). It now records from the host microphone through QEMU's
+audio layer, off by default.
+
+**Device (`bst_audio.c`).** Op 0xa (capture config) only stores rate/bits/channels/ring/period.
+Op 0xb (start) opens an input voice (`audio_be_open_in`, same `audsettings` as the config) when
+the `mic` property is on and an audiodev exists; op 0xc (stop) and a new 0xa close it. The
+backend's read callback copies into the capture ring (+0x1000) at `n*period + in_period`
+(wrapping, like the playback side) and on each full period runs the same `period_done` as
+playback: counter +0x800, event 13, next event only after the BAR0+0x08 ack. Playback and
+capture share one event/ack queue, so they cannot break each other. QEMU's mixeng sits between
+the backend and the voice and resamples/converts, so the guest's 48000 Hz / 2 ch / S16 request
+works whatever the host device runs at. Fallbacks, each logged: no audiodev, `mic` off or an
+open failure start the old real-time silence timer. Period 4096 B at 192000 B/s is 21.3 ms,
+the ring 16384 B is 4 periods; every test below recorded the expected byte count in real time
+(no gaps).
+
+**QOM properties** on `/machine/peripheral/bstaudio0`: `mic` (bool, default off; `-device
+bstaudio,...,mic=on|off`, and settable at run time with `qom-set`: it opens/closes the host
+input even in the middle of a recording, the guest keeps getting periods, silent while off) and
+`capture-active` (read-only: the guest is recording and the host input is open). The player
+polls it with `qom-get` over the monitor port every 1.5 s, only while the setting is on and the
+instance runs. Log lines: `microphone enabled|disabled`, `capture start (mic on|off)`,
+`capture: host input OPENED <rate> Hz ...`, `capture: host input CLOSED`, `capture stop`,
+`capture: silence (microphone disabled|no audiodev)`.
+
+**Audiodev.** Windows keeps `-audiodev dsound,id=snd0`; the input side is on by default (this
+build has `none dbus dsound wav`, no wasapi). Linux keeps `pa` (PipeWire through
+pipewire-pulse); QEMU's paaudio opens a record stream when the input voice is enabled. The
+Linux path is built (argv differs only by `mic=`) but **not live-tested**.
+
+**Front-end.** Instance field `microphone` (bool, default false), a "Microphone" checkbox in the
+instance settings (applied at once to a running instance), a rail button in the player (slashed
+mic = off, mic = on, mic with a red dot = an app is recording; a click toggles the setting) and
+a `● mic` suffix on the tab while recording. `selftest` checks the argv for mic on/off.
+
+**Evidence** (dev box, host mic about a foot from the speakers, `work/evidence/mic/`; recorder:
+`tools/mic_probe`, real `AudioRecord`):
+- Android 13: a host 1 kHz tone was recorded as dominant 1000 Hz, RMS about 6700 against a 0.4
+  RMS silent baseline. Windows TTS "What is the weather like in Paris today": speech RMS about
+  1400 vs the same baseline. Google app voice search (existing sign-in, mic button in the
+  search bar) recognised "What is the weather like in Paris today?".
+- Android 9: tone dominant 1000 Hz (RMS about 1500-2000 on the tone), speech RMS about 100-130
+  on the words. Its capture gain is lower than Android 13's (guest mixer).
+- Setting off: recording while sound played gave exactly 0.0 RMS (digital silence, not the
+  noise floor) and the log has no `OPENED`; `qom-set mic on` in the middle of a recording turned
+  silence into the noise floor and the log shows OPENED at that point.
+- Indicator: tab `Android13 ● mic` and the red-dot icon while recording, gone afterwards.
+
+**Gotchas.** `AudioRecord` from `app_process` on Android 9 segfaults in `native_setup` (null op
+package name) unless an Application context is faked (`REC_CTX=1`), and its shell uid lacks
+RECORD_AUDIO (use `su`). Android 13's `VOICE_COMMAND`/`WEB_SEARCH` intents go to Google's
+hands-free activity, which refuses without a headset; use the mic button in the Google app's
+search bar. Keep test sounds quiet and low-pitched; speech is better than a 1 kHz tone.
+
+**Not done.** Linux `pa` capture untested; no host input device choice, no input volume
+property; a host device that stalls (no samples) would stall the guest's capture instead of
+falling back to silence; Windows' own microphone privacy setting for desktop apps still applies.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

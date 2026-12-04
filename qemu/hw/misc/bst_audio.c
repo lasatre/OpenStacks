@@ -26,8 +26,15 @@
  *
  * Playback goes to a QEMU audio backend when an audiodev is given
  * (-audiodev dsound,id=snd0 -device bstaudio,audiodev=snd0): the backend's
- * pull callback paces consumption. Without one (and for capture, which
- * delivers silence) a real-time period timer keeps the streams moving.
+ * pull callback paces consumption. Without one a real-time period timer keeps
+ * the stream moving.
+ *
+ * Capture (NOTES 10aa): with mic=on and a backend, an input voice is opened at
+ * capture start (op 0xb) and closed at stop (op 0xc); the backend's read
+ * callback fills the capture ring and paces the periods. Otherwise (mic=off,
+ * no audiodev, open failure) a real-time timer delivers silent periods. The
+ * `mic` property is settable at run time; `capture-active` (read-only) says
+ * whether the host input is open.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -85,6 +92,8 @@ struct BstAudioState {
 
     AudioBackend *audio_be;
     SWVoiceOut *voice;
+    SWVoiceIn *cap_voice;      /* host input, open only while the guest captures */
+    bool mic;                  /* host microphone allowed (qom-set ... mic on) */
 
     BstAudStream play, cap;
     uint8_t volume;            /* 0..100, front-end slider (qom-set ... volume N) */
@@ -165,6 +174,32 @@ static void bst_audio_out_cb(void *opaque, int avail)
     }
 }
 
+/* audio backend read: copy what the host input delivered into the capture ring */
+static void bst_audio_in_cb(void *opaque, int avail)
+{
+    BstAudioState *s = opaque;
+    BstAudStream *st = &s->cap;
+
+    while (avail > 0 && st->running && st->period_bytes && s->cap_voice) {
+        uint32_t off = (uint32_t)((st->n * st->period_bytes + st->in_period) %
+                                  st->buffer_bytes);
+        uint32_t contig = MIN(st->period_bytes - st->in_period,
+                              st->buffer_bytes - off);
+        size_t n = audio_be_read(s->audio_be, s->cap_voice,
+                                 s->shm + AUD_CAP_RING + off,
+                                 MIN((uint32_t)avail, contig));
+        if (n == 0) {
+            break;
+        }
+        avail -= n;
+        st->in_period += n;
+        if (st->in_period >= st->period_bytes) {
+            st->in_period = 0;
+            bst_audio_period_done(s, st);
+        }
+    }
+}
+
 static AudioFormat bst_audio_fmt(uint32_t bits)
 {
     switch (bits) {
@@ -197,6 +232,86 @@ static void bst_audio_open_voice(BstAudioState *s)
     bst_audio_apply_volume(s);
     fprintf(stderr, "[bstaudio] playback voice %s: %u Hz, %u ch, %u bit\n",
             s->voice ? "open" : "FAILED", st->rate, st->channels, st->bits);
+}
+
+static void bst_audio_timer_arm(BstAudStream *st);
+
+static void bst_audio_close_capture(BstAudioState *s)
+{
+    if (s->cap_voice) {
+        audio_be_set_active_in(s->audio_be, s->cap_voice, false);
+        audio_be_close_in(s->audio_be, s->cap_voice);
+        s->cap_voice = NULL;
+        fprintf(stderr, "[bstaudio] capture: host input CLOSED\n");
+    }
+}
+
+static void bst_audio_silence_start(BstAudStream *st)
+{
+    st->in_period = 0;
+    st->t0_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    st->t_n = 0;
+    bst_audio_timer_arm(st);
+}
+
+/* make the capture source match (guest capturing) x (mic allowed): host input
+ * voice, or the silence timer */
+static void bst_audio_capture_update(BstAudioState *s)
+{
+    BstAudStream *st = &s->cap;
+
+    if (!st->running || !s->mic || !s->audio_be) {
+        bool was_open = s->cap_voice != NULL;
+        bst_audio_close_capture(s);
+        if (st->running && (was_open || !timer_pending(st->timer))) {
+            bst_audio_silence_start(st);
+            fprintf(stderr, "[bstaudio] capture: silence (%s)\n",
+                    !s->audio_be ? "no audiodev" : "microphone disabled");
+        }
+        return;
+    }
+    if (s->cap_voice) {
+        return;
+    }
+    struct audsettings as = {
+        .freq = (int)st->rate,
+        .nchannels = (int)MIN(st->channels, 8u),
+        .fmt = bst_audio_fmt(st->bits),
+        .big_endian = false,
+    };
+    timer_del(st->timer);
+    st->in_period = 0;
+    s->cap_voice = audio_be_open_in(s->audio_be, NULL, "bstaudio-cap", s,
+                                    bst_audio_in_cb, &as);
+    if (s->cap_voice) {
+        audio_be_set_active_in(s->audio_be, s->cap_voice, true);
+        fprintf(stderr, "[bstaudio] capture: host input OPENED %u Hz, %u ch, %u bit\n",
+                st->rate, st->channels, st->bits);
+    } else {
+        fprintf(stderr, "[bstaudio] capture: host input open FAILED, silence\n");
+        bst_audio_silence_start(st);
+    }
+}
+
+static bool bst_audio_get_mic(Object *obj, Error **errp)
+{
+    return BST_AUDIO(obj)->mic;
+}
+
+static void bst_audio_set_mic(Object *obj, bool val, Error **errp)
+{
+    BstAudioState *s = BST_AUDIO(obj);
+    if (s->mic != val) {
+        s->mic = val;
+        fprintf(stderr, "[bstaudio] microphone %s\n", val ? "enabled" : "disabled");
+        bst_audio_capture_update(s);
+    }
+}
+
+static bool bst_audio_get_capture_active(Object *obj, Error **errp)
+{
+    BstAudioState *s = BST_AUDIO(obj);
+    return s->cap.running && s->cap_voice != NULL;
 }
 
 /* ------------------------------------------- host volume (front-end) */
@@ -367,6 +482,8 @@ static void bst_audio_command(BstAudioState *s)
         }
         break;
     case 0xa:   /* capture config */
+        s->cap.running = false;
+        bst_audio_close_capture(s);
         if (bst_audio_config(s, &s->cap, AUD_CAP_COUNT, c)) {
             stl_le_p(s->shm + AUD_EVT_TYPE, EVT_CAP);
         }
@@ -374,12 +491,16 @@ static void bst_audio_command(BstAudioState *s)
     case 0xb:   /* capture start */
         if (s->cap.configured) {
             bst_audio_start(&s->cap);
-            bst_audio_timer_arm(&s->cap);
+            fprintf(stderr, "[bstaudio] capture start (mic %s)\n",
+                    s->mic ? "on" : "off");
+            bst_audio_capture_update(s);
         }
         break;
     case 0xc:   /* capture stop */
         s->cap.running = false;
         timer_del(s->cap.timer);
+        bst_audio_close_capture(s);
+        fprintf(stderr, "[bstaudio] capture stop\n");
         break;
     default:    /* 1/8 init, 2/9 fini, 6 data available: nothing to do */
         break;
@@ -473,6 +594,10 @@ static void bst_audio_class_init(ObjectClass *klass, const void *data)
                               bst_audio_set_volume, NULL, NULL);
     object_class_property_add_bool(klass, "muted", bst_audio_get_muted,
                                    bst_audio_set_muted);
+    object_class_property_add_bool(klass, "mic", bst_audio_get_mic,
+                                   bst_audio_set_mic);
+    object_class_property_add_bool(klass, "capture-active",
+                                   bst_audio_get_capture_active, NULL);
     k->vendor_id = 0xb574;
     k->device_id = 0x100d;
     k->revision = 0;

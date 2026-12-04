@@ -156,6 +156,33 @@ def check_argv_shape(store: Store | None = None) -> None:
             f"-serial -> {eng.serial_log_path(inst)}")
 
 
+def check_microphone_argv(store: Store | None = None) -> None:
+    """Microphone setting -> bstaudio mic=on|off (default off), audiodev kept for input."""
+    store = store or Store()
+    eng = QemuEngine()
+    src = store.get_instance(store.default_name()) if store.default_name() else         (store.instances()[0] if store.instances() else None)
+    if src is None:
+        _record(SKIP, "microphone argv", "no instances in conf")
+        return
+    from dataclasses import replace
+    try:
+        res = {}
+        for on in (False, True):
+            argv, _w = eng.build_argv(replace(src, microphone=on), store.global_settings)
+            dev = next((a for a in argv if a.startswith("bstaudio")), "")
+            res[on] = (dev, "-audiodev" in argv)
+    except Exception as e:
+        _record(SKIP, "microphone argv", f"cannot build: {e}")
+        return
+    if "bstaudio" not in " ".join(src.device_list() or ["bstaudio"]) and not res[False][0]:
+        _record(SKIP, "microphone argv", "instance has no bstaudio")
+        return
+    ok = (Instance().microphone is False and "mic=off" in res[False][0]
+          and "mic=on" in res[True][0] and res[True][1])
+    _record(PASS if ok else FAIL, "microphone argv (default off, mic=on|off, audiodev)",
+            f"off: {res[False][0]}; on: {res[True][0]}")
+
+
 def check_serial_path_alignment() -> None:
     eng = QemuEngine()
     inst = Instance(name="Ali")
@@ -268,6 +295,7 @@ def main() -> int:
     check_store_roundtrip()
     check_append()
     check_argv_shape()
+    check_microphone_argv()
     check_serial_path_alignment()
     check_adb_presence()
     check_adb_graceful_failures()

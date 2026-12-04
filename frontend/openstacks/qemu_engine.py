@@ -316,8 +316,13 @@ class QemuEngine:
                 drv = "dsound" if paths.WINDOWS else "pa" if _pulse_available() else "none"
                 if drv == "none":
                     warnings.append("no PulseAudio server found: the instance has no sound")
+                # capture (NOTES 10aa): the audiodev's input side is on by default for
+                # dsound and pa; the device opens it only while the guest records and
+                # only when the per-instance microphone setting is on (mic=on|off, also
+                # switchable at run time via qom-set)
                 argv += ["-audiodev", drv + ",id=snd0"]
                 opts += ",audiodev=snd0"
+                opts += ",mic=on" if getattr(inst, "microphone", False) else ",mic=off"
             argv += ["-device", f"{dev}{opts}"]
 
         # Debug-boot behaviour of the proven shells: freeze the console at a

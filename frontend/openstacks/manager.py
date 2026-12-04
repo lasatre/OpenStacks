@@ -159,6 +159,12 @@ class InstanceEditDialog(QDialog):
         self.ck_notes.setChecked(bool(getattr(i, "notifications", True)))
         form.addRow("Notifications", self.ck_notes)
 
+        self.ck_mic = QCheckBox("Let Android apps use the host microphone")
+        self.ck_mic.setChecked(bool(getattr(i, "microphone", False)))
+        self.ck_mic.setToolTip("Off by default. Applies at once to a running instance; the "
+                               "player shows an indicator while an app is recording.")
+        form.addRow("Microphone", self.ck_mic)
+
         self.ed_append = QLineEdit(i.extra_append)
         self.ed_append.setPlaceholderText("extra kernel args / KEY=VALUE props for -append")
         form.addRow("Extra -append", self.ed_append)
@@ -182,6 +188,7 @@ class InstanceEditDialog(QDialog):
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
         inst.notifications = self.ck_notes.isChecked()
+        inst.microphone = self.ck_mic.isChecked()
         if self.cb_image.isEnabled():
             inst.image = self.cb_image.currentData()
 
@@ -603,6 +610,7 @@ class ManagerWindow(QMainWindow):
             return
         self.store.update(inst)
         if self._player is not None:
+            self._player.apply_microphone(inst)      # running instance: no restart needed
             self._player._with_pane("refresh_adb")  # force status text refresh
         self.refresh()
 

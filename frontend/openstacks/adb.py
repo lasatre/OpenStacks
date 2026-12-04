@@ -413,6 +413,32 @@ class Adb:
             self._run("shell", self.SHELL_PREFIX + "rm -f " + remote, timeout=15)
         return str(host_path)
 
+    def screencap_raw(self, timeout: float = 10.0) -> tuple[int, int, int, bytes]:
+        """`exec-out screencap` without -p: (width, height, pixel format, pixels). The raw
+        dump costs the guest about 0.07 s of CPU where the PNG encode costs about 0.45 s
+        (Pie64, 1600x900), and nothing is written to the guest's storage. The header is
+        width, height, format (u32 each) and, on Android 9+, a u32 dataspace; told apart by
+        the size. Format 1 = RGBA_8888, 2 = RGBX_8888, 5 = BGRA_8888."""
+        import struct
+        exe = self._require()
+        try:
+            proc = subprocess.run([exe, "-s", self.serial, "exec-out", "screencap"],
+                                  capture_output=True, timeout=timeout,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as e:
+            raise AdbError("adb timed out: exec-out screencap") from e
+        out = proc.stdout or b""
+        if proc.returncode != 0 or len(out) < 12:
+            raise AdbError(f"screencap failed rc={proc.returncode}: "
+                           f"{(proc.stderr or b'').decode(errors='replace').strip()[:200]}")
+        w, h, fmt = struct.unpack_from("<III", out)
+        if not (0 < w <= 8192 and 0 < h <= 8192):
+            raise AdbError(f"screencap: bad header {w}x{h}")
+        hdr = len(out) - w * h * 4
+        if hdr not in (12, 16):
+            raise AdbError(f"screencap: {len(out)} bytes for {w}x{h} (format {fmt})")
+        return w, h, fmt, out[hdr:]
+
     def screencap_bytes(self, timeout: float = 60.0) -> bytes:
         """PNG bytes of the current screen (pulled into memory)."""
         import tempfile

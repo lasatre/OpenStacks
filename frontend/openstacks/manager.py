@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QProgressDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
@@ -75,26 +75,48 @@ def make_thumb_placeholder(inst: Instance, running: bool,
     return pm
 
 
+# Running instances' thumbnails (NOTES 10af.2): a raw `adb exec-out screencap` (works with
+# the native display, where QEMU has no frame of its own: GR_READBACK=0), at most one fetch in
+# flight per instance and one every THUMB_INTERVAL seconds, only while the manager is visible.
+THUMB_INTERVAL = 5.0
+THUMB_W = 256                 # 2x the list's 128x72 icon, for high-DPI screens
+
+
+def thumb_from_raw(w: int, h: int, fmt: int, pixels: bytes, max_w: int = THUMB_W):
+    """Scaled-down QImage of a raw screencap, or None for a frame not worth showing (an
+    unknown pixel format, or an all-dark frame: the boot screen or a screen that is off).
+    QImage only: this runs in a worker thread, where QPixmap must not be used."""
+    qfmt = {1: QImage.Format_RGBA8888, 2: QImage.Format_RGBX8888,
+            5: QImage.Format_ARGB32}.get(fmt)       # 5 = BGRA bytes = ARGB32 little-endian
+    if qfmt is None:
+        return None
+    img = QImage(pixels, w, h, w * 4, qfmt)
+    small = img.scaled(max_w, max_w * 9 // 16, Qt.KeepAspectRatio,     # fits the 16:9 box
+                       Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB32)
+    gray = small.convertToFormat(QImage.Format_Grayscale8)
+    bits = gray.constBits()
+    lum = bytes(bits)[:gray.bytesPerLine() * gray.height()]
+    if not lum or max(lum) < 16:
+        return None
+    return small
+
+
 class _ThumbThread(QThread):
-    """Fetches a real screenshot thumbnail as PNG bytes via adb."""
-    done = Signal(str, object)          # instance name, QPixmap|None
+    """Fetches one screenshot thumbnail via adb (raw screencap, scaled here)."""
+    done = Signal(str, object)          # instance name, QImage|None
 
     def __init__(self, inst: Instance, adb: Adb, parent=None):
         super().__init__(parent)
         self.inst, self.adb = inst, adb
 
     def run(self) -> None:
-        import tempfile
-        pm = None
-        with tempfile.TemporaryDirectory(prefix="ostthumb_") as tmp:
-            png = Path(tmp) / "t.png"
-            try:
-                self.adb.screencap(str(png), timeout=30)
-                pm = QPixmap()
-                pm.loadFromData(png.read_bytes())
-            except Exception:               # adb offline etc. -> keep placeholder
-                pm = None
-        self.done.emit(self.inst.name, pm)
+        img = None
+        try:
+            w, h, fmt, px = self.adb.screencap_raw(timeout=10)
+            img = thumb_from_raw(w, h, fmt, px)
+        except Exception:                   # adb offline, booting etc. -> keep what we have
+            img = None
+        self.done.emit(self.inst.name, img)
 
 
 # -- dialogs ------------------------------------------------------------------------
@@ -328,6 +350,7 @@ class ManagerWindow(QMainWindow):
         self._thumbs: dict[str, QPixmap] = {}
         self._thumb_pending: set[str] = set()
         self._thumb_threads: list[_ThumbThread] = []
+        self._thumb_due: dict[str, float] = {}     # instance -> monotonic time of next fetch
         self._threads: list[QThread] = []
 
         self.refresh()
@@ -474,6 +497,9 @@ class ManagerWindow(QMainWindow):
                      f" · adb {inst.adb_port} · vnc {inst.vnc_port}"
                      + (f" · {state.upper()}" if running else "")
                      + (f" · {err}" if err else ""))
+            if not running:                 # a stopped instance shows its placeholder again
+                self._thumbs.pop(inst.name, None)
+                self._thumb_due.pop(inst.name, None)
             pm = self._thumbs.get(inst.name)
             if pm is None:
                 pm = make_thumb_placeholder(inst, running)
@@ -494,20 +520,33 @@ class ManagerWindow(QMainWindow):
                 self.list.addItem(item)
                 if inst.name == keep:
                     self.list.setCurrentItem(item)
-            # fetch a real screenshot thumbnail for running instances (once)
-            if running and inst.name not in self._thumbs \
-                    and inst.name not in self._thumb_pending:
-                self._thumb_pending.add(inst.name)
-                adb = Adb(port=inst.adb_port,
-                          adb_path=self.store.global_settings.resolved_adb_path() or None)
-                th = _ThumbThread(inst, adb, self)
-                th.done.connect(self._thumb_ready)
-                th.start()
-                self._thumb_threads.append(th)
+            if state == "running":
+                self._maybe_fetch_thumb(inst)
 
-    def _thumb_ready(self, name: str, pm) -> None:
+    def _maybe_fetch_thumb(self, inst: Instance) -> None:
+        """Start a thumbnail fetch for a running instance when one is due (throttled, see
+        THUMB_INTERVAL; it used to be fetched once, right after launch, i.e. the black boot
+        screen, and kept)."""
+        import time
+        now = time.monotonic()
+        if inst.name in self._thumb_pending or now < self._thumb_due.get(inst.name, 0.0) \
+                or not self.isVisible() or self.isMinimized():
+            return
+        self._thumb_pending.add(inst.name)
+        self._thumb_due[inst.name] = now + THUMB_INTERVAL
+        self._thumb_threads = [t for t in self._thumb_threads if t.isRunning()]
+        adb = Adb(port=inst.adb_port,
+                  adb_path=self.store.global_settings.resolved_adb_path() or None)
+        th = _ThumbThread(inst, adb, self)
+        th.done.connect(self._thumb_ready)
+        th.start()
+        self._thumb_threads.append(th)
+
+    def _thumb_ready(self, name: str, img) -> None:
         self._thumb_pending.discard(name)
-        if pm is not None and not pm.isNull():
+        if img is not None and not img.isNull() and qemu_engine.state(name) == "running":
+            pm = QPixmap.fromImage(img)
+            pm.setDevicePixelRatio(THUMB_W / 128)           # draws in the 128x72 icon box
             self._thumbs[name] = pm
             self.refresh()
 

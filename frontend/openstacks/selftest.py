@@ -1135,6 +1135,38 @@ while True:
                 f"returned {r} in {took:.2f}s")
 
 
+def check_manager_thumbs() -> None:
+    """Manager thumbnails (NOTES 10af.2) from a raw screencap: RGBA/RGBX/BGRA decoded with
+    the right channel order and scaled into the 256x144 box; an all-dark frame (boot screen)
+    and an unknown pixel format give None, so the previous thumbnail stays."""
+    try:
+        from .manager import thumb_from_raw
+    except ImportError as e:
+        _record(SKIP, "manager thumbnails from raw screencap", f"no Qt: {e}")
+        return
+    w, h = 320, 180
+    red_rgba = bytes([200, 10, 20, 255]) * (w * h)
+    red_bgra = bytes([20, 10, 200, 255]) * (w * h)
+    bad = []
+    for fmt, px in ((1, red_rgba), (2, red_rgba), (5, red_bgra)):
+        img = thumb_from_raw(w, h, fmt, px)
+        if img is None or (img.width(), img.height()) != (256, 144):
+            bad.append(f"fmt {fmt}: {img and (img.width(), img.height())}")
+            continue
+        c = img.pixelColor(10, 10)
+        if abs(c.red() - 200) > 2 or abs(c.blue() - 20) > 2:
+            bad.append(f"fmt {fmt}: colour {c.red()},{c.green()},{c.blue()}")
+    tall = thumb_from_raw(180, 320, 1, red_rgba)
+    if tall is None or tall.height() != 144 or tall.width() > 90:
+        bad.append(f"portrait: {tall and (tall.width(), tall.height())}")
+    if thumb_from_raw(w, h, 1, bytes([3, 3, 3, 255]) * (w * h)) is not None:
+        bad.append("dark frame accepted")
+    if thumb_from_raw(w, h, 4, red_rgba) is not None:
+        bad.append("RGB_565 (4) accepted")
+    _record(FAIL if bad else PASS, "manager thumbnails from raw screencap",
+            "; ".join(bad) if bad else "RGBA/RGBX/BGRA, portrait fit, dark + unknown format refused")
+
+
 def check_serial_path_alignment() -> None:
     eng = QemuEngine()
     inst = Instance(name="Ali")
@@ -1272,6 +1304,7 @@ def main() -> int:
     check_clipboard_setting()
     check_serial_path_alignment()
     check_shutdown_quit()
+    check_manager_thumbs()
     check_adb_presence()
     check_adb_graceful_failures()
     check_adb_timeouts()

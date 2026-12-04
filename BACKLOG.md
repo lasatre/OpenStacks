@@ -30,8 +30,6 @@ brackets). Move an item to NOTES when it lands.
 - **Player window sizing** - the window fits the guest's aspect when an instance opens,
   rotates or its tab is selected. Open: keep the aspect while resizing by hand, and remember
   the size per instance.
-- **Manager thumbnails are black with the native display** - they come from a readback that
-  the native GPU path skips (`GR_READBACK=0`). Use `adb screencap` or a renderer snapshot.
 - **VNC console is not rotated** - the readback frame is the unrotated panel (display=vnc only).
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].

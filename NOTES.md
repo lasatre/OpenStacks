@@ -1717,6 +1717,29 @@ Selftest `check_shutdown_quit`: a fake monitor that drops input sent before its 
 `quit` (0.37 s), one that ignores it is killed after the wait; the sync on a dead adb port returns
 False within its bound.
 
+### 10af.2 Manager thumbnails
+
+The BACKLOG guess (a QEMU readback the native path skips) was wrong: the manager already used
+`adb screencap`, which works with the native display (surfaceflinger composes in the guest), but
+fetched **once**, as soon as the instance counted as running, i.e. during boot, and kept that black
+frame (or nothing, adbd not up yet) for good. It also built a QPixmap in a worker thread and wrote
+the PNG to `/sdcard` and pulled it.
+
+Now (`manager.py`): a fetch per running instance every 5 s (`THUMB_INTERVAL`), at most one in flight,
+only while the manager window is visible and not minimized; `adb exec-out screencap` **raw**
+(`Adb.screencap_raw`: header w/h/format plus Android 9+'s dataspace word, told apart by size; formats
+RGBA/RGBX/BGRA_8888), scaled to 256x144 in the worker as a QImage (`thumb_from_raw`), turned into a
+QPixmap on the GUI thread (device pixel ratio 2 in the 128x72 icon box). An all-dark frame (max luma
+< 16: boot screen, screen off) or an unknown format keeps the previous thumbnail. A stopped instance
+drops its thumbnail and shows the placeholder again. Raw instead of `-p`: the guest spends 0.07 s
+CPU instead of 0.44 s on the PNG encode (Pie64 1600x900, `time screencap`), 0.25 s wall per fetch
+(5.7 MB over local adb) against 0.53 s.
+
+**Verified:** manager with Pie64 (adopted) and Android13 (native display, player open) showing real
+thumbnails; opening Settings in Android13 changed its thumbnail within the interval
+(`work/evidence/backlog-a/manager_thumb_*.png`). Selftest `check_manager_thumbs` (channel order per
+format, portrait fit, dark and RGB_565 frames refused). Not checked: Android 7's 12-byte header live.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

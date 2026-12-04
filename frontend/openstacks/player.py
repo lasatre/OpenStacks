@@ -165,6 +165,8 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: in
     max_ch = (mi.rcWork.bottom - mi.rcWork.top) - fh   # client may not outgrow the desktop
     if min_cw > 0:
         min_ch = max(min_ch, round(min_cw * ah / aw))
+    if max_ch > 0:
+        min_ch = min(min_ch, max_ch)                   # never more than the desktop holds
     capped = edge not in (3, 6) and max_ch > 0 and round(cw * ah / aw) > max_ch
     floor = 0 < max_ch and min_ch > 0 and round((cw if edge not in (3, 6) else ch * aw / ah)
                                                  * ah / aw) < min_ch
@@ -1371,6 +1373,10 @@ class PlayerWindow(QMainWindow):
         pane.flash(f"input pipeline switched to {new}")
 
     def _on_current_tab(self, idx: int) -> None:
+        if self._geo_save.isActive() and self._geo_pane is not None:
+            # a move/resize still waiting to be saved belongs to the tab that was in front
+            self._geo_save.stop()
+            self._save_geometry(self._geo_pane)
         self._with_pane("refresh_adb")
         pane = self.current_pane()
         self._show_mic()
@@ -1512,10 +1518,12 @@ class PlayerWindow(QMainWindow):
         finally:
             self._own_resize = False
 
-    def _save_geometry(self) -> None:
+    def _save_geometry(self, pane: Optional["PlayerPane"] = None) -> None:
         from . import winstate
-        pane = self.current_pane()
-        if pane is None or pane is not self._geo_pane:
+        if pane is None:
+            pane = self.current_pane()
+        from shiboken6 import isValid
+        if pane is None or pane is not self._geo_pane or not isValid(pane):
             return                       # the tab changed meanwhile: not this one's size
         if pane.screen_window is not None or self.isMinimized() or not self.isVisible():
             return

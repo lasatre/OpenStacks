@@ -968,6 +968,7 @@ def check_clipboard_helpers() -> None:
     ok(s.host_text("x", active=True, owns=True) is None, "owned clipboard change skipped")
     s.host_changed()
     ok(s.host_text("x", active=True, owns=True, changed=False) == b"x", "focus-in sends even when owned")
+    cb._EVER[0] = False
     c = cb.ClipState("both")                      # connect: only text copied since the app started
     c.connected()
     ok(c.host_text("old", active=True, changed=False) is None, "pre-launch text not pushed on connect")

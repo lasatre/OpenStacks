@@ -290,7 +290,8 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
         if (ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
             d++;
         }
-        for (; d > s->gq_h; d--) {          /* keep order: move the kept head up one */
+        for (unsigned k = d - s->gq_h; k > 0; k--, d--) {   /* wrap-safe count */
+            /* keep order: move the kept head up one */
             memcpy(s->gq[d % VMSG_GCAL_SLOTS], s->gq[(d - 1) % VMSG_GCAL_SLOTS],
                    VMSG_GCAL_MAX);
             s->gq_len[d % VMSG_GCAL_SLOTS] = s->gq_len[(d - 1) % VMSG_GCAL_SLOTS];
@@ -483,8 +484,12 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             }
             g_free(t);
         } else {
-            fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText refused: n=%u msglen=%u\n",
-                    n, ml);
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            if (now - s->clip_log_ns >= 1000000000LL) {
+                s->clip_log_ns = now;
+                fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText refused: n=%u msglen=%u\n",
+                        n, ml);
+            }
         }
         stl_le_p(out + 0, 0);
         if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
@@ -1363,6 +1368,7 @@ static void ost_input_event(void *opaque, QEMUChrEvent ev)
         s->inover = false;
         s->clip_mode = 0;                /* until the front-end says */
         fprintf(stderr, "[bstvmsg] game controls connected\n");
+        ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
         if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
             ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
         }

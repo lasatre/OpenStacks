@@ -84,6 +84,7 @@ const uint8_t *gr_render_frame(unsigned *seq, int *w, int *h);
 
 /* bst_vmsg.c */
 bool ost_input_connected(void);
+bool ost_input_focus(void);          /* the screen window has input focus (the last "F" line) */
 bool ost_input_wants_key(unsigned evdev);
 unsigned ost_input_buttons(void);    /* OST_BTN_* the front-end captures */
 void ost_input_printf(const char *fmt, ...) G_GNUC_PRINTF(1, 2);

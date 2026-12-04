@@ -110,6 +110,9 @@ def excluded_by_source(formats: list[str], read: Callable[[str], bytes]) -> bool
     return False
 
 
+_EVER = [False]                           # process-wide: any host clipboard change since start
+
+
 class ClipState:
     """The sharing rules for one instance, without Qt.
 
@@ -124,13 +127,18 @@ class ClipState:
     def __init__(self, mode: str = "both"):
         self.mode = norm_mode(mode)
         self.synced: Optional[str] = None
-        self.ever = False                 # the host clipboard changed since the app started
         self.dirty = False                # ... and this instance hasn't synced it since
         self.last_active = float("-inf")  # monotonic time the instance was last in front
 
+    @property
+    def ever(self) -> bool:
+        """The host clipboard changed since the app started (process-wide, see install_hook)."""
+        return _EVER[0]
+
     def host_changed(self) -> None:
         """A dataChanged happened (whoever caused it)."""
-        self.ever = self.dirty = True
+        _EVER[0] = True
+        self.dirty = True
 
     def connected(self) -> None:
         """The channel (re)opened: a (re)started guest has nothing yet. Only text copied since
@@ -185,10 +193,36 @@ def _log(msg: str) -> None:
     print(f"[clipboard] {msg}", file=sys.stderr, flush=True)
 
 
+_LAST_LOG: dict[str, float] = {}
+
+
+def _log_limited(key: str, msg: str, every: float = 1.0) -> None:
+    now = time.monotonic()
+    if now - _LAST_LOG.get(key, -1e9) >= every:
+        _LAST_LOG[key] = now
+        _log(msg)
+
+
 # -- Qt side -----------------------------------------------------------------------------------
 
 from PySide6.QtCore import QObject, QTimer, Signal            # noqa: E402
 from PySide6.QtGui import QClipboard, QGuiApplication          # noqa: E402
+
+
+def _mark_changed() -> None:
+    _EVER[0] = True
+
+
+_HOOKED = [False]
+
+
+def install_hook() -> None:
+    """Start tracking host clipboard changes for the whole process (run_app does it at
+    startup), so text copied before OpenStacks started is told apart from text copied later,
+    whenever a player pane is created."""
+    if not _HOOKED[0] and QGuiApplication.instance() is not None:
+        _HOOKED[0] = True
+        QGuiApplication.clipboard().dataChanged.connect(_mark_changed)
 
 
 class ClipboardBridge(QObject):
@@ -217,11 +251,17 @@ class ClipboardBridge(QObject):
         self._apply_timer.timeout.connect(self._apply_guest)
 
     def stop(self) -> None:
+        """Nothing may touch the host clipboard after this."""
         self._timer.stop()
-        try:
-            self._cb.dataChanged.disconnect(self._host_changed)
-        except (RuntimeError, TypeError):
-            pass
+        self._apply_timer.stop()
+        self._pending = None
+        for sig, slot in ((self._cb.dataChanged, self._host_changed),
+                          (self.ch.connected, self._on_connected),
+                          (self.ch.line, self._on_line)):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
 
     def set_mode(self, mode: str) -> None:
         self.state.mode = norm_mode(mode)
@@ -284,7 +324,8 @@ class ClipboardBridge(QObject):
             return
         if not self.state.guest_allowed(bool(self.is_active()), time.monotonic()):
             if self.state.to_host:                # a background app copied: not applied
-                _log(f"{self.inst.name}: Android -> host, {len(raw)} bytes ignored (not in front)")
+                _log_limited(self.inst.name + "/ignored",
+                             f"{self.inst.name}: Android -> host, {len(raw)} bytes ignored (not in front)")
             return
         self._pending = raw                       # only the newest text is kept
         if not self._apply_timer.isActive():

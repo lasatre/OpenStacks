@@ -39,6 +39,8 @@ def run_app() -> QApplication:
     brand.apply(app)
     store = Store()        # ensure instances.conf is parsed once
     brand.apply_theme(app, store.global_settings.theme)
+    from . import clipboard
+    clipboard.install_hook()           # tells text copied before we started from newer copies
     return app
 
 

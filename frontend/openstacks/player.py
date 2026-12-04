@@ -134,8 +134,12 @@ def _dropped_paths(msg) -> Optional[list[str]]:
     return [p for p in ctypes.wstring_at(cds.lpData, cds.cbData // 2).split("\n") if p]
 
 
-def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
-    """WM_SIZING: adjust the dragged window rect so its client area stays aw:ah."""
+def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: int = 0,
+                 min_ch: int = 0) -> bool:
+    """WM_SIZING: adjust the dragged window rect so its client area minus extra_w x extra_h
+    (physical px of tabs, side bar, status bar around the Android screen) stays aw:ah. min_ch:
+    the smallest height that area can get (the window's minimum size), physical px; a width
+    that would need less becomes height-driven at that height, so the aspect still holds."""
     if msg is None or msg.message != _WM_SIZING or aw <= 0 or ah <= 0:
         return False
     from ctypes import wintypes
@@ -143,8 +147,8 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
     wr, cr = wintypes.RECT(), wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(wr))
     u32.GetClientRect(hwnd, ctypes.byref(cr))
-    fw = (wr.right - wr.left) - cr.right               # frame + caption, physical px
-    fh = (wr.bottom - wr.top) - cr.bottom
+    fw = (wr.right - wr.left) - cr.right + extra_w     # frame + caption (+ chrome), physical px
+    fh = (wr.bottom - wr.top) - cr.bottom + extra_h
     r = wintypes.RECT.from_address(msg.lParam)
     cw, ch = (r.right - r.left) - fw, (r.bottom - r.top) - fh
     edge = msg.wParam                                  # WMSZ_LEFT=1 .. BOTTOMRIGHT=8
@@ -157,9 +161,13 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
     u32.GetMonitorInfoW(ctypes.c_void_p(u32.MonitorFromWindow(hwnd, 2)), ctypes.byref(mi))
     max_ch = (mi.rcWork.bottom - mi.rcWork.top) - fh   # client may not outgrow the desktop
     capped = edge not in (3, 6) and max_ch > 0 and round(cw * ah / aw) > max_ch
-    if edge in (3, 6) or capped:
+    floor = 0 < max_ch and min_ch > 0 and round((cw if edge not in (3, 6) else ch * aw / ah)
+                                                 * ah / aw) < min_ch
+    if edge in (3, 6) or capped or floor:
         # height-driven: top/bottom edges, or a width that would outgrow the desktop
         ch = max_ch if capped else (min(ch, max_ch) if max_ch > 0 else ch)
+        if floor:                                      # or one below the window's minimum
+            ch = min_ch
         nw = round(ch * aw / ah) + fw
         if edge in (1, 4, 7):                          # dragging a left edge: keep the right
             r.left = r.right - nw
@@ -1014,6 +1022,14 @@ class PlayerWindow(QMainWindow):
         self._bg_threads: list[_CallThread] = []
         self._build_sidebar()
         self.setAcceptDrops(True)       # files dropped anywhere on the player -> the VM
+        # size/position per instance (winstate.py, NOTES 10ag.3): saved a moment after the
+        # last move/resize; Linux has no WM_SIZING, the aspect is corrected after a resize
+        self._geo_save = QTimer(self, singleShot=True, interval=600)
+        self._geo_save.timeout.connect(self._save_geometry)
+        self._snap = QTimer(self, singleShot=True, interval=300)
+        self._snap.timeout.connect(self._snap_aspect)
+        self._snap_size = None
+        self._own_resize = False
         notifier().clicked.connect(self._bring_to_front)     # an Android notification
         self.statusBar().showMessage("OpenStacks player ready - launch an instance from the manager.")
 
@@ -1314,7 +1330,8 @@ class PlayerWindow(QMainWindow):
             self._rail_buttons["input_mode"].setVisible(not pane.native)
             self._vol_btn.defaultAction().setIcon(
                 icon("volume_muted" if pane.inst.muted else "volume"))
-            QTimer.singleShot(0, lambda: self.fit_to_screen(pane))
+            QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=False)
+                              or self.fit_to_screen(pane))
 
     def _close_tab(self, idx: int) -> None:
         w = self.tabs.widget(idx)
@@ -1359,7 +1376,132 @@ class PlayerWindow(QMainWindow):
             if target is not None:
                 target.drop_files(paths)
             return True, 1
+        if msg is not None and msg.message == _WM_SIZING:
+            # dragging an edge keeps the Android screen at the guest's aspect (no letterbox
+            # strips growing on one side); never touch winId() here, see ScreenWindow
+            a = self._aspect_chrome()
+            if a is not None and _keep_aspect(msg, int(msg.hWnd), *a):
+                return True, 1
         return super().nativeEvent(event_type, message)
+
+    # -- window size: aspect while resizing, per-instance memory (NOTES 10ag.3) ------------
+    def _screen_area(self, pane: Optional["PlayerPane"]):
+        """The widget the Android screen fills (the instance tab's page), or None when the
+        window size does not follow the screen (popped out, maximized, full screen)."""
+        if pane is None or pane.screen_window is not None or self.isMaximized() \
+                or self.isFullScreen() or self.isMinimized():
+            return None
+        area = pane.tabs.currentWidget()
+        if area is None or area.width() < 10 or area.height() < 10:
+            return None
+        return area
+
+    def _aspect_chrome(self):
+        """(guest w, guest h, chrome w, chrome h) for WM_SIZING; chrome in physical px."""
+        pane = self.current_pane()
+        area = self._screen_area(pane)
+        if area is None:
+            return None
+        gw, gh = pane._screen_size()
+        dpr = self.devicePixelRatioF()
+        chrome_h = self.height() - area.height()
+        min_h = max(self.minimumSizeHint().height(), self.minimumHeight()) - chrome_h
+        return (gw, gh, round((self.width() - area.width()) * dpr), round(chrome_h * dpr),
+                round(max(0, min_h) * dpr))
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        if self.isVisible():
+            self._geo_save.start()
+            if sys.platform != "win32" and not self._own_resize:
+                self._snap.start()
+
+    def moveEvent(self, ev) -> None:
+        super().moveEvent(ev)
+        if self.isVisible():
+            self._geo_save.start()
+
+    def _snap_aspect(self) -> None:
+        """Linux (no WM_SIZING): after a hand resize settles, bring the other side in line
+        with the one the user changed most."""
+        pane = self.current_pane()
+        area = self._screen_area(pane)
+        if area is None:
+            return
+        gw, gh = pane._screen_size()
+        aw, ah = area.width(), area.height()
+        last = self._snap_size or (aw, ah)
+        if abs(aw - last[0]) >= abs(ah - last[1]):
+            tw, th = aw, round(aw * gh / gw)
+        else:
+            tw, th = round(ah * gw / gh), ah
+        self._snap_size = (tw, th)
+        if (tw, th) != (aw, ah):
+            self._resize_area(area, tw, th)
+
+    def _resize_area(self, area, tw: int, th: int) -> None:
+        self._own_resize = True
+        try:
+            self.resize(self.width() - area.width() + int(tw),
+                        self.height() - area.height() + int(th))
+        finally:
+            self._own_resize = False
+
+    def _save_geometry(self) -> None:
+        from . import winstate
+        pane = self.current_pane()
+        if pane is None or pane.screen_window is not None or self.isMinimized() \
+                or not self.isVisible():
+            return
+        old = winstate.get(pane.inst.name)
+        if self.isMaximized() or self.isFullScreen():
+            if old is not None:
+                winstate.put(pane.inst.name, old["x"], old["y"], old["h"], True)
+            return
+        area = self._screen_area(pane)
+        if area is None:
+            return
+        fg = self.frameGeometry()
+        winstate.put(pane.inst.name, fg.x(), fg.y(), area.height(), False)
+
+    def _restore_geometry(self, pane: "PlayerPane", move: bool, tries: int = 0) -> bool:
+        """Size (and with move, position) from the instance's saved entry. False = none
+        saved; the caller fits the window instead."""
+        from PySide6.QtGui import QGuiApplication
+        from . import winstate
+        entry = winstate.get(pane.inst.name)
+        if entry is None:
+            return False
+        if pane.screen_window is not None or self.isFullScreen():
+            return True
+        if entry["max"] and move:
+            self.showMaximized()
+            return True
+        if self.isMaximized():
+            return True
+        area = pane.tabs.currentWidget()
+        if area is None or area.width() < 10 or area.height() < 10:
+            if tries < 10:                  # not laid out yet
+                QTimer.singleShot(50, lambda: self._restore_geometry(pane, move, tries + 1))
+            return True
+        gw, gh = pane._screen_size()
+        fg, g = self.frameGeometry(), self.geometry()
+        cw, ch = self.width() - area.width(), self.height() - area.height()
+        screens = QGuiApplication.screens()
+        avail = [(r.x(), r.y(), r.width(), r.height())
+                 for r in (sc.availableGeometry() for sc in screens)]
+        prim = screens.index(QGuiApplication.primaryScreen()) \
+            if QGuiApplication.primaryScreen() in screens else 0
+        if not move:                      # a tab switch: size only, from where it is now
+            entry = dict(entry, x=fg.x(), y=fg.y())
+        x, y, sw, sh = winstate.place(entry, gw, gh,
+                                      (cw + fg.width() - g.width(), ch + fg.height() - g.height()),
+                                      avail, prim)
+        self._resize_area(area, sw, sh)
+        self._snap_size = (sw, sh)
+        if move or (x, y) != (fg.x(), fg.y()):
+            self.move(x, y)
+        return True
 
     def fit_to_screen(self, pane: Optional["PlayerPane"] = None) -> None:
         """Resize the window so the Screen tab has exactly the guest's aspect ratio (no
@@ -1432,7 +1574,11 @@ class PlayerWindow(QMainWindow):
         self.tabs.setCurrentIndex(i)
         pane.start()
         pane.refresh_adb()
-        QTimer.singleShot(0, lambda: self.fit_to_screen(pane))   # after the layout settles
+        # after the layout settles: the instance's saved size (and position, for the window's
+        # first tab), else fitted to the guest's aspect
+        first = self.tabs.count() == 1
+        QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=first)
+                          or self.fit_to_screen(pane))
         return pane
 
     def apply_microphone(self, inst: Instance) -> None:
@@ -1484,6 +1630,9 @@ class PlayerWindow(QMainWindow):
                 if isinstance(w, PlayerPane)]
 
     def closeEvent(self, ev) -> None:
+        if self._geo_save.isActive():
+            self._geo_save.stop()
+            self._save_geometry()
         panes = self._panes()
         running = [p.inst for p in panes if qemu_engine.is_running(p.inst)]
         stop = False

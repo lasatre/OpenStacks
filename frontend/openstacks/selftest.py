@@ -1597,6 +1597,40 @@ def check_home_rotation() -> None:
             f"{a} {b} {d[len(b):]} {f} {g} home_rot={h.home_rot}")
 
 
+def check_window_state() -> None:
+    """Player window per instance (NOTES 10ag.3): the file round-trips, junk entries are
+    ignored, the saved corner is kept on its screen, a corner on no screen (monitor gone)
+    centres the window on the primary one, and the size is capped to 90 % of the screen."""
+    import json
+    from . import winstate as W
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "windows.json"
+        W.put("A13", 2000, 100, 720, False, path=f)
+        W.put("Pie", -50, 30, 5000, True, path=f)
+        data = W.load(f)
+        data["bad"] = {"x": "a"}
+        f.write_text(json.dumps(data), encoding="utf-8")
+        a, p, bad, none = W.get("A13", f), W.get("Pie", f), W.get("bad", f), W.get("x", f)
+        (Path(d) / "broken.json").write_text("{", encoding="utf-8")
+        broken = W.load(Path(d) / "broken.json")
+    two = [(0, 0, 1920, 1040), (1920, 0, 2560, 1400)]            # primary + a right monitor
+    on2 = W.place(a, 1600, 900, (60, 90), two)                    # stays on monitor 2
+    gone = W.place(a, 1600, 900, (60, 90), two[:1])               # monitor 2 unplugged
+    port = W.place(a, 900, 1600, (60, 90), two)                   # portrait: same height
+    big = W.place(dict(a, h=3000), 1600, 900, (60, 90), two[:1])  # capped to the screen
+    edge = W.place(dict(a, x=1900, y=1000), 1600, 900, (60, 90), two[:1])
+    ok = (a == {"x": 2000, "y": 100, "h": 720, "max": False} and p["max"] and bad is None
+          and none is None and broken == {}
+          and on2 == (2000, 100, 1280, 720)
+          and gone[2:] == (1280, 720) and gone[:2] == ((1920 - 1340) // 2, (1040 - 810) // 2)
+          and port[2:] == (405, 720)
+          and big[2] + 60 <= 1920 * 0.9 + 1 and big[3] + 90 <= 1040 * 0.9 + 1
+          and abs(big[2] / big[3] - 16 / 9) < 0.01
+          and edge[0] + edge[2] + 60 <= 1920 and edge[1] + edge[3] + 90 <= 1040)
+    _record(PASS if ok else FAIL, "player window size/position per instance (restore guard)",
+            f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -1992,6 +2026,7 @@ def main() -> int:
     check_gamepad_guide()
     check_gamepad_virtual_sdl()
     check_home_rotation()
+    check_window_state()
     check_hmp_parse()
     check_clipboard_helpers()
     check_clipboard_setting()

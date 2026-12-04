@@ -18,6 +18,7 @@ runs/
 
 # front-end local state
 frontend/instances.conf
+frontend/windows.json
 frontend/logs/
 frontend/controls/
 frontend/screenshots/

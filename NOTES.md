@@ -2068,6 +2068,40 @@ within a second. A boot whose Lawnchair came up portrait (the 10o case) was put 
 `check_home_rotation`. Not checked: Android 11 (same hook as 13 per the spec), Linux (no
 platform code involved).
 
+### 10ag.3 Player window: aspect while resizing, size and position per instance
+
+**Aspect by hand.** The player window only fitted the guest's aspect when a tab opened, rotated or
+came to the front; dragging an edge grew letterbox strips. `PlayerWindow.nativeEvent` now answers
+`WM_SIZING` like the pop-out window does (10v), with the chrome around the Android screen (instance
+tabs, the Screen/Console tab bar, side bar, status bar, measured each time, so an attached controls
+editor counts too) passed to `_keep_aspect` as extra frame. The side bar's buttons give the window a
+minimum height (screen area 582 px at 16:9); a drag that would need less is now height-driven at that
+minimum instead of being clipped by Windows (which used to break the aspect). The Console/Diagnostics/
+Activity tabs' hint label set a 662 px minimum width, which pillarboxed every portrait screen; it may
+now be cut (full text in its tooltip), minimum width 378. Linux has no `WM_SIZING`: 300 ms after a
+hand resize the side the user changed least is brought in line (`_snap_aspect`).
+
+**Memory per instance** (`openstacks/winstate.py`, `<conf dir>/windows.json`, gitignored; not
+instances.conf, which is rewritten whole on each save): per instance name the frame's top-left corner,
+the screen area's height and the maximized flag, saved 600 ms after the last move/resize and on close.
+The height, not width x height: a rotation keeps the height (`fit_to_screen`), so a portrait close
+restores the same height in landscape. Restored when the instance's tab opens (position too when it is
+the window's first tab) and when its tab comes to the front (size only); without an entry the window is
+fitted as before. Guard (`winstate.place`): the saved corner's title bar must lie on a current screen's
+available area, else the window is centred on the primary screen; the window is capped to 90 % of the
+screen it lands on and kept inside it. Coordinates are Qt's device-independent ones, so a scale change
+keeps the logical size.
+
+**Verified** (Windows, two monitors 2560x1080 + 1920x1080 at -1920, scale 100 %;
+`work/evidence/backlog-b/winsize_*.png`): right-edge, bottom-edge and top-left-corner drags keep
+16:9 (area ratios 1.7776-1.7789); shrinking below the minimum stops at 1035x582, still 16:9; Pie64
+rotated to portrait fills 338x600 without pillarbox, a bottom-edge drag there keeps 0.562. Moved to the
+second monitor, closed, reopened: back at x=-1508 (physical) on that monitor; an entry at
+(6000, -3000) with height 2000 came back centred on the primary monitor at 1450x816. Two tabs with
+different sizes (Android13 816, Pie64 600) switch sizes with the tab, the position stays. Selftest
+`check_window_state`. Not verified: Linux (the snap path), mixed-DPI monitors (none attached),
+restoring a maximized window.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

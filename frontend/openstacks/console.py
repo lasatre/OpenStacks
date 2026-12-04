@@ -30,7 +30,7 @@ from typing import Callable, Iterable, List, Optional
 # selftest uses.
 from PySide6.QtCore import QObject, QFileSystemWatcher, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit,
-                               QPushButton, QVBoxLayout, QWidget)
+                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 # --- pure-python tail (no Qt; safe for CLI/selftest use) ----------------------
 
@@ -224,6 +224,10 @@ def make_console_pane(tail: TailBuffer, *, title_hint: str = "",
             title_hint += "  [counter filter: gr_render/bstvmsg/vmmdev]"
     hint = QLabel(title_hint, widget)
     hint.setStyleSheet("color:#8b949e; font-size:11px;")
+    # the hint may be cut: its width must not set the player's minimum width, which would
+    # pillarbox a portrait screen (NOTES 10ag.3)
+    hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    hint.setToolTip(title_hint)
 
     bar = QHBoxLayout()
     bar.addWidget(hint, 1)

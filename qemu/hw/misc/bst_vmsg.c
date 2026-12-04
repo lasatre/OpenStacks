@@ -1357,6 +1357,7 @@ static void ost_input_opened(BstVmsgState *s)
     fprintf(stderr, "[bstvmsg] game controls connected%s\n",
             s->token ? " (authenticated)" : "");
     ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
+    ost_input_printf("O %d", gr_render_orientation() & 3);   /* the rotation the guest is at */
     if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
         ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
     }

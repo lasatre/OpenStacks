@@ -1706,10 +1706,14 @@ def check_wheel_gestures() -> None:
     # cursor with the leftover, instead of stalling at the edge until the wheel pauses
     ev.clear()
     t = 0.0
-    for i in range(12):
+    last_notch = 0.0
+    for i in range(40):                       # a fast spin: a notch every 50 ms (480 %)
         g.on_wheel(-120, 0, 50.0, 50.0, t)
+        last_notch = t
         t = run(t, t + 0.05)
-    run(t, t + 2.0)
+    ups_early = [e for e in ev if e[0] == "u"]
+    lifted_during = len(ups_early) >= 3        # lifts and restarts while the wheel still turns
+    run(t, t + 3.0)
     downs = sum(1 for e in ev if e[0] == "d")
     moved = 0.0
     last = {}
@@ -1718,7 +1722,8 @@ def check_wheel_gestures() -> None:
             if e[1] in last:
                 moved += abs(e[3] - last[e[1]])
             last[e[1]] = e[3]
-    cont = downs >= 2 and moved > 12 * W.AMP * 0.95 and not g.active
+    cont = (downs >= 4 and lifted_during and moved > 40 * W.AMP * 0.97
+            and moved < 40 * W.AMP * 1.03 and not g.active)
     # the engine: a Scroll control in the scheme takes the wheel
     from PySide6.QtCore import QCoreApplication
     _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841 (sockets, timers)
@@ -1735,7 +1740,7 @@ def check_wheel_gestures() -> None:
           and fine and cont)
     _record(PASS if ok else FAIL, "wheel -> scroll swipe / Ctrl+wheel pinch (native display)",
             f"swipe={ok_swipe} edge={start_low} shift={shift} tilt={tilt} spread={spread} "
-            f"pinch={pinch} scheme-takes-wheel={free and used} fine={fine} edge-continue={cont}")
+            f"pinch={pinch} scheme-takes-wheel={free and used} fine={fine} edge-continue={cont} (downs={downs} early-lifts={len(ups_early)} moved={moved:.0f}%)")
 
 
 def check_camera_rotation() -> None:

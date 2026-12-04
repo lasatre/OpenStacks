@@ -2260,6 +2260,27 @@ again after a second Rotate. Not verified: Linux (same Python code), Pie64 in VN
   list as before, 3 up came back to the top; Gallery on a grid image: Ctrl+4 notches up zoomed in,
   Ctrl+4 down back to the fitted size (`work/evidence/backlog-b/fix_*.png`).
 
+### 10ag.8 Review round 2 (wheel edge, input order, window)
+
+- **Wheel edge continuation**: a notch that does not move the clamped target no longer restarts the
+  rest timer, so a fast spin (notches under 100 ms apart) lifts at the edge and goes on from the
+  cursor; the swipe after it carries the remainder instead of dropping it (`pending`, capped at 300 %).
+  40 notches at 50 ms: asked 480 %, moved 480 % in 8 swipes (selftest, before 144 %). The engine
+  resets the wheel gestures when the pointer lock, a Pan or an exclusive touch engages.
+- **Window**: a tab change saves the pending geometry for the tab that was in front first;
+  `_keep_aspect`'s minimum height is capped to the desktop.
+- **Input order (QEMU)**: `gr_input_post` used one `aio_bh_schedule_oneshot` per event. In QEMU 11.1
+  `util/async.c` bottom halves run newest first (`aio_bh_enqueue` inserts at the list head,
+  `aio_bh_poll` takes the whole list and dequeues from the head), so events posted from the UI
+  thread between two main-loop polls ran reversed (key up before down, `F 0`/`F 1` and `O` lines
+  swapped). Now a mutex-protected FIFO is drained by one BH (scheduled while the queue is not
+  empty); the X11 code posts through the same function. No automated test: the producer is the
+  Win32/X11 UI thread. Live on Android13 (Settings search field, 45 keys down+up back to back with
+  `keybd_event`): the text came out right and in order 4 of 5 times (the first run, right after
+  the window was clicked, lost the last 5 characters; 4 runs later, including three of the same
+  sentence, were complete), `dumpsys input` showed no keys down after the bursts, and 30 rapid
+  clicks left no touch down.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

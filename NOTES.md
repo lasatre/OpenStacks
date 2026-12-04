@@ -1211,7 +1211,10 @@ Table in the spec, section 6.
   build of the same sources ran clean (no AddressSanitizer errors). The raw-HGCM probe was not
   run there (that instance had no su).
 
-**Not verified.** Removing a drive while mounted (removing its letter needs admin here; host layer:
+**Not verified.** Names of entries *inside* an exported guest folder are only checked on the
+share route (the device refuses them); on the adb fallback the child names come from
+`adb pull`'s own handling, untested against hostile names (e.g. a child named `..\x` on a
+Windows host). Removing a drive while mounted (removing its letter needs admin here; host layer:
 a missing root gives PATH_NOT_FOUND, the guest ENOENT). Android 11 (same module and protocol as
 Pie, not booted). Apps other than the system file picker reading `/mnt/windows` directly.
 

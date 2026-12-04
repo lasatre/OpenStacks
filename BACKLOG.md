@@ -101,6 +101,12 @@ brackets). Move an item to NOTES when it lands.
   stuck USB device) blocks that vCPU, and anything that pauses all vCPUs (reset, `stop`,
   `quit`) waits for it. VINF_HGCM_ASYNC_EXECUTE + a worker + the HGCM event/IRQ would fix it
   (spec section 3.6).
+- **Shared folder: untested corners** - the Linux host layer holds one fd per open guest
+  handle (up to 1536) plus the process's other fds: a low `ulimit -n` (1024 is common) makes
+  opens fail with EMFILE before our cap; raise the soft limit at QEMU start or lower the cap
+  on Linux. OneDrive/cloud placeholder files are opened with `FILE_OPEN_REPARSE_POINT`
+  (they are not name surrogates, so they count as files); whether that opens the placeholder
+  instead of hydrating it is untested.
 - **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
   which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
   files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).

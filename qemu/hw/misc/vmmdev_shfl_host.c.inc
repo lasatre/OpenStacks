@@ -538,14 +538,16 @@ static wchar_t *shfl_win_final(HANDLE h, DWORD vflags)
     return buf;
 }
 
-/* path lies at or below root (root without trailing '\'), case-insensitively */
+/* path lies at or below root (root without trailing '\'). Exact comparison: both
+ * come from GetFinalPathNameByHandleW, which reports the names as stored, and a
+ * case-insensitive match could accept a sibling in a case-sensitive directory. */
 static bool shfl_win_under(const wchar_t *path, const wchar_t *root)
 {
     size_t rl = wcslen(root), pl = wcslen(path);
     if (pl < rl || rl == 0) {
         return false;
     }
-    if (CompareStringOrdinal(path, (int)rl, root, (int)rl, TRUE) != CSTR_EQUAL) {
+    if (wcsncmp(path, root, rl) != 0) {
         return false;
     }
     return pl == rl || path[rl] == L'\\';
@@ -1011,11 +1013,11 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
         if (cf & SHFL_CF_DIRECTORY) {
             is_dir = true;
             access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
-                     FILE_WRITE_ATTRIBUTES | DELETE;
+                     FILE_WRITE_ATTRIBUTES;
             rc = shfl_nt_open(t.parent, t.name, access, SHFL_SHARE_ALL, SHFL_FILE_CREATE,
                               SHFL_FILE_DIRECTORY_FILE, &h);
         } else {
-            access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_GENERIC_WRITE | DELETE;
+            access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_GENERIC_WRITE;
             if ((cf & SHFL_CF_ACCESS_READ) || !wr) {
                 access |= FILE_GENERIC_READ;
             }
@@ -1028,7 +1030,14 @@ static int shfl_host_create(const char *root, bool ro, const ShflPath *p, uint32
         if (!shfl_win_handle_inside(&t, h)) {
             /* cannot happen with the parent held; undo rather than leave it outside */
             FILE_DISPOSITION_INFO d = { TRUE };
-            SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof(d));
+            HANDLE hd;
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+            if (shfl_nt_open(t.parent, t.name, DELETE, SHFL_SHARE_ALL, SHFL_FILE_OPEN, 0,
+                             &hd) == 0) {
+                SetFileInformationByHandle(hd, FileDispositionInfo, &d, sizeof(d));
+                CloseHandle(hd);
+            }
             rc = SHFL_VERR_ACCESS_DENIED;
             goto fail;
         }

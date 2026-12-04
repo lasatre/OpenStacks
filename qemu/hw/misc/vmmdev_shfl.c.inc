@@ -101,12 +101,17 @@ static void shfl_client_free(ShflClient *cl)
     }
 }
 
+static bool shfl_handle_room(ShflClient *cl)
+{
+    return g_hash_table_size(cl->handles) < SHFL_MAX_HANDLES &&
+           g_shfl_open_handles < SHFL_MAX_HANDLES_TOTAL;
+}
+
 static uint64_t shfl_handle_add(ShflClient *cl, uint32_t root, ShflObj *o)
 {
     ShflHandleEnt *e;
 
-    if (g_hash_table_size(cl->handles) >= SHFL_MAX_HANDLES ||
-        g_shfl_open_handles >= SHFL_MAX_HANDLES_TOTAL) {
+    if (!shfl_handle_room(cl)) {
         return SHFL_HANDLE_NIL;
     }
     g_shfl_open_handles++;
@@ -341,6 +346,8 @@ static int shfl_fn_create(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *log,
             result = SHFL_PATH_NOT_FOUND;
             rc = 0;
         }
+    } else if (!shfl_handle_room(cl)) {
+        rc = SHFL_VERR_TOO_MANY_OPEN_FILES;       /* before anything is created/truncated */
     } else {
         rc = shfl_host_create(s->sf_path[root], s->sf_ro[root], &path, cf, &obj, &info, &result);
         if (rc == 0 && obj) {

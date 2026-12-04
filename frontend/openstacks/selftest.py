@@ -386,14 +386,22 @@ def check_transfer_host_side() -> None:
         transfer.rmtree(ro)
         rm_ok = not ro.exists()
 
-        stale = root / "Bst-12345-deadbeef"
-        fresh = root / "Bst-99999-cafef00d"
-        stale.mkdir()
-        fresh.mkdir()
         old = time.time() - 2 * transfer.STALE_AFTER_S
-        os.utime(stale, (old, old))
+        stale = root / "Bst-1796380765925-deadbeef"       # ours, marker an hour old
+        fresh = root / "Bst-1796380765926-cafef00d"       # ours, in use (fresh marker)
+        user = root / "Bst-2024"                          # a user's folder
+        bst = root / "Bst-1796380765927"                  # BlueStacks' own naming
+        nomark = root / "Bst-1796380765928-0badf00d"      # our pattern but no marker
+        for f in (stale, fresh, user, bst, nomark):
+            f.mkdir()
+            (f / "holiday.jpg").write_text("x")
+            os.utime(f, (old, old))
+        transfer.heartbeat(stale)
+        transfer.heartbeat(fresh)
+        os.utime(stale / transfer.MARKER, (old, old))
         transfer.SharedFolder(None, str(root)).sweep()
-        sweep_ok = not stale.exists() and fresh.exists()
+        sweep_ok = (not stale.exists() and fresh.exists() and user.exists() and bst.exists()
+                    and nomark.exists())
     ok = copy_ok and files_ok and dir_ok and rm_ok and sweep_ok
     _record(PASS if ok else FAIL, "transfer: copies not links, never overwrite, read-only "
             "cleanup, stale sweep", f"copy={copy_ok} files={files_ok}({names}) dir={dir_ok} "
@@ -407,6 +415,63 @@ def check_import_dest() -> None:
              "e.zip": "/sdcard/Download", "f.apk": "/sdcard/Download"}
     bad = {k: import_dest(k) for k, v in cases.items() if import_dest(k) != v}
     _record(FAIL if bad else PASS, "import destinations by type", str(bad) if bad else "ok")
+
+
+
+def check_export_hostile_names() -> None:
+    """Export refuses guest file names that would leave the destination folder on the host
+    (review PoC: a guest file named ..\\..\\..\\..\\Documents moved the user's Documents into
+    Downloads). Fake adb, both routes: adb pull, and the shared folder with the guest
+    printing the completion marker itself (a root guest can)."""
+    import os
+    import re as _re
+    from . import transfer
+    evil = [r"..\..\..\..\Documents", "C:Documents", r"\\server\share", "CON", "a:b",
+            "../../Documents", "Documents."] if sys.platform == "win32" else \
+        ["..", "../../Documents"]
+
+    class FakeAdb:
+        def __init__(self, share_mount):
+            self.share_mount = share_mount
+
+        def shell(self, *cmd, timeout=0):
+            text = " ".join(cmd)
+            if cmd[:2] == ("cat", "/proc/mounts"):
+                return (f"BstSharedFolder {transfer.GUEST_SHARE} vboxsf rw,nosuid 0 0\n"
+                        if self.share_mount else "")
+            m = _re.findall(r"(OST_[0-9a-f]+:)", text)
+            return (m[-1] + "\n") if m else ""          # a hostile guest echoes any marker
+
+        def pull(self, r, local):
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="ostpoc_") as d:
+        prof = Path(d) / "Users" / "victim"
+        docs = prof / "Documents"
+        docs.mkdir(parents=True)
+        (docs / "thesis.docx").write_text("precious")
+        dest = prof / "Downloads"
+        dest.mkdir()
+        share = Path(d) / "share"
+        share.mkdir()
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(prof / "AppData" / "Local" / "Temp")
+        os.makedirs(tempfile.tempdir)
+        try:
+            r1 = transfer.export_files(FakeAdb(False), "",
+                                       ["/sdcard/Download/" + n for n in evil], str(dest))
+            r2 = transfer.export_files(FakeAdb(True), str(share),
+                                       ["/sdcard/Download/" + n for n in evil], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        intact = (docs / "thesis.docx").exists() and not any(dest.iterdir())
+        refused = r1.startswith(f"exported 0 of {len(evil)}") and \
+            r2.startswith(f"exported 0 of {len(evil)}")
+        leftovers = [e.name for e in share.iterdir()]
+    ok = intact and refused and not leftovers
+    _record(PASS if ok else FAIL, "export refuses hostile guest names (review PoC, adb and "
+            "share routes)", f"Documents intact={intact} refused={refused} "
+            f"share leftovers={leftovers}; {r1[:70]}")
 
 
 def check_shfl_host_c_test() -> None:
@@ -574,6 +639,7 @@ def main() -> int:
     check_shared_folder_argv()
     check_import_dest()
     check_transfer_host_side()
+    check_export_hostile_names()
     check_shfl_host_c_test()
     check_hmp_parse()
     check_serial_path_alignment()

@@ -1123,6 +1123,37 @@ to.
   exported, an existing host `dup.txt` kept on the share and adb paths, `/` refused),
   `review_selftest.txt`, `review_c_test_*.txt`.
 
+**Second review (third commit).** The device code was found sound; fixed:
+- *Export trusted guest file names* on the host: `posixpath.basename()` of a guest path was
+  joined onto host folders, and Windows honours `\`, `..`, drive letters and UNC there, so a
+  guest file named `..\..\..\..\Documents` made Export move the user's Documents folder
+  into Downloads (reviewers' PoC with a fake adb; a root guest can also print the share route's
+  completion marker itself, and a UNC name made Windows contact a remote server). Now
+  `transfer.host_name_ok()` refuses such names before any host path is built (no separators,
+  `.`/`..`, control characters; on Windows hosts also `: * ? " < > |`, trailing dot/space,
+  device names, as `shfl_win_name_ok` does the other way), and an item is only placed when the
+  resolved source is a direct, non-link entry of its own staging slot or temporary folder.
+  The Files window's drag-out applies the same check. selftest `export refuses hostile guest
+  names` runs the PoC on the adb route and on the share route with a hostile marker:
+  Documents intact, nothing exported, nothing left in the share; the reviewers' own
+  `poc_export2.py` now prints "name not usable on this computer" (`review2_poc_export.txt`).
+- *Sweep could delete user folders*: it matched any `Bst-<digits>`, so a user's `Bst-2024`
+  (or BlueStacks' own `Bst-<ms>`) older than an hour was removed. Now only
+  `Bst-<13 digits>-<8 hex>` folders containing our `.openstacks-staging` marker, judged by the
+  marker's mtime, which every step refreshes (a folder another front-end is still using is
+  kept).
+- *Cleanup chmod*: the retry added full permissions to the parent, possibly the share root,
+  and followed links; now it only adds the owner's write bit, inside the tree, never through
+  a link.
+- *Device*: a new file/folder's retained handle no longer has DELETE (it blocked host
+  renames and operations inside a held folder; the rare undo opens its own handle); CREATE
+  checks the handle limit before creating or truncating anything; the root-prefix comparison
+  is exact (both sides come from `GetFinalPathNameByHandleW`; a case-insensitive match could
+  accept a sibling in a case-sensitive directory).
+- `shfl_host_test` on the exFAT stick (`D:\shfl_test`): 70 passed, 4 skipped (links and races
+  need reparse points, which exFAT lacks), so the FAT/exFAT delete/rename fallbacks pass
+  (`review2_c_test_windows_exfat_D.txt`).
+
 **gcall 0x3f5/0x3f6.** BlueStacks' Import/Export goes to `com.bluestacks.filemanager` (Media
 Manager), which is not in our images (Android 13 has only BstCommandProcessor and
 bluestacks.settings), so these gcalls would reach nothing. Not implemented; the front-end does

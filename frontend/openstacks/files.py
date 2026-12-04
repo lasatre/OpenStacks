@@ -385,6 +385,11 @@ class FileTransferDialog(QDialog):
     def pull_for_drag(self, remotes: list[str]) -> list[Path]:
         """Synchronous pull into a fresh temp folder (Explorer needs real files)."""
         out = Path(tempfile.mkdtemp(dir=self._tmp))
+        bad = [r for r in remotes if not transfer.host_name_ok(posixpath.basename(r.rstrip("/")))]
+        if bad:                  # never joined onto a host path ("..\\x", "C:x", "CON" ...)
+            self.status.setText(f"{posixpath.basename(bad[0])!r}: name not usable on this "
+                                "computer")
+            return []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
         QApplication.processEvents()
@@ -397,7 +402,8 @@ class FileTransferDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         self.status.setText("Drop into Explorer to save.")
-        return [out / posixpath.basename(r) for r in remotes]
+        return [out / posixpath.basename(r.rstrip("/")) for r in remotes
+                if transfer._child_of(out / posixpath.basename(r.rstrip("/")), out)]
 
     def _new_folder(self) -> None:
         name, ok = QInputDialog.getText(self, "New folder", "Folder name:")

@@ -691,7 +691,11 @@ retried over adb, finished items are not redone); guest destinations get a free 
 mkdir, `name (2).ext`, folders `v1.2 (2)`), adb exports go through a temporary folder and the
 same placement; the staging folder is removed afterwards (read-only files included) and
 leftovers older than an hour are swept; the media scan is one batched shell with
-percent-encoded `file://` URIs. The plan's `mountpoint -q` check and `cp .../. <dest>/` copy
+percent-encoded `file://` URIs. Guest file names are never trusted on the host: Export
+refuses names a host path would interpret (separators, `..`, drive/stream colons, device
+names, ...) and places only direct, non-link entries of its own staging slot; the stale
+sweep only removes `Bst-<ms>-<hex>` folders that carry our marker file, judged by the marker's
+age. The plan's `mountpoint -q` check and `cp .../. <dest>/` copy
 were replaced by the above. The
 player's new rail button "Import files" (Ctrl+Shift+I) and files dropped on the player use it;
 the Files window's upload and "Download..." use the share too (into the current folder / the

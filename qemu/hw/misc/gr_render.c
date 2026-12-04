@@ -2837,6 +2837,13 @@ static void gr_held_set(uint64_t *map, unsigned max, unsigned k, bool down)
     }
 }
 
+static bool g_ostFocus;              /* last focus state reported to the front-end ("F" line) */
+
+bool ost_input_focus(void)
+{
+    return g_ostFocus;
+}
+
 static void gr_input_key(unsigned lnx, int qnum, bool evdev, bool down)
 {
     bool held = lnx && lnx < 768 && (g_keyFwd[lnx / 64] >> (lnx % 64) & 1);
@@ -2947,6 +2954,7 @@ static void gr_input_bh(void *opaque)
         if (!e->down) {
             gr_release_all_keys();
         }
+        g_ostFocus = e->down != 0;
         ost_input_printf("F %d", e->down);
         break;
     case 7:

@@ -44,6 +44,8 @@ def run_app() -> QApplication:
     brand.apply(app)
     store = Store()        # ensure instances.conf is parsed once
     brand.apply_theme(app, store.global_settings.theme)
+    from . import clipboard
+    clipboard.install_hook()           # tells text copied before we started from newer copies
     return app
 
 
@@ -205,6 +207,20 @@ class InstanceEditDialog(QDialog):
             "a 'BlueStacks Virtual Gamepad' and the game controls get nothing.")
         form.addRow("Gamepad", self.cb_gamepad)
 
+        # shared clipboard (NOTES 10ae)
+        self.cb_clip = QComboBox()
+        self.cb_clip.addItem("Both ways", "both")
+        self.cb_clip.addItem("Host to Android only", "to_android")
+        self.cb_clip.addItem("Android to host only", "to_host")
+        self.cb_clip.addItem("Off", "off")
+        self.cb_clip.setCurrentIndex(max(0, self.cb_clip.findData(
+            getattr(i, "clipboard", "both"))))
+        self.cb_clip.setToolTip(
+            "Copy and paste text between Windows/Linux and Android (text only, up to 4000 "
+            "characters host to Android). The host clipboard only reaches the instance you "
+            "are working in. Needs the native display.")
+        form.addRow("Clipboard", self.cb_clip)
+
         # shared folder (NOTES 10ab): a host folder (removable drives too) that Android
         # mounts at /mnt/windows/BstSharedFolder; also speeds up Import / Files transfers
         self.ed_share = QLineEdit(getattr(i, "shared_folder", "") or "")
@@ -265,6 +281,7 @@ class InstanceEditDialog(QDialog):
         if cam is not None:                   # Off keeps the last chosen device
             inst.camera_device = cam
         inst.gamepad = self.cb_gamepad.currentData() or "auto"
+        inst.clipboard = self.cb_clip.currentData() or "both"
         share = self.ed_share.text().strip()
         inst.shared_folder = os.path.normpath(share) if share else ""
         inst.shared_folder_ro = self.ck_share_ro.isChecked()
@@ -729,6 +746,7 @@ class ManagerWindow(QMainWindow):
             self._player.apply_microphone(inst)
             self._player.apply_camera(inst)
             self._player.apply_gamepad(inst)
+            self._player.apply_clipboard(inst)
             self._player._with_pane("refresh_adb")  # force status text refresh
         self.refresh()
 

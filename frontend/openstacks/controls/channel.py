@@ -85,7 +85,9 @@ class InputChannel(QObject):
             self._out.append("s")
         if self.is_open:
             if _DEBUG:
-                print("[controls] -> " + " | ".join(self._out), file=sys.stderr, flush=True)
+                print("[controls] -> " + " | ".join(
+                    f"clip <{len(t) - 5} base64 chars>" if t.startswith("clip ") else t
+                    for t in self._out), file=sys.stderr, flush=True)
             self._sock.write(("\n".join(self._out) + "\n").encode("ascii"))
             self._sock.flush()
         self._out.clear()

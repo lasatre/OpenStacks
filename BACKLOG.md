@@ -147,10 +147,22 @@ brackets). Move an item to NOTES when it lands.
   needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
   e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
-- **Shared clipboard** - copy/paste between the host and the guest doesn't work. The VNC
-  console already parses ServerCutText / extended clipboard; the native display has no
-  path. Options: BlueStacks' own clipboard host calls (find them in libhostcall_jni), or an
-  adb-based bridge (`cmd clipboard` / a small guest helper) polled by the player.
+- **Shared clipboard gaps** - text works both ways on the native display (NOTES 10ae). Open:
+  the VNC display mode has no clipboard (the bridge rides the controls channel, which only the
+  native display opens; vnc.py already parses ServerCutText); Linux is built but not
+  live-tested (Wayland's `ownsClipboard()` is unreliable, the text comparison covers it); no
+  images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
+  (BlueStacks too); the output queue's short-write path and the 8 KiB line drop were only
+  reviewed, not stress-tested with a slow reader.
+- **Controls socket has no authentication** - the game-controls / clipboard channel
+  (127.0.0.1, monitor port + 2000) accepts any local process, which can inject input or push
+  clipboard text into the guest (and read the guest's copies). Pre-existing; a per-launch
+  token in the chardev handshake would fix it [10ae].
+- **Large hcalls crash system_server** - `getHostBoundBuffer` calls `xdbgBreak()` in the guest
+  for a request above the in window (`VMSG_IN_SIZE` 0x40000, 262131 bytes of payload). Pre-existing
+  and independent of the clipboard (its hook is capped at 16351 UTF-16 units, 49053 bytes, by
+  the guest's own native code). Fix would be a larger window (BAR1 32 MiB: 8 slots x (2 MiB +
+  256 KiB + 4 KiB)), after checking the BAR fits and the guest's `remap_pfn_range` copes [10ae].
 - **Google sign-in seeding** - updating Chrome, Play Store or GMS over adb needs a Google
   account (a BlueStacks rule) [10h].
 - **bst.version 5.22+ rules** - .config.db has per-app tweaks gated on prodversion_gte 5.22,

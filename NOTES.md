@@ -1599,6 +1599,80 @@ frames (hence the 6 s "delivers no picture" message). From `app_process`, `Camer
 faked Application context like tools/mic_probe (null op package name otherwise). The Camera app
 remembers the last facing; its `CAMERA_FACING` intent extra is ignored.
 
+## 10ae. Shared clipboard (#15 step 5)
+
+Text copy/paste between the host and an instance, both ways, on the native display. Spec and
+evidence: `docs/re/clipboard_spec.md` (HD-Player 5.21.550 and all four images already carry both
+guest pieces, so nothing is added to the images).
+
+**Wire.** Host -> guest is gcall 0x3f9 `{0x3f9, 13+len, len+1, text, NUL}` (the guest copies exactly
+0x1000 bytes of the out window, so the message stays under 4096; text cut at 4000 bytes). The guest
+sets the clip with label `simpleText`. Guest -> host is hcall 18 from BlueStacks' patched
+ClipboardService for every clip whose label isn't `simpleText`; QEMU copies the text once out of the
+in window, bounds-checks with non-wrapping arithmetic, replies 0 and forwards it.
+
+**QEMU (`bst_vmsg.c`).** The gcall queue holds byte messages (`gq[32][0x1000]` + lengths); a new 0x3f9
+replaces a queued one (only the newest text matters, and a push before the guest's BstCommandProcessor
+parks costs nothing). The controls channel got: `clip <base64>` (front-end -> QEMU), `clipmode <bits>`
+(1 = to Android, 2 = to host; 0 until the front-end says, and again when it disconnects, so a
+front-end that isn't there never gets text), `C <base64>` (QEMU -> front-end). Not a `case 'c'`,
+that would swallow `cap`. The input line buffer grew from 256 B to 8 KiB and an overlong line is
+dropped whole at its newline (it used to run truncated). Output to the front-end goes through a queue
+(mutex, `qemu_chr_fe_add_watch` for the rest): QEMU's non-blocking socket writes used to ignore short
+writes, which a 16-50 KB `C` line would hit. Clipboard `C` lines are dropped when 4 MiB are pending;
+event lines have 1 MiB more room. QEMU logs lengths only, never text.
+
+**Front-end (`clipboard.py`).** `ClipboardBridge` per player pane (needs the controls channel, so the
+native display). `to_guest` cuts at 4000 UTF-16 units and 4000 bytes on a character boundary and
+encodes modified UTF-8 (emoji as two 3-byte surrogates, NUL dropped); `from_guest` accepts modified
+UTF-8, CESU-8 pairs and plain 4-byte UTF-8, replaces bad bytes, and drops a high surrogate at the very
+end (the guest's own cut). Loop prevention: `ownsClipboard()` plus a per-instance `synced` text (what
+the guest has: sent or received), because Wayland reports ownership unreliably. Password managers'
+flags (Windows `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0, KDE
+`x-kde-passwordManagerHint`, macOS ConcealedType) keep a copy off the guest. **Focus rule:** host text
+goes only to the instance whose tab is in front of the active player window (or whose screen window
+is active); a copy made meanwhile reaches the others when they come to the front (250 ms poll). Guest
+copies reach the host whatever has focus. Setting `clipboard = both | to_android | to_host | off`
+(default both, like BlueStacks) in the instance settings, applied live (`clipmode` line).
+
+**Review round (same section).** (1) The generic `processRequest` log line printed payload words
+for every method, i.e. the first 8 bytes of each guest copy; it is skipped for hcall 18 and the
+hcall 18 line is rate-limited. (2) Android -> host is stricter than BlueStacks: only while the
+instance is in front or within 2 s after, newest text only, host written at most every 200 ms
+(any background app could otherwise overwrite or flood the host clipboard). (3) At most one
+unsent `C` line is kept in QEMU and control lines are never dropped for it (40 guest copies
+against a stalled reader coalesced to 12 `C` lines, the stream stayed intact, the newest text
+last); no mutex, all callers hold the BQL (asserted). (4) `qemu_focus` is reset on connect and
+disconnect (a restarted instance no longer counts as in front). (5) Host text already on the
+clipboard before OpenStacks started is not pushed on connect or first focus; a fresh copy is.
+(6) The generic `g` line refuses 0x3f9; a gcal queue overflow never drops the clipboard
+message; `Clipboard Viewer Ignore` counts as a password-manager flag; `OST_CONTROLS_DEBUG`
+output redacts `clip` lines. Raw-channel checks without a front-end (`work/qemuchan.py`: overlong
+line, 4001-byte and NUL `clip`, `clipmode` gating, stalled reader) in the evidence folder.
+
+**Verified (Android13 Tiramisu64 and Pie64, evidence `work/evidence/clipboard/`).** Windows
+`Set-Clipboard` -> guest, read with a small `app_process` helper through IClipboard (work/clipdex):
+ASCII, accents + CJK + emoji, CRLF multi-line, 5000 ASCII chars (4000 arrive), 2000 CJK (1333 chars =
+3999 bytes), emoji text (571 whole pairs); guest `setPrimaryClip` (label `usercopy`) -> `Get-Clipboard`:
+the same, plus 89100 chars (arrives cut at 16351 UTF-16 units). No echo: a guest copy produced no
+host -> Android send and the guest clip kept its label. Two tabs: only the one in front gets host
+changes, the other catches up on focus-in. Each setting value honoured in both directions. A copy
+with the Windows exclude flag stays on the host.
+
+**Findings.** (1) The guest's libhostcall_jni cuts the text at **16351 UTF-16 units** (49053 bytes
+at most) before the hcall, so Android -> host is capped there and the known `getHostBoundBuffer`
+crash for clips above 262131 bytes cannot be reached through the clipboard (it stays for other large
+hcalls, BACKLOG). The cut can split a surrogate pair (handled). (2) `ActivityThread.systemMain()` in
+`app_process` is killed on these images, and a root caller of `setPrimaryClip` makes ClipboardService
+clear the clip ("Could not grant permission"); test helpers must call IClipboard as the shell user.
+(3) `dumpsys clipboard` prints nothing and `service call clipboard` returns null for non-focused
+callers.
+
+**Not verified.** Linux (built from the same code, not run; `ownsClipboard()` is unreliable on Wayland,
+which the text comparison covers, and password-manager hints are matched by name only). VNC display
+mode has no clipboard. The slow-reader short-write path of the output queue and the overlong-line
+drop were reviewed, not driven with a stalled front-end.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

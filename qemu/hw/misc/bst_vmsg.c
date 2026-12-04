@@ -105,6 +105,7 @@ typedef struct BstVmsgConn {
 #define VMSG_PUSH_MAX           132             /* touch frame = largest */
 #define VMSG_TOUCH_SLOTS        16
 #define VMSG_GCAL_SLOTS         32
+#define VMSG_TZ_MAX             64      /* IANA zone id, with NUL */
 #define VMSG_GCAL_WORDS         16      /* opcode, length, up to 14 arguments */
 #define VMSG_GCAL_MAX           0x1000  /* the guest copies exactly 4 KiB of a gcal message */
 
@@ -211,6 +212,11 @@ typedef struct BstVmsgState {
     unsigned reqlog;
     bool gcal_parked_logged;
     bool devmode_logged;
+    /* host time zone (front-end line "zone <IANA id>"), for hcall 5 GetTimeInfo and gcall 0x3fe */
+    char host_tz[VMSG_TZ_MAX];
+    bool tz_unanswered;             /* hcall 5 came before the front-end sent a zone */
+    uint32_t gcal_max;              /* highest gcallDecode opcode of this image ("gmax") */
+    uint64_t hc_logged[2];          /* methods already named once in the log (default answer) */
 } BstVmsgState;
 
 /* identity/config text bstconf serves (REA_BSTCONF.md 6). No spaces around
@@ -324,6 +330,7 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
         unsigned k = i % VMSG_GCAL_SLOTS;
         uint32_t qop = ldl_le_p(s->gq[k]);
         if ((op == 0x3fc && qop == 0x3fc) || (op == 0x3f9 && qop == 0x3f9) ||
+            (op == 0x3ed && qop == 0x3ed) || (op == 0x3fe && qop == 0x3fe) ||
             (gcal_is_move(m, len) && gcal_is_move(s->gq[k], s->gq_len[k]) &&
              i + 1 == s->gq_t)) {
             memcpy(s->gq[k], m, len);
@@ -402,6 +409,70 @@ static void bst_vmsg_gcal_kick(BstVmsgState *s)
 }
 
 static void ost_out_clip(BstVmsgState *s, const uint8_t *txt, size_t len);
+static void ost_out_line(BstVmsgState *s, const char *a, const char *b);
+
+/* gcall 0x3fe SynchronizeTime (docs/re/gcal_commands_spec.md 3.3): Nougat/Pie/Rvc take no
+ * arguments and the guest asks back with hcall 5; Tiramisu takes {u64 msecs UTC, zone} and
+ * needs a zone (nothing is sent before the front-end gave one) */
+static void bst_vmsg_sync_time(BstVmsgState *s)
+{
+    if (s->gcal_max >= 0x41b) {
+        uint8_t m[0x14 + VMSG_TZ_MAX];
+        size_t n = strlen(s->host_tz) + 1;
+
+        if (n < 2) {
+            return;
+        }
+        stl_le_p(m, 0x3fe);
+        stl_le_p(m + 4, (uint32_t)(0x14 + n));
+        stq_le_p(m + 8, (uint64_t)(g_get_real_time() / 1000));
+        stl_le_p(m + 0x10, (uint32_t)n);
+        memcpy(m + 0x14, s->host_tz, n);
+        bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(0x14 + n));
+    } else {
+        uint32_t w[2] = { 0x3fe, 0 };
+        bst_vmsg_gcal_queue(s, w, 1);
+    }
+    bst_vmsg_gcal_kick(s);
+}
+
+/* Guest calls whose result or request the front-end wants, forwarded as "H <id> <base64 of
+ * the message after its 8-byte header>" (cut at 2 KiB). The front-end parses them; they are
+ * never logged here. 26 OpenUrl (the front-end asks the user first), the completions of the
+ * gcalls it sends: 35 locale, 38 install, 39 uninstall, 40 launch, 42 clear data, 49 stop,
+ * 54 custom orientation, 62 CommonCommand (code 10 only), 69 UI dump, 70 agent file
+ * transfer, 71 relaunch. */
+static bool bst_hcall_forwarded(uint32_t method)
+{
+    switch (method) {
+    case 26: case 35: case 38: case 39: case 40: case 42: case 49: case 54:
+    case 62: case 69: case 70: case 71:
+        return true;
+    }
+    return false;
+}
+
+static void bst_hcall_forward(BstVmsgState *s, uint32_t method, const uint8_t *in)
+{
+    uint8_t m[2048];
+    uint32_t ml = ldl_le_p(in + 4);                 /* the window is guest memory: read once */
+    uint32_t n;
+    gchar *b64, *head;
+
+    if (!s->input_open || ml < 8 || ml > VMSG_IN_SIZE) {
+        return;
+    }
+    n = MIN(ml - 8, (uint32_t)sizeof(m));
+    memcpy(m, in + 8, n);
+    if (method == 62 && (n < 4 || ldl_le_p(m) != 10)) {
+        return;
+    }
+    b64 = g_base64_encode(m, n);
+    head = g_strdup_printf("H %u ", method);
+    ost_out_line(s, head, b64);
+    g_free(head);
+    g_free(b64);
+}
 
 static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
 {
@@ -563,6 +634,50 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             fprintf(stderr, "[bstvmsg] hcal 68 isDeveloperMode -> %d\n", root);
         }
         stl_le_p(out + 0, root ? 1 : 0);
+        stl_le_p(out + 4, 0);           /* status: the guest wants value == 1 AND status == 0 */
+    } else if (method == 5) {
+        /* hcallGetTimeInfoRpc (docs/re/hcalls_spec.md 2, 4.2). Nougat/Pie/Rvc:
+         * [5][0x14][8][tzlen][tzlen]; reply u64 UTC msecs at out+0, the IANA zone at out+8
+         * (tzlen bytes), status at out+8+tzlen. The guest sets its clock and zone when status
+         * is 0 and the time non-zero, so a failure answers status 1 and time 0 (what a stale
+         * window used to decide by chance). Tiramisu: [5][8], status at out+0; the time
+         * then arrives as gcall 0x3fe. */
+        uint8_t m[0x14];
+        uint32_t ml, a, tzlen;
+
+        memcpy(m, in, sizeof(m));
+        ml = ldl_le_p(m + 4);
+        a = ldl_le_p(m + 8);
+        tzlen = ldl_le_p(m + 0xc);
+        if (ml >= 0x14) {
+            size_t zl = strlen(s->host_tz);
+
+            if (a == 8 && tzlen >= 1 && c->out_size >= 16 && tzlen <= c->out_size - 16) {
+                memset(out, 0, 8 + (size_t)tzlen + 4);
+                if (zl && zl < tzlen) {
+                    stq_le_p(out, (uint64_t)(g_get_real_time() / 1000));
+                    memcpy(out + 8, s->host_tz, zl);
+                } else {
+                    s->tz_unanswered = true;
+                    stl_le_p(out + 8 + tzlen, 1);   /* no zone: the guest keeps clock and zone */
+                }
+            } else {
+                stl_le_p(out + 0, 0);               /* malformed: time 0, nothing is set */
+                stl_le_p(out + 4, 0);
+            }
+        } else {
+            stl_le_p(out + 0, 0);
+            s->tz_unanswered = true;
+            if (s->host_tz[0]) {
+                s->tz_unanswered = false;
+                bst_vmsg_sync_time(s);
+            }
+        }
+        if (!(s->hc_logged[0] & (1ull << 5))) {
+            s->hc_logged[0] |= 1ull << 5;
+            fprintf(stderr, "[bstvmsg] hcal 5 GetTimeInfo: zone %s\n",
+                    s->host_tz[0] ? "answered" : "not known yet");
+        }
     } else if (method == 7) {
         /* Phase-77: hcallOnOrientationChangedRpc: [7][0xc][rotation 0..3]
          * (the generic "bufLen" slot carries the rotation). Reply: u32 0
@@ -608,10 +723,24 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         stl_le_p(out + buf_len + 4, 0);
         fprintf(stderr, "[bstvmsg] served GetProps respLen=%u -> hoff 0x%x\n",
                 resp_len, c->host_off);
-    } else if (buf_len != 0 && c->out_size >= 8 && buf_len <= c->out_size - 8) {
-        stl_le_p(out + buf_len, 0);
-        stl_le_p(out + buf_len + 4, 0xffffffffu);
-        fprintf(stderr, "[bstvmsg] rejected method=%u -> result=-1\n", method);
+    } else {
+        /* every other method: HD-Player's handler returns 0 at out+0 (hcallDecode 0x1402ddf20),
+         * and 68 also reads out+4. The old reject wrote at out+bufLen, which for most methods
+         * is the first argument and left out+0 stale (that is how IsAppLaunchAllowed and
+         * Android 13's su broke). Never write 2 to the poll word: the guest ioctl would fail
+         * and xdbgBreak() kills system_server. */
+        if (c->out_size >= 8) {
+            stl_le_p(out + 0, 0);
+            stl_le_p(out + 4, 0);
+        }
+        if (bst_hcall_forwarded(method)) {
+            bst_hcall_forward(s, method, in);
+        }
+        if (method < 128 && !(s->hc_logged[method / 64] & (1ull << (method % 64)))) {
+            s->hc_logged[method / 64] |= 1ull << (method % 64);
+            fprintf(stderr, "[bstvmsg] hcal %u (%s) answered 0%s\n", method,
+                    bst_hcall_name(method), bst_hcall_forwarded(method) ? ", forwarded" : "");
+        }
         if (bst_hcall_debug_payloads() && method != 18 && method != 28) {
             /* OST_HCALL_DEBUG_PAYLOADS: printable payload dump (sensitive) */
             char txt[161];
@@ -621,7 +750,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
                 txt[n] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
             }
             txt[n] = 0;
-            fprintf(stderr, "[bstvmsg]   method=%u payload: %s" "\n", method, txt);
+            fprintf(stderr, "[bstvmsg]   method=%u payload: %s\n", method, txt);
         }
     }
     /* unblock the waiting guest ioctl */
@@ -1273,6 +1402,92 @@ static void ost_input_reset(BstVmsgState *s)
     }
 }
 
+/* gm <op> <tok>...: a host call with strings and 64-bit values (docs/re/gcal_commands_spec.md
+ * 4.1). tok = i<u32 decimal> | q<u64 decimal> | s<base64 of the bytes, no NUL>; a string goes
+ * out as {u32 len + 1, bytes, NUL}. The whole message is refused if anything is off, and it
+ * stays within the guest's 4 KiB copy. Strings are never logged (URLs, paths, text). */
+static void ost_gcal_typed(BstVmsgState *s, char *a)
+{
+    uint8_t m[VMSG_GCAL_MAX];
+    uint32_t len = 8;
+    char *end;
+    unsigned long op = strtoul(a, &end, 10);
+    const char *why = NULL;
+
+    if (end == a || (*end && *end != ' ')) {
+        why = "bad opcode";
+    } else if (op < 0x3e8 || op > s->gcal_max || op == 0x3f9 || op == 0x402 ||
+               op == 0x3e8 || op == 0x3e9) {   /* clipboard has "clip"; the profile ones wipe Play */
+        why = "opcode not allowed";
+    }
+    a = end;
+    while (!why && *a) {
+        char *t = a + 1, *te;
+        char kind = a[0];
+        if (kind != ' ') {
+            why = "bad separator";
+            break;
+        }
+        kind = *t++;
+        te = t;
+        while (*te && *te != ' ') {
+            te++;
+        }
+        if (kind == 'i' || kind == 'q') {
+            char tmp[24];
+            char *e2;
+            unsigned long long v;
+            if (te == t || te - t >= (ptrdiff_t)sizeof(tmp)) {
+                why = "bad number";
+                break;
+            }
+            memcpy(tmp, t, te - t);
+            tmp[te - t] = 0;
+            v = strtoull(tmp, &e2, 10);
+            if (*e2 || (kind == 'i' && v > 0xffffffffull) || tmp[0] == '-') {
+                why = "bad number";
+            } else if (len + (kind == 'i' ? 4 : 8) > VMSG_GCAL_MAX) {
+                why = "too long";
+            } else if (kind == 'i') {
+                stl_le_p(m + len, (uint32_t)v);
+                len += 4;
+            } else {
+                stq_le_p(m + len, (uint64_t)v);
+                len += 8;
+            }
+        } else if (kind == 's') {
+            gsize n = 0;
+            guchar *raw;
+            gchar *b = g_strndup(t, te - t);
+            raw = g_base64_decode(b, &n);
+            g_free(b);
+            if (n >= VMSG_GCAL_MAX || len + 4 + n + 1 > VMSG_GCAL_MAX) {
+                why = "too long";
+            } else if (n && memchr(raw, 0, n)) {
+                why = "NUL in a string";
+            } else {
+                stl_le_p(m + len, (uint32_t)(n + 1));
+                memcpy(m + len + 4, raw, n);
+                m[len + 4 + n] = 0;
+                len += 4 + (uint32_t)n + 1;
+            }
+            g_free(raw);
+        } else {
+            why = "bad token";
+        }
+        a = te;
+    }
+    if (why) {
+        fprintf(stderr, "[bstvmsg] gm refused: %s\n", why);
+        return;
+    }
+    stl_le_p(m, (uint32_t)op);
+    stl_le_p(m + 4, len);
+    bst_vmsg_gcal_queue_msg(s, m, len);
+    bst_vmsg_gcal_kick(s);
+    fprintf(stderr, "[bstvmsg] gm op=0x%lx total=%u\n", op, len);
+}
+
 static void ost_input_line(BstVmsgState *s, char *l)
 {
     int id, x, y, v;
@@ -1313,6 +1528,17 @@ static void ost_input_line(BstVmsgState *s, char *l)
         uint32_t w[VMSG_GCAL_WORDS - 1];
         unsigned n = 0;
         char *p = l + 1, *end;
+        if (l[0] == 'g' && l[1] == 'm') {        /* gm <op> <tok>...: typed host call; gmax <n> */
+            if (!strncmp(l, "gmax ", 5)) {
+                unsigned long m = strtoul(l + 5, &end, 10);
+                if (end != l + 5 && m >= 0x412 && m <= 0x41b) {
+                    s->gcal_max = (uint32_t)m;
+                }
+            } else if (!strncmp(l, "gm ", 3)) {
+                ost_gcal_typed(s, l + 3);
+            }
+            return;
+        }
         if (l[0] == 'a') {
             w[n++] = 0x3fc;
         }
@@ -1324,7 +1550,9 @@ static void ost_input_line(BstVmsgState *s, char *l)
             w[n++] = (uint32_t)v;
             p = end;
         }
-        if (n >= 1 && w[0] >= 0x3e8 && w[0] <= 0x412 &&     /* gcallDecode's range */
+        if (n >= 1 && w[0] == 0x3fe) {          /* SynchronizeTime: per-image form */
+            bst_vmsg_sync_time(s);
+        } else if (n >= 1 && w[0] >= 0x3e8 && w[0] <= s->gcal_max &&   /* gcallDecode's range */
             w[0] != 0x3f9) {                    /* the clipboard text goes through "clip" only */
             bst_vmsg_gcal_queue(s, w, n);
             bst_vmsg_gcal_kick(s);
@@ -1371,6 +1599,25 @@ static void ost_input_line(BstVmsgState *s, char *l)
         s->capbtn = (unsigned)v;
     } else if (!strncmp(l, "lock", 4) && sscanf(l + 4, "%d", &v) == 1) {
         gr_set_pointer_lock(v != 0);
+    } else if (!strncmp(l, "zone ", 5)) {
+        /* zone <IANA id>: the host's time zone, for GetTimeInfo and gcall 0x3fe. An unusable
+         * value clears it (the guest then keeps its own zone). A new zone is pushed to the
+         * guest, as is the first one when a hcall 5 had to be answered without. */
+        char *z = l + 5;
+        bool ok = *z != 0 && strlen(z) < VMSG_TZ_MAX;
+        for (char *q = z; ok && *q; q++) {
+            ok = g_ascii_isalnum(*q) || strchr("_+-/", *q);
+        }
+        if (!ok) {
+            z = (char *)"";
+        }
+        bool changed = strcmp(s->host_tz, z) != 0;
+        g_strlcpy(s->host_tz, z, sizeof(s->host_tz));
+        fprintf(stderr, "[bstvmsg] host time zone %s\n", s->host_tz[0] ? "set" : "cleared");
+        if (s->host_tz[0] && (changed || s->tz_unanswered)) {
+            s->tz_unanswered = false;
+            bst_vmsg_sync_time(s);
+        }
     } else if (!strncmp(l, "clipmode ", 9) && sscanf(l + 9, "%d", &v) == 1) {
         /* clipmode <bits>: 1 = host text may go to the guest, 2 = guest text to the host */
         s->clip_mode = (unsigned)v & (VMSG_CLIP_TO_GUEST | VMSG_CLIP_TO_HOST);
@@ -1691,6 +1938,7 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     stl_le_p(s->shm + VMSG_SHM_IRQ_PENDING, 0xffffffffu);
     stl_le_p(s->shm + VMSG_SHM_CID, 0xffffffffu);
     s->gcal_wait = -1;
+    s->gcal_max = 0x412;            /* Nougat/Pie/Rvc; "gmax" raises it for Tiramisu */
 
     s->props_text = g_string_new(bst_vmsg_props_text);
     if (s->propsfile && *s->propsfile) {

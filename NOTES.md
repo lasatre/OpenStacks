@@ -2324,6 +2324,54 @@ words and dump back for RE work; it is documented in the source as sensitive, an
 the player reads from the log on purpose (`notify.py`) and which holds notification text.
 Existing logs were not scrubbed; the ones with account lines are listed in the batch report.
 
+### 10ah.2 Unanswered host calls: default answer, GetTimeInfo, GetDeveloperMode
+
+Spec: `docs/re/hcalls_spec.md` (every method per image, how the guest reads the reply, what
+HD-Player answers). The finding behind BACKLOG's list (3, 5, 6, 8, 10, 62): nearly every method
+reads one u32 status at out+0, but the generic reject wrote at `out + in[8]`, which for most
+methods is the first *argument*, so out+0 stayed whatever the connection's last reply left (how
+IsAppLaunchAllowed and Android 13's su broke). Only 5 and 68 could change guest state.
+
+* **Default answer**: u32 0 at out+0 and out+4 for every method without its own handler
+  (HD-Player's handlers all return 0, `hcallDecode` 0x1402ddf20), guarded by `out_size >= 8`. The
+  poll word is never set to 2 (the guest ioctl would fail and `xdbgBreak()` kills
+  system_server). The first call of each id logs `hcal <id> (<name>) answered 0`, nothing more.
+* **68** GetDeveloperMode: value at out+0 *and* status 0 at out+4 (the guest wants both).
+* **5** GetTimeInfo. Nougat/Pie/Rvc (`[5][0x14][8][tzlen][tzlen]`): UTC msecs at out+0, the host's
+  IANA zone at out+8, status at out+8+tzlen; with no zone known (or one that does not fit
+  `tzlen`) time 0 and status 1, so the guest keeps its clock and zone instead of deciding by a stale
+  word. The request is copied once and bounds-checked without wraparound
+  (`tzlen <= out_size - 16`). Tiramisu (`[5][8]`) only wants status 0; the time reaches it as gcall
+  0x3fe `{q msecs, s zone}`. The zone comes from the front-end: new controls line
+  `zone <IANA id>`, from `QTimeZone.systemTimeZoneId()`, which is already IANA on Windows (no
+  mapping table; `tzlocal` not needed). `GuestLink` (new `guestlink.py`) sends it at connect and
+  re-reads it every 60 s; QEMU pushes 0x3fe (no-argument form on Nougat/Pie/Rvc, where the guest
+  asks back with hcall 5) when the zone changes or when a hcall 5 had to be answered without one.
+  The guest applies the zone only while `auto_time_zone` is 1 (the SettingsProvider default on
+  all four images). The old wording `tz` for the line does not work: QEMU's `switch` takes `t`
+  lines first (touch down).
+* **`gmax <n>`**: the highest gcall opcode of the image (0x412, Tiramisu 0x41b), sent by the
+  front-end; QEMU's `g` line used a fixed 0x412. `g 1022` (0x3fe) now always goes through the
+  per-image time sync.
+* **Forwarded**: 26 OpenUrl, 35, 38, 39, 40, 42, 49, 54, 62 (code 10 only), 69, 70, 71 go to the
+  front-end as `H <id> <base64 of the message after its header>` (copied once, 2 KiB cap, never
+  logged); `GuestLink` decodes them (`decode_h`, `read_strings`: every length checked against what
+  is there). The completions are for 10ah.3/10ah.4. **26** is used: it opens a URL in the user's
+  default browser only for an http/https URL without credentials or whitespace, after a confirmation
+  box that names the instance and the address (Cancel is the default; one box at a time, at most
+  one per 5 s, so an app cannot flood the user). 9 (text-edit mode) and 10 (top activity) are not
+  forwarded: nothing in the player consumes them (10 would help a launcher; the activity is looked
+  up over adb instead).
+
+**Verified** (Android13 and Pie64, `work/evidence/backlog-c/`): the guest's zone was GMT before, with
+the host at America/New_York: after boot Pie64 `persist.sys.timezone` = `bst.host_timezone` =
+America/New_York and `date` shows EST; Android13 `persist.sys.timezone` America/New_York, `date`
+EST (the Tiramisu path through gcall 0x3fe); `su -c id` on Android13 still gives uid 0; boot, adb
+and the launcher unchanged; hcall 20 on Android13 is answered 0 and no longer printed. The
+confirmation box: `open_url_prompt.png` (a synthetic `H 26` line into a running pane; Cancel
+leaves the browser alone). Selftest `check_guestlink_helpers`. Not checked: an end-to-end
+hcall 26 from a guest app (it needs an app that sets `openOnHostBrowser`), Android 11 and 7.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

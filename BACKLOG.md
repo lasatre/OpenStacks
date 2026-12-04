@@ -90,11 +90,9 @@ brackets). Move an item to NOTES when it lands.
 - **Notification text in the QEMU log** - hcall 44 notifications reach the player through
   `logs/<name>.qemu.log` (`[bstvmsg] notification {json}`), so notification titles and texts sit in
   that log. A private channel (the controls line) would keep them out of it [10ah.1].
-- **Unanswered host calls** - methods 3, 5, 6, 8, 10, 62 and others are rejected
-  (24, 7, 22, 44 and 68 are answered). They all share one reply window, so a call that reads its answer
-  from a different offset than the reject path writes sees stale bytes; that's how
-  IsAppLaunchAllowed and Android 13's su broke. Audit each hcall*Rpc reply format in
-  libhostcall_jni and answer them explicitly [10o, 10t].
+- **Host calls 9 and 10 are not forwarded** - every hcall is answered (10ah.2), but text-edit
+  mode (9: HD-Player pauses its key mapping while the guest types) and the top activity (10) go
+  nowhere; both are one `H` line away (`bst_hcall_forwarded`) once something consumes them.
 - **gcal host->guest calls** - the channel is parked, so nothing sends BlueStacks host
   commands (open URL, install from host, etc.) [10n].
 - **Shared folder gaps** - the share works (one folder at `/mnt/windows/BstSharedFolder`,

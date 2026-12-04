@@ -359,6 +359,12 @@ class PlayerPane(QWidget):
         if ch is not None:
             from .clipboard import ClipboardBridge
             self.clipboard = ClipboardBridge(inst, ch, self._clip_active, parent=self)
+        # host <-> guest calls (NOTES 10ah): the host time zone, URLs an app asks to open
+        self.guestlink = None
+        if ch is not None:
+            from .guestlink import GuestLink
+            self.guestlink = GuestLink(inst, ch, parent=self, flash=self.flash,
+                                       widget=lambda: self.window())
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
@@ -455,6 +461,9 @@ class PlayerPane(QWidget):
             self.clipboard.set_mode(getattr(self.inst, "clipboard", "both"))
 
     def shutdown(self) -> None:
+        if self.guestlink is not None:
+            self.guestlink.stop()
+            self.guestlink = None
         if self.clipboard is not None:
             self.clipboard.stop()
             self.clipboard = None

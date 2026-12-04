@@ -1597,6 +1597,49 @@ def check_home_rotation() -> None:
             f"{a} {b} {d[len(b):]} {f} {g} home_rot={h.home_rot}")
 
 
+def check_guestlink_helpers() -> None:
+    """GuestLink parsing (NOTES 10ah): `H` lines from QEMU are guest-controlled, so the base64,
+    the string walker and the URL filter refuse anything odd; the host zone is an IANA-shaped id."""
+    import base64 as b64
+    import struct
+    from . import guestlink as G
+
+    def blob(*strs: bytes, ints=()):
+        out = b"".join(struct.pack("<I", i) for i in ints)
+        for s in strs:
+            out += struct.pack("<I", len(s) + 1) + s + b"\0"
+        return out
+
+    def line(hid, raw):
+        return f"H {hid} " + b64.b64encode(raw).decode()
+
+    good = blob(b"https://example.com/a?b=1")
+    a = G.decode_h(line(26, good)) == (26, good)
+    b = (G.decode_h("H 26") == (26, b"") and G.decode_h("H x y") is None
+         and G.decode_h("H 26 !!!notb64") is None and G.decode_h("C abcd") is None)
+    r = G.read_strings(good, 0, 1)
+    c = r is not None and r[1] == ["https://example.com/a?b=1"]
+    d = (G.read_strings(b"\x05\0\0\0abc", 0, 1) is None                      # claims more than it has
+         and G.read_strings(b"\x03\0\0\0abc", 0, 1) is None                   # no NUL
+         and G.read_strings(b"\xff\xff\xff\xff", 0, 1) is None                # huge length, no wrap
+         and G.read_strings(b"\x00\0\0\0", 0, 1) is None
+         and G.read_strings(b"\x02\0\0\0\xff\0", 0, 1) is None)               # not UTF-8
+    i = G.read_strings(blob(b"pkg", ints=(0,)), 1, 1)
+    e = i is not None and i[0] == [0] and i[1] == ["pkg"]
+    ok_urls = ["https://example.com", "http://127.0.0.1:8080/x", "https://a.b/c?d=e#f"]
+    bad_urls = ["", "javascript:alert(1)", "intent://x#Intent;end", "file:///c:/x", "ftp://a.b/",
+                "https://", "https://a.b/ c", "https://a.b/\x00", "https://u:p@a.b/",
+                "http://a.b:99999/", "market://details?id=x", "https://a.b/" + "x" * 3000,
+                "//a.b/"]
+    f = all(G.safe_url(u) == u for u in ok_urls) and not any(G.safe_url(u) for u in bad_urls)
+    g = G.gcal_max("Tiramisu64") == 0x41b and G.gcal_max("Pie64") == 0x412 == G.gcal_max("Nougat64")
+    z = G.host_timezone()
+    h = z == "" or bool(G.TZ_RE.match(z))
+    ok = a and b and c and d and e and f and g and h
+    _record(PASS if ok else FAIL, "guestlink: H lines, string walker, URL filter, host zone",
+            f"decode={a}{b} strings={c}{d}{e} urls={f} gmax={g} zone={z or '-'}")
+
+
 def check_window_state() -> None:
     """Player window per instance (NOTES 10ag.3): the file round-trips, junk entries are
     ignored, the saved corner is kept on its screen, a corner on no screen (monitor gone)
@@ -2226,6 +2269,7 @@ def main() -> int:
     check_gamepad_guide()
     check_gamepad_virtual_sdl()
     check_home_rotation()
+    check_guestlink_helpers()
     check_window_state()
     check_wheel_gestures()
     check_camera_rotation()

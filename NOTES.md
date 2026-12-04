@@ -2058,7 +2058,7 @@ re-evaluated), one flip away and back. The Rotate button sends the same gcall in
 launcher is in front it also sets the home rotation, so a deliberately portrait home screen stays
 portrait. The home rotation starts at 0 (the panel's natural orientation, also for 720x1280
 instances) and is not saved. Skipped on Nougat images (Lawnchair 1.2 is portrait-only, 10r).
-Native display only for now (the poll and the channel live in the controls session).
+The VNC display runs the same poll and channel without a controls engine (10ag.6).
 
 **Verified** (`work/evidence/backlog-b/rot_*.png`): Android13 CPU-Z (mode free) -> Settings
 (portrait) -> Home: landscape 2 s later, mode locked, `g 1005 0` sent once; Rotate on the home
@@ -2227,6 +2227,38 @@ Windows exclude flag stayed on the host. The qemu log has `clipboard to guest le
 SetClipboardText len=...` lines only; no test string in any log. Rotate in VNC mode: `rotate: portrait
 (gcall 0x3ed)`; home portrait by choice stayed portrait after Settings was turned landscape, landscape
 again after a second Rotate. Not verified: Linux (same Python code), Pie64 in VNC mode.
+
+### 10ag.7 Review fixes (wheel, rotation on connect, window, camera, VNC rotation)
+
+- **Wheel** (`controls/wheel.py`): the swipe distance is the raw delta (`delta/120*AMP`), no
+  per-event minimum, so a high-resolution wheel or a precision touchpad (many small deltas) scrolls
+  what it should (12 events of 10 = 11 % + the 2 % start floor, not 48 %); the 2 % floor applies only
+  when a gesture starts. A swipe that reaches the 2/98 % edge while the wheel keeps going rests,
+  lifts and the next one starts from the cursor with the leftover (`pending`), instead of stalling until
+  the wheel pauses. The engine leaves the wheel alone while the pointer is locked (aiming Pan) or a
+  Pan / exclusive touch is active, so shooter schemes without a wheel binding get no stray swipes.
+- **Launcher list** (`rotation.py`): the guest's HOME resolution `android` (the ResolverActivity when
+  several launchers exist) is not taken as a launcher, which would have rotated over a portrait
+  app's chooser dialogs.
+- **Rotation on connect** (`bst_vmsg.c`, `ost_input_opened`): QEMU sends `O <rot>` with the first
+  `F` line, so a front-end that connects while the guest is at rotation 3 (VNC mode) does not read 1
+  from the portrait frame. Verified: guest at rotation 3, a raw authenticated connection received
+  `F 0`, `O 3`, `N ...`.
+- **Rotate on Nougat** uses gcall 0x3ed like the other images: tested on Android7 in Settings, 0 -> 1
+  -> 0 -> 1 -> 0 (dumpsys display rotation after each press), so no adb fallback is needed there.
+- **Player window**: `_keep_aspect` sets the top (top-edge drags) or bottom for the minimum-height
+  case, and the window's minimum width counts as a minimum height at the guest's aspect (portrait
+  is not pillarboxed by it); the geometry saved is the one of the instance that was resized, not the
+  tab in front when the timer fires; a maximized entry sets the normal geometry before
+  `showMaximized()`; restore retries stop when the pane or window is gone.
+- **Camera** `convert_frame` crops in source coordinates, then turns the kept part (selftest: equal
+  to turn-then-crop for 0/90/180/270). **VNC console** (`pga_con_tick`): the rotation switch is
+  outside the pixel loops, rotations 1 and 3 copy in 32x32 tiles.
+- Selftest: clamp inside the screen, fine deltas, edge continuation, crop equivalence; `--smoke`
+  imports `rotation`, `winstate`, `controls.wheel`.
+- **Live** (Android13, native, real wheel input): Settings > All apps 3 notches down scrolled the
+  list as before, 3 up came back to the top; Gallery on a grid image: Ctrl+4 notches up zoomed in,
+  Ctrl+4 down back to the fitted size (`work/evidence/backlog-b/fix_*.png`).
 
 ## 11. Next
 

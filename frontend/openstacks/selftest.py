@@ -1619,7 +1619,13 @@ def check_window_state() -> None:
     port = W.place(a, 900, 1600, (60, 90), two)                   # portrait: same height
     big = W.place(dict(a, h=3000), 1600, 900, (60, 90), two[:1])  # capped to the screen
     edge = W.place(dict(a, x=1900, y=1000), 1600, 900, (60, 90), two[:1])
-    ok = (a == {"x": 2000, "y": 100, "h": 720, "max": False} and p["max"] and bad is None
+    # clamped inside the screen it is on: left of it, above it, past its right/bottom
+    left = W.place(dict(a, x=-30, y=100), 1600, 900, (60, 90), [(-100, 0, 1920, 1040)])
+    topc = W.place(dict(a, x=500, y=-5), 1600, 900, (60, 90), [(0, 0, 1920, 1040)])
+    far = W.place(dict(a, x=1500, y=900), 1600, 900, (60, 90), [(0, 0, 1920, 1040)])
+    clamp = (left[0] >= -100 and topc[1] >= 0 and far[0] + far[2] + 60 <= 1920
+             and far[1] + far[3] + 90 <= 1040 and far[:2] == (1920 - far[2] - 60, 1040 - far[3] - 90))
+    ok = clamp and (a == {"x": 2000, "y": 100, "h": 720, "max": False} and p["max"] and bad is None
           and none is None and broken == {}
           and on2 == (2000, 100, 1280, 720)
           and gone[2:] == (1280, 720) and gone[:2] == ((1920 - 1340) // 2, (1040 - 810) // 2)
@@ -1628,7 +1634,8 @@ def check_window_state() -> None:
           and abs(big[2] / big[3] - 16 / 9) < 0.01
           and edge[0] + edge[2] + 60 <= 1920 and edge[1] + edge[3] + 90 <= 1040)
     _record(PASS if ok else FAIL, "player window size/position per instance (restore guard)",
-            f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge}")
+            f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge} "
+            f"clamp={clamp}")
 
 
 def check_wheel_gestures() -> None:
@@ -1687,6 +1694,31 @@ def check_wheel_gestures() -> None:
     run(0.0, 3.0)
     m = [e for e in ev if e[0] == "m"]
     pinch = abs((m[-1][2] - m[-2][2]) - W.ZOOM_MIN) < 0.2 and not g.active
+    # fine deltas (high-resolution wheel / precision touchpad): 12 x 10 = one notch of travel,
+    # not 12 x the 2 % floor; the floor only applies to the first event of a gesture
+    ev.clear()
+    for i in range(12):
+        g.on_wheel(-10, 0, 50.0, 50.0, 0.0 + i * 0.001)
+    run(0.0, 1.0)
+    mv = [e for e in ev if e[0] == "m"]
+    fine = abs((50.0 - mv[-1][3]) - (W.AMP / 12 * 11 + 2.0)) < 0.2 and not g.active
+    # fast scrolling past the edge: the clamped swipe ends and the next one starts from the
+    # cursor with the leftover, instead of stalling at the edge until the wheel pauses
+    ev.clear()
+    t = 0.0
+    for i in range(12):
+        g.on_wheel(-120, 0, 50.0, 50.0, t)
+        t = run(t, t + 0.05)
+    run(t, t + 2.0)
+    downs = sum(1 for e in ev if e[0] == "d")
+    moved = 0.0
+    last = {}
+    for e in ev:
+        if e[0] in "dm":
+            if e[1] in last:
+                moved += abs(e[3] - last[e[1]])
+            last[e[1]] = e[3]
+    cont = downs >= 2 and moved > 12 * W.AMP * 0.95 and not g.active
     # the engine: a Scroll control in the scheme takes the wheel
     from PySide6.QtCore import QCoreApplication
     _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841 (sockets, timers)
@@ -1699,10 +1731,11 @@ def check_wheel_gestures() -> None:
     e.controls = [sc]
     used = e.wheel_used()
     e.ch.stop()
-    ok = ok_swipe and start_low and shift and tilt and spread and pinch and free and used
+    ok = (ok_swipe and start_low and shift and tilt and spread and pinch and free and used
+          and fine and cont)
     _record(PASS if ok else FAIL, "wheel -> scroll swipe / Ctrl+wheel pinch (native display)",
             f"swipe={ok_swipe} edge={start_low} shift={shift} tilt={tilt} spread={spread} "
-            f"pinch={pinch} scheme-takes-wheel={free and used}")
+            f"pinch={pinch} scheme-takes-wheel={free and used} fine={fine} edge-continue={cont}")
 
 
 def check_camera_rotation() -> None:
@@ -1710,6 +1743,7 @@ def check_camera_rotation() -> None:
     and back alike), then cropped to the guest's size; a landscape display is unchanged. A
     1280x720 frame with a red top-left corner, for a 640x480 guest at rotation 1, keeps the
     red corner at the bottom-left (turned 90 degrees counter-clockwise)."""
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QGuiApplication, QImage
     _app = QGuiApplication.instance() or QGuiApplication(["selftest", "-platform", "offscreen"])  # noqa: F841
     from . import camera as C
@@ -1730,8 +1764,29 @@ def check_camera_rotation() -> None:
           and (turned.width(), turned.height()) == (640, 480)
           and red(up, 5, 5) and not red(up, 635, 475)
           and red(turned, 5, 475) and not red(turned, 5, 5) and not red(turned, 635, 475))
+    # cropping the source before turning must equal turning, then cropping (all four angles)
+    from PySide6.QtGui import QTransform
+    pat = QImage(97, 61, QImage.Format.Format_RGB32)
+    for y in range(61):
+        for x in range(97):
+            pat.setPixelColor(x, y, QColor((x * 5) % 256, (y * 9) % 256, (x + y) % 256))
+
+    class PFrame:
+        def toImage(self):
+            return pat
+    same = True
+    for ang in (0, 90, 180, 270):
+        for tw, th in ((40, 30), (30, 40), (50, 50)):
+            got = C.convert_frame(PFrame(), tw, th, ang)
+            ref = pat.transformed(QTransform().rotate(ang)) if ang else pat
+            x, y, cw, ch = C.crop_rect(ref.width(), ref.height(), tw, th)
+            ref = ref.copy(x, y, cw, ch).scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation)
+            ref = ref.convertToFormat(QImage.Format.Format_RGB32)
+            same = same and got == ref
+    ok = ok and same
     _record(PASS if ok else FAIL, "camera frames turned for a rotated display (crop after)",
-            f"angles={angles}")
+            f"angles={angles} crop-before-turn==turn-then-crop: {same}")
 
 
 def check_vnc_rotation() -> None:

@@ -168,6 +168,7 @@ class Instance:
     camera_device: str = ""            # its QCameraDevice description ("" = system default)
     shared_folder: str = ""            # host folder at /mnt/windows/BstSharedFolder ("" = off)
     shared_folder_ro: bool = False     # the guest may only read the shared folder
+    clipboard: str = "both"            # shared clipboard: both | to_android | to_host | off (NOTES 10ae)
     gamepad: str = "auto"              # where gamepads go: auto | controls (game controls) | android
     notifications: bool = True         # show Android notifications on the desktop
     image: str = "Pie64"               # engine image: Pie64 (Android 9), Rvc64 (11), Nougat*

@@ -104,6 +104,16 @@ typedef struct BstVmsgConn {
 #define VMSG_TOUCH_SLOTS        16
 #define VMSG_GCAL_SLOTS         32
 #define VMSG_GCAL_WORDS         16      /* opcode, length, up to 14 arguments */
+#define VMSG_GCAL_MAX           0x1000  /* the guest copies exactly 4 KiB of a gcal message */
+
+/* Shared clipboard (docs/re/clipboard_spec.md): gcall 0x3f9 SetClipboardText host->guest,
+ * hcall 18 SetClipboardText guest->host. clip_mode bits, set by the front-end ("clipmode"). */
+#define VMSG_CLIP_TO_GUEST      1
+#define VMSG_CLIP_TO_HOST       2
+#define VMSG_CLIP_GUEST_MAX     4000u           /* HD-Player's cut; message = 13 + len <= 0x1000 */
+#define VMSG_CLIP_HOST_MAX      0x100000u       /* longest guest text forwarded (modified UTF-8) */
+#define VMSG_OUTQ_MAX           0x400000u       /* pending bytes to the front-end before drops */
+#define VMSG_INBUF_SIZE         8192            /* one controls line; longer ones are dropped */
 #define VMSG_TOUCH_NONE         0x7fffffffu
 
 /* Gamepad passthrough (docs/re/gamepad_spec.md): bstinput type 3, 20 bytes
@@ -144,7 +154,8 @@ typedef struct BstVmsgState {
      * request; a host call completes it with the message in the out window. Calls come
      * from the controls channel (Tilt: accelerometer 0x3fc, NativeCursor: mouse 0x3fd). */
     int gcal_wait;                  /* cid of the parked request, -1 = none */
-    uint32_t gq[VMSG_GCAL_SLOTS][VMSG_GCAL_WORDS];
+    uint8_t gq[VMSG_GCAL_SLOTS][VMSG_GCAL_MAX];     /* little-endian message bytes */
+    uint32_t gq_len[VMSG_GCAL_SLOTS];
     unsigned gq_h, gq_t;
     QemuInputHandlerState *ihs;
     Notifier init_done;
@@ -156,8 +167,16 @@ typedef struct BstVmsgState {
      * host pointer. Frames carry every contact (type 2) or every active slot (type 5). */
     CharFrontend input;
     bool input_open;
-    char inbuf[256];
+    char inbuf[VMSG_INBUF_SIZE];
     unsigned inlen;
+    bool inover;                    /* the current line outgrew inbuf: dropped at its newline */
+    unsigned clip_mode;             /* VMSG_CLIP_*; 0 until the front-end says (and when it leaves) */
+    /* output to the front-end: lines are queued whole and written as the socket takes them
+     * (a non-blocking write may be short; the clipboard's lines are far above a packet) */
+    QemuMutex outq_lock;
+    GString *outq;
+    size_t outq_pos;
+    guint outq_tag;
     struct { bool down; uint32_t x, y; } syn[VMSG_TOUCH_SLOTS];
     bool syn_dirty;
     bool prev_down[VMSG_TOUCH_SLOTS];
@@ -221,43 +240,80 @@ static BstVmsgConn *bst_vmsg_get_conn(BstVmsgState *s, uint32_t cid)
 }
 
 /* write the next host call into a gcal out window; false = nothing to send.
- * A message is {u32 opcode, u32 length in bytes (header included), u32 args...}, as
- * HD-Player's GcallEnc.cpp writes them and libgcall_jni gcallDecode reads them. */
-static bool bst_vmsg_gcal_fill(BstVmsgState *s, uint8_t *out)
+ * A message is {u32 opcode, u32 length in bytes (header included), ...}, as HD-Player's
+ * GcallEnc.cpp writes them and libgcall_jni gcallDecode reads them. The guest copies the
+ * first 0x1000 bytes of the window, so no message is longer. */
+static bool bst_vmsg_gcal_fill(BstVmsgState *s, uint8_t *out, uint32_t out_size)
 {
     if (s->gq_h == s->gq_t) {
         return false;
     }
-    uint32_t *m = s->gq[s->gq_h++ % VMSG_GCAL_SLOTS];
-    for (uint32_t i = 0; i < m[1] / 4; i++) {
-        stl_le_p(out + 4 * i, m[i]);
-    }
+    unsigned i = s->gq_h++ % VMSG_GCAL_SLOTS;
+    assert(s->gq_len[i] <= VMSG_GCAL_MAX && s->gq_len[i] <= out_size);
+    memcpy(out, s->gq[i], s->gq_len[i]);
     return true;
 }
 
-static bool gcal_is_move(const uint32_t *m)
+static bool gcal_is_move(const uint8_t *m, uint32_t len)
 {
-    return m[0] == 0x3fd && m[2] == 0;      /* gcallSendMouseDataRpc, action 0 = move */
+    /* gcallSendMouseDataRpc, action 0 = move */
+    return len >= 12 && ldl_le_p(m) == 0x3fd && ldl_le_p(m + 8) == 0;
 }
 
-/* queue a host call; the latest accelerometer value and consecutive mouse moves replace
- * the queued ones */
-static void bst_vmsg_gcal_queue(BstVmsgState *s, const uint32_t *args, unsigned n)
+/* queue a host call message; the latest accelerometer value, the latest clipboard text and
+ * consecutive mouse moves replace the queued ones */
+static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t len)
 {
-    uint32_t m[VMSG_GCAL_WORDS] = { args[0], 4 * (n + 1) };
-    memcpy(m + 2, args + 1, 4 * (n - 1));
+    if (len < 8 || len > VMSG_GCAL_MAX) {
+        return;
+    }
+    uint32_t op = ldl_le_p(m);
     for (unsigned i = s->gq_h; i != s->gq_t; i++) {
-        uint32_t *q = s->gq[i % VMSG_GCAL_SLOTS];
-        if ((m[0] == 0x3fc && q[0] == 0x3fc) ||
-            (gcal_is_move(m) && gcal_is_move(q) && i + 1 == s->gq_t)) {
-            memcpy(q, m, sizeof(m));
+        unsigned k = i % VMSG_GCAL_SLOTS;
+        uint32_t qop = ldl_le_p(s->gq[k]);
+        if ((op == 0x3fc && qop == 0x3fc) || (op == 0x3f9 && qop == 0x3f9) ||
+            (gcal_is_move(m, len) && gcal_is_move(s->gq[k], s->gq_len[k]) &&
+             i + 1 == s->gq_t)) {
+            memcpy(s->gq[k], m, len);
+            s->gq_len[k] = len;
             return;
         }
     }
     if (s->gq_t - s->gq_h >= VMSG_GCAL_SLOTS) {
         s->gq_h++;                          /* full: drop the oldest */
     }
-    memcpy(s->gq[s->gq_t++ % VMSG_GCAL_SLOTS], m, sizeof(m));
+    unsigned k = s->gq_t++ % VMSG_GCAL_SLOTS;
+    memcpy(s->gq[k], m, len);
+    s->gq_len[k] = len;
+}
+
+/* queue a call made of integers: {opcode, 4 * (n + 1), args...} */
+static void bst_vmsg_gcal_queue(BstVmsgState *s, const uint32_t *args, unsigned n)
+{
+    uint8_t m[4 * VMSG_GCAL_WORDS];
+
+    stl_le_p(m, args[0]);
+    stl_le_p(m + 4, 4 * (n + 1));
+    for (unsigned i = 1; i < n; i++) {
+        stl_le_p(m + 4 * (i + 1), args[i]);
+    }
+    bst_vmsg_gcal_queue_msg(s, m, 4 * (n + 1));
+}
+
+/* gcallSetClipboardTextRpc: {0x3f9, 13 + len, len + 1, text, NUL}; false = too long */
+static bool bst_vmsg_gcal_queue_clip(BstVmsgState *s, const uint8_t *txt, size_t len)
+{
+    if (len == 0 || len > VMSG_CLIP_GUEST_MAX || 13 + len > VMSG_GCAL_MAX) {
+        return false;
+    }
+    uint8_t m[VMSG_GCAL_MAX];
+    stl_le_p(m, 0x3f9);
+    stl_le_p(m + 4, (uint32_t)(13 + len));
+    stl_le_p(m + 8, (uint32_t)(len + 1));
+    memcpy(m + 12, txt, len);
+    m[12 + len] = 0;
+    bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(13 + len));
+    return true;
 }
 
 /* complete the parked gcal request if there is a call to send and the IRQ slot is free
@@ -274,12 +330,14 @@ static void bst_vmsg_gcal_kick(BstVmsgState *s)
     if (!c->in_use || c->service_id != VMSG_GCAL_SID) {
         return;
     }
-    bst_vmsg_gcal_fill(s, s->shm + c->host_off);
+    bst_vmsg_gcal_fill(s, s->shm + c->host_off, c->out_size);
     stl_le_p(s->shm + c->poll_off, 0);
     stl_le_p(s->shm + VMSG_SHM_IRQ_PENDING, (uint32_t)cid);
     s->irq_busy = true;
     pci_set_irq(PCI_DEVICE(s), 1);
 }
+
+static void ost_out_clip(BstVmsgState *s, const uint8_t *txt, size_t len);
 
 static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
 {
@@ -313,7 +371,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             fprintf(stderr, "[bstvmsg] gcal cid=%u: wait-for-host-call parked\n",
                     (unsigned)(c - s->conn));
         }
-        if (bst_vmsg_gcal_fill(s, out)) {
+        if (bst_vmsg_gcal_fill(s, out, c->out_size)) {
             stl_le_p(s->shm + c->poll_off, 0);  /* the ioctl returns without sleeping */
         } else {
             s->gcal_wait = (int)(c - s->conn);
@@ -376,6 +434,36 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
                     ost_input_printf("N %d %s", native, s->gp_native_pkg);
                 }
             }
+        }
+        stl_le_p(out + 0, 0);
+        if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
+            stl_le_p(out + buf_len, 0);
+            stl_le_p(out + buf_len + 4, 0);
+        }
+    } else if (method == 18) {
+        /* hcallSetClipboardTextRpc, from system_server's ClipboardService hook for a clip
+         * whose label isn't "simpleText": [18][13+len][len+1][text, NUL] in modified UTF-8
+         * (docs/re/clipboard_spec.md 2). The window is guest memory that can change under us:
+         * the lengths are read once, the text is copied once, and only the copy is used. The
+         * text is never logged. Reply: u32 0 at out+0, like hcall 22/44. */
+        uint32_t ml = MIN(ldl_le_p(in + 0x04), VMSG_IN_SIZE);
+        uint32_t n = ldl_le_p(in + 0x08);
+        size_t len = 0;
+
+        if (n >= 2 && n <= VMSG_CLIP_HOST_MAX + 1 && n <= VMSG_IN_SIZE - 12 &&
+            ml >= 12 && n <= ml - 12) {
+            uint8_t *t = g_malloc(n);
+            memcpy(t, in + 0x0c, n);
+            len = strnlen((char *)t, n);
+            fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText len=%zu%s\n", len,
+                    (len && (s->clip_mode & VMSG_CLIP_TO_HOST)) ? "" : " (not forwarded)");
+            if (len && (s->clip_mode & VMSG_CLIP_TO_HOST)) {
+                ost_out_clip(s, t, len);
+            }
+            g_free(t);
+        } else {
+            fprintf(stderr, "[bstvmsg] hcal 18 SetClipboardText refused: n=%u msglen=%u\n",
+                    n, ml);
         }
         stl_le_p(out + 0, 0);
         if (c->out_size >= 8 && buf_len <= c->out_size - 8) {
@@ -926,6 +1014,100 @@ unsigned ost_input_buttons(void)
     return ost_input_connected() ? g_vmsg->capbtn : 0;
 }
 
+/* Output to the front-end. Every line is appended whole to a queue and written as far as
+ * the (non-blocking) socket takes it; the rest goes out from a G_IO_OUT watch. A line is
+ * dropped when the queue is far behind, so a stalled front-end loses events rather than
+ * stalling QEMU. Callers run on several threads (renderer events, vCPU MMIO). */
+static bool ost_out_flush_locked(BstVmsgState *s)
+{
+    while (s->outq_pos < s->outq->len) {
+        int r = qemu_chr_fe_write(&s->input, (const uint8_t *)s->outq->str + s->outq_pos,
+                                  (int)MIN(s->outq->len - s->outq_pos, 65536));
+        if (r <= 0) {
+            return false;                       /* would block (or closed): keep the rest */
+        }
+        s->outq_pos += r;
+    }
+    g_string_truncate(s->outq, 0);
+    s->outq_pos = 0;
+    return true;
+}
+
+static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque)
+{
+    BstVmsgState *s = opaque;
+    gboolean more;
+
+    qemu_mutex_lock(&s->outq_lock);
+    if (!s->input_open || (cond & G_IO_HUP)) {
+        g_string_truncate(s->outq, 0);
+        s->outq_pos = 0;
+    }
+    more = !ost_out_flush_locked(s);
+    if (!more) {
+        s->outq_tag = 0;
+    }
+    qemu_mutex_unlock(&s->outq_lock);
+    return more ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+/* append "<a><b>\n" (b may be NULL). Clipboard lines (big) are dropped once the queue holds
+ * VMSG_OUTQ_MAX; ordinary event lines have 1 MiB more room. */
+static void ost_out_line(BstVmsgState *s, const char *a, const char *b, bool big)
+{
+    size_t la = strlen(a), lb = b ? strlen(b) : 0;
+
+    qemu_mutex_lock(&s->outq_lock);
+    size_t pending = s->outq->len - s->outq_pos;
+    if (s->input_open && pending + la + lb + 1 <= VMSG_OUTQ_MAX + (big ? 0 : 0x100000)) {
+        if (s->outq_pos > 0x100000) {            /* compact what was already written */
+            g_string_erase(s->outq, 0, s->outq_pos);
+            s->outq_pos = 0;
+        }
+        g_string_append_len(s->outq, a, la);
+        if (b) {
+            g_string_append_len(s->outq, b, lb);
+        }
+        g_string_append_c(s->outq, '\n');
+        if (!ost_out_flush_locked(s) && !s->outq_tag) {
+            s->outq_tag = qemu_chr_fe_add_watch(&s->input, G_IO_OUT | G_IO_HUP,
+                                                ost_out_watch, s);
+        }
+    } else if (big && s->input_open) {
+        fprintf(stderr, "[bstvmsg] controls output queue full: line of %zu bytes dropped\n",
+                la + lb);
+    }
+    qemu_mutex_unlock(&s->outq_lock);
+}
+
+static void ost_out_reset(BstVmsgState *s)
+{
+    qemu_mutex_lock(&s->outq_lock);
+    g_string_truncate(s->outq, 0);
+    s->outq_pos = 0;
+    if (s->outq_tag) {
+        GSource *src = g_main_context_find_source_by_id(NULL, s->outq_tag);
+        if (src) {
+            g_source_destroy(src);
+        }
+        s->outq_tag = 0;
+    }
+    qemu_mutex_unlock(&s->outq_lock);
+}
+
+/* the guest copied text: "C <base64>" (raw modified UTF-8 bytes; the front-end decodes) */
+static void ost_out_clip(BstVmsgState *s, const uint8_t *txt, size_t len)
+{
+    if (len > VMSG_CLIP_HOST_MAX) {
+        fprintf(stderr, "[bstvmsg] clip text of %zu bytes not forwarded (limit %u)\n",
+                len, VMSG_CLIP_HOST_MAX);
+        return;
+    }
+    gchar *b64 = g_base64_encode(txt, len);
+    ost_out_line(s, "C ", b64, true);
+    g_free(b64);
+}
+
 void ost_input_printf(const char *fmt, ...)
 {
     char line[160];
@@ -941,10 +1123,8 @@ void ost_input_printf(const char *fmt, ...)
     if (n < 0) {
         return;
     }
-    n = MIN(n, (int)sizeof(line) - 2);
-    line[n++] = '\n';
-    /* non-blocking: a stalled front-end loses events rather than stalling QEMU */
-    qemu_chr_fe_write(&g_vmsg->input, (const uint8_t *)line, n);
+    line[MIN(n, (int)sizeof(line) - 2)] = 0;
+    ost_out_line(g_vmsg, line, NULL, false);
 }
 
 void ost_input_send_line(const char *line)
@@ -952,8 +1132,7 @@ void ost_input_send_line(const char *line)
     if (!ost_input_connected()) {
         return;
     }
-    qemu_chr_fe_write(&g_vmsg->input, (const uint8_t *)line, strlen(line));
-    qemu_chr_fe_write(&g_vmsg->input, (const uint8_t *)"\n", 1);
+    ost_out_line(g_vmsg, line, NULL, false);
 }
 
 static void ost_input_reset(BstVmsgState *s)
@@ -1069,6 +1248,24 @@ static void ost_input_line(BstVmsgState *s, char *l)
         s->capbtn = (unsigned)v;
     } else if (!strncmp(l, "lock", 4) && sscanf(l + 4, "%d", &v) == 1) {
         gr_set_pointer_lock(v != 0);
+    } else if (!strncmp(l, "clipmode ", 9) && sscanf(l + 9, "%d", &v) == 1) {
+        /* clipmode <bits>: 1 = host text may go to the guest, 2 = guest text to the host */
+        s->clip_mode = (unsigned)v & (VMSG_CLIP_TO_GUEST | VMSG_CLIP_TO_HOST);
+        fprintf(stderr, "[bstvmsg] clipboard mode %u\n", s->clip_mode);
+    } else if (!strncmp(l, "clip ", 5)) {
+        /* clip <base64>: the host clipboard text, already modified UTF-8, at most 4000 bytes,
+         * no NUL (docs/re/clipboard_spec.md 4.3). Refused whole when it doesn't fit. */
+        gsize n = 0;
+        guchar *raw = (s->clip_mode & VMSG_CLIP_TO_GUEST) ?
+                      g_base64_decode(l + 5, &n) : NULL;
+        if (raw && n && n <= VMSG_CLIP_GUEST_MAX && !memchr(raw, 0, n) &&
+            bst_vmsg_gcal_queue_clip(s, raw, n)) {
+            fprintf(stderr, "[bstvmsg] clipboard to guest len=%zu\n", (size_t)n);
+            bst_vmsg_gcal_kick(s);
+        } else if (s->clip_mode & VMSG_CLIP_TO_GUEST) {
+            fprintf(stderr, "[bstvmsg] clipboard line refused (%zu bytes)\n", (size_t)n);
+        }
+        g_free(raw);
     }
 }
 
@@ -1084,11 +1281,21 @@ static void ost_input_read(void *opaque, const uint8_t *buf, int size)
     for (int i = 0; i < size; i++) {
         char c = (char)buf[i];
         if (c == '\n') {
-            s->inbuf[s->inlen] = 0;
-            ost_input_line(s, s->inbuf);
+            if (s->inover) {                     /* too long: dropped whole, never run cut */
+                fprintf(stderr, "[bstvmsg] controls line over %u bytes dropped\n",
+                        VMSG_INBUF_SIZE - 1);
+            } else {
+                s->inbuf[s->inlen] = 0;
+                ost_input_line(s, s->inbuf);
+            }
             s->inlen = 0;
-        } else if (c != '\r' && s->inlen < sizeof(s->inbuf) - 1) {
-            s->inbuf[s->inlen++] = c;
+            s->inover = false;
+        } else if (c != '\r') {
+            if (s->inlen < sizeof(s->inbuf) - 1) {
+                s->inbuf[s->inlen++] = c;
+            } else {
+                s->inover = true;
+            }
         }
     }
 }
@@ -1100,12 +1307,16 @@ static void ost_input_event(void *opaque, QEMUChrEvent ev)
     if (ev == CHR_EVENT_OPENED) {
         s->input_open = true;
         s->inlen = 0;
+        s->inover = false;
+        s->clip_mode = 0;                /* until the front-end says */
         fprintf(stderr, "[bstvmsg] game controls connected\n");
         if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
             ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
         }
     } else if (ev == CHR_EVENT_CLOSED) {
         s->input_open = false;
+        s->clip_mode = 0;
+        ost_out_reset(s);
         ost_input_reset(s);
         fprintf(stderr, "[bstvmsg] game controls disconnected\n");
     }
@@ -1312,6 +1523,8 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     s->init_done.notify = bst_vmsg_init_done;
     qemu_add_machine_init_done_notifier(&s->init_done);
 
+    qemu_mutex_init(&s->outq_lock);
+    s->outq = g_string_new(NULL);
     if (qemu_chr_fe_backend_connected(&s->input)) {
         g_vmsg = s;
         qemu_chr_fe_set_handlers(&s->input, ost_input_can_read, ost_input_read,

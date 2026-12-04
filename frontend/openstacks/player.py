@@ -313,6 +313,13 @@ class PlayerPane(QWidget):
             self.controls.gamepad_chosen.connect(self._gamepad_chosen)
             self.controls.engine.routing.connect(lambda _t: self.gamepadChanged.emit())
 
+        # shared clipboard (NOTES 10ae): rides the controls channel, so native display only
+        self.clipboard = None
+        if self.controls is not None:
+            from .clipboard import ClipboardBridge
+            self.clipboard = ClipboardBridge(
+                inst, self.controls.engine.ch, self._clip_active, parent=self)
+
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
         self._vol_pid = 0                 # QEMU process the saved volume was applied to
@@ -375,7 +382,26 @@ class PlayerPane(QWidget):
             self.vnc_thread.start()
         self._emit_status()
 
+    def _clip_active(self) -> bool:
+        """This instance is the one the user is working in: its tab is in front of the active
+        player window, or its screen window is the active one."""
+        from PySide6.QtWidgets import QApplication
+        win = self.screen_window if self.screen_window is not None else self.window()
+        if self.screen_window is None and not self.isVisible():
+            return False                       # a background tab
+        if win.isActiveWindow() or win is QApplication.activeWindow():
+            return True
+        e = self.controls.engine if self.controls is not None else None
+        return bool(e is not None and e.qemu_focus and win.isVisible())   # focus inside the embedded screen
+
+    def apply_clipboard(self) -> None:
+        if self.clipboard is not None:
+            self.clipboard.set_mode(getattr(self.inst, "clipboard", "both"))
+
     def shutdown(self) -> None:
+        if self.clipboard is not None:
+            self.clipboard.stop()
+            self.clipboard = None
         self._mic_closed = True
         self._mic_timer.stop()
         self.camera.stop()               # releases the host camera if it is open
@@ -1413,6 +1439,13 @@ class PlayerWindow(QMainWindow):
             if p.inst.name == inst.name:
                 p.inst.camera, p.inst.camera_device = inst.camera, inst.camera_device
                 p.apply_camera()
+
+    def apply_clipboard(self, inst: Instance) -> None:
+        """Manager-facing: the instance's clipboard sharing setting changed."""
+        for p in self._panes():
+            if p.inst.name == inst.name:
+                p.inst.clipboard = inst.clipboard
+                p.apply_clipboard()
 
     def apply_gamepad(self, inst: Instance) -> None:
         """Manager-facing: the instance's gamepad setting changed."""

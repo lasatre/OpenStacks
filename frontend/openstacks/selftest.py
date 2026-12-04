@@ -918,6 +918,78 @@ def check_gamepad_virtual_sdl() -> None:
         g.close()
 
 
+def check_clipboard_helpers() -> None:
+    """Shared clipboard (NOTES 10ae): guest encoding, cut, lenient decode, loop rules."""
+    import base64
+    from . import clipboard as cb
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    ok(cb.to_guest("hello") == b"hello", "ascii")
+    ok(cb.to_guest("a\0b") == b"ab", "NUL dropped")
+    ok(cb.to_guest("\U0001F600") == b"\xed\xa0\xbd\xed\xb8\x80", "emoji as CESU-8")
+    for t in ("plain", "caf\u00e9 \u4e2d\u6587 \U0001F600\U0001F4A9", "line1\nline2\ttab"):
+        ok(cb.from_guest(cb.to_guest(t)) == t, f"round trip {t!r}")
+    ok(cb.from_guest("\U0001F600".encode()) == "\U0001F600", "4-byte UTF-8 accepted")
+    ok(cb.from_guest(b"a\xc0\x80b") == "ab", "modified NUL dropped")
+    ok(cb.from_guest(b"ab\xed\xa0\xbd") == "ab", "split pair at the end dropped")
+    ok(cb.from_guest(b"ok\xff\xfe!") == "ok\ufffd\ufffd!", "malformed -> U+FFFD")
+    ok(cb.from_guest(b"x\xed\xa0\xbdy") == "x\ufffd\ufffd\ufffdy", "stray surrogate half replaced")
+    pass
+    # the cut: 4000 bytes at most, never inside a character or a surrogate pair
+    for ch, size in (("a", 1), ("\u00e9", 2), ("\u4e2d", 3), ("\U0001F600", 6)):
+        out = cb.to_guest(ch * 5000)
+        ok(len(out) <= 4000, f"cap for {ch!r}")
+        ok(len(out) // size * size == len(out), f"whole characters for {ch!r}")
+        back = cb.from_guest(out)
+        ok(back == ch * len(back) and len(back) > 0, f"cut text valid for {ch!r}")
+    ok(len(cb.to_guest("a" * 4000)) == 4000 and len(cb.to_guest("a" * 4001)) == 4000, "4000 exact")
+    ok(len(cb.to_guest("\u4e2d" * 1334)) == 3999, "CJK stops before the 4001st byte")
+    # UTF-16 limit like QString::left(4000): 2000 emoji = 4000 units = 12000 bytes -> bytes cut first
+    ok(len(cb.to_guest("\U0001F600" * 2000)) == 3996, "emoji: 666 characters")
+    # the channel line for the biggest payload fits QEMU's 8 KiB line buffer
+    line = "clip " + base64.b64encode(cb.to_guest("a" * 9999)).decode()
+    ok(len(line) < 8191, f"clip line {len(line)} bytes")
+    ok([cb.mode_bits(m) for m in cb.MODES] == [3, 1, 2, 0] and cb.mode_bits("bogus") == 3, "mode bits")
+    # rules
+    s = cb.ClipState("both")
+    ok(s.host_text("one", active=True) == b"one", "send when active")
+    ok(s.host_text("one", active=True) is None, "same text not sent twice")
+    ok(s.host_text("two", active=False) is None, "not sent while in the background")
+    ok(s.host_text("two", active=True, changed=False) == b"two", "sent on focus-in")
+    ok(s.guest_text(b"from guest") == "from guest", "guest text accepted")
+    ok(s.host_text("from guest", active=True) is None, "no bounce of guest text (text compare)")
+    ok(s.host_text("x", active=True, owns=True) is None, "owned clipboard change skipped")
+    ok(s.host_text("x", active=True, owns=True, changed=False) == b"x", "focus-in sends even when owned")
+    ok(s.host_text("secret", active=True, excluded=True) is None, "password manager flag")
+    ok(s.host_text("", active=True) is None, "empty not sent")
+    ok(s.guest_text(b"") is None and s.guest_text(b"\xc0\x80") is None, "empty guest text ignored")
+    for mode, to_a, to_h in (("to_android", True, False), ("to_host", False, True), ("off", False, False)):
+        s = cb.ClipState(mode)
+        ok((s.host_text("t", active=True) is not None) == to_a, f"{mode}: host -> Android")
+        ok((s.guest_text(b"g") is not None) == to_h, f"{mode}: Android -> host")
+    # source flags
+    ok(cb.excluded_by_source(['application/x-qt-windows-mime;value="ExcludeClipboardContentFromMonitorProcessing"'],
+                             lambda f: b""), "Windows exclude flag")
+    ok(cb.excluded_by_source(['application/x-qt-windows-mime;value="CanIncludeInClipboardHistory"'],
+                             lambda f: b"\0\0\0\0"), "history flag 0")
+    ok(not cb.excluded_by_source(['application/x-qt-windows-mime;value="CanIncludeInClipboardHistory"'],
+                                 lambda f: b"\1\0\0\0"), "history flag 1 is fine")
+    ok(cb.excluded_by_source(["x-kde-passwordManagerHint"], lambda f: b"secret"), "KDE hint")
+    ok(not cb.excluded_by_source(["text/plain", "text/html"], lambda f: b""), "plain copy")
+    _record(FAIL if bad else PASS, "shared clipboard helpers", "; ".join(bad) if bad else "encoding, cut, decode, rules ok")
+
+
+def check_clipboard_setting() -> None:
+    from .config import Instance
+    i = Instance(name="x")
+    ok = i.clipboard == "both"
+    _record(PASS if ok else FAIL, "clipboard setting default", i.clipboard)
+
+
 def check_hmp_parse() -> None:
     """qom-get replies come back wrapped in the monitor's line-editor echo."""
     from .qemu_engine import hmp_value
@@ -1060,6 +1132,8 @@ def main() -> int:
     check_gamepad_native()
     check_gamepad_virtual_sdl()
     check_hmp_parse()
+    check_clipboard_helpers()
+    check_clipboard_setting()
     check_serial_path_alignment()
     check_adb_presence()
     check_adb_graceful_failures()

@@ -19,7 +19,7 @@ paravirtual devices, and passthrough takes the device away from the host.
 | keyboard / mouse / touch | `bstinput` over bstvmsg (`inpOnReceive` types 0 kbd, 1 IME, 2 touch, 5 multi-touch) | done |
 | gamepad (as a gamepad) | `bstinput` type 3 "gamepad"; gcall 0x401 `SetGamepadState` | done (NOTES 10ac): pads reach Android as `BlueStacks Virtual Gamepad` devices, or drive game controls, per instance setting |
 | files / storage | vboxsf.ko (VirtualBox shared folders); gcall 0x3f5 `ImportFiles` / 0x3f6 `ExportFiles` | shared folder at `/mnt/windows/BstSharedFolder` (vmmdev VBoxSharedFolders service); Import/Export through it, adb as the fallback (NOTES 10ab) |
-| clipboard | gcall 0x3f9 `SetClipboardText` (host -> guest); the guest -> host direction is still to find | none (BACKLOG) |
+| clipboard | gcall 0x3f9 `SetClipboardText` (host -> guest); hcall 18 `SetClipboardText` from ClipboardService (guest -> host) | done (NOTES 10ae, `docs/re/clipboard_spec.md`): `clipboard.py` bridge over the controls channel, per-instance Clipboard setting (default both ways), host text only to the instance in front |
 
 ## Plan, in order of value
 
@@ -104,7 +104,7 @@ text follows.
    instance, off by default, with an in-use indicator as for the microphone.
 
 ### 5. Other input
-- **Clipboard** (BACKLOG): gcall 0x3f9 for host -> guest; find the guest -> host notification.
+- **Clipboard:** done (NOTES 10ae). Text only; images/files and the VNC display mode are in BACKLOG.
 - **IME / text input:** `bstinput` type 1 (IME) exists. Check non-Latin keyboard layouts and
   host IME composition (CJK) on the native display window.
 - **Sensors:** the accelerometer is done (gcall 0x3fc). Gyroscope/orientation is only if a game

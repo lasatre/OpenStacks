@@ -100,6 +100,7 @@ class Engine(QObject):
         self._free = list(range(15, 0, -1))
         self._pos: dict[int, tuple[int, int]] = {}
         self._focused = True
+        self.qemu_focus = False          # QEMU's screen window really reported focus (F lines)
         self.orient = 0                  # guest display rotation (QEMU "O" line)
         self._native_mouse: Optional[int] = None   # guest uinput mouse flag, None = none
         self._lock = False
@@ -489,6 +490,8 @@ class Engine(QObject):
         return int(v) * 100.0 / ABS_MAX
 
     def _on_line(self, line: str) -> None:
+        if line.startswith("C "):            # clipboard text (clipboard.py): not an input event,
+            return                        # and never printed
         if DEBUG:
             print(f"[controls] <- {line}", file=sys.stderr, flush=True)
         p = line.split()
@@ -523,6 +526,7 @@ class Engine(QObject):
                 self.mouse("rel", dx=int(p[1]), dy=int(p[2]))
             elif kind == "F":
                 self._focused = p[1] == "1"
+                self.qemu_focus = self._focused
                 if not self._focused:
                     self.release_all()
                 self._caps = None

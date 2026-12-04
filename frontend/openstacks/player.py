@@ -135,11 +135,14 @@ def _dropped_paths(msg) -> Optional[list[str]]:
 
 
 def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: int = 0,
-                 min_ch: int = 0) -> bool:
+                 min_ch: int = 0, min_cw: int = 0) -> bool:
     """WM_SIZING: adjust the dragged window rect so its client area minus extra_w x extra_h
     (physical px of tabs, side bar, status bar around the Android screen) stays aw:ah. min_ch:
     the smallest height that area can get (the window's minimum size), physical px; a width
-    that would need less becomes height-driven at that height, so the aspect still holds."""
+    that would need less becomes height-driven at that height, so the aspect still holds.
+    min_cw: the smallest width of that area; its height at the guest's aspect counts as a
+    minimum height too, so a portrait screen is never narrower than the window allows (which
+    would pillarbox it)."""
     if msg is None or msg.message != _WM_SIZING or aw <= 0 or ah <= 0:
         return False
     from ctypes import wintypes
@@ -160,6 +163,8 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: in
     u32.MonitorFromWindow.restype = ctypes.c_void_p
     u32.GetMonitorInfoW(ctypes.c_void_p(u32.MonitorFromWindow(hwnd, 2)), ctypes.byref(mi))
     max_ch = (mi.rcWork.bottom - mi.rcWork.top) - fh   # client may not outgrow the desktop
+    if min_cw > 0:
+        min_ch = max(min_ch, round(min_cw * ah / aw))
     capped = edge not in (3, 6) and max_ch > 0 and round(cw * ah / aw) > max_ch
     floor = 0 < max_ch and min_ch > 0 and round((cw if edge not in (3, 6) else ch * aw / ah)
                                                  * ah / aw) < min_ch
@@ -173,11 +178,10 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: in
             r.left = r.right - nw
         else:
             r.right = r.left + nw
-        if edge not in (3, 6):
-            if edge in (4, 5):
-                r.top = r.bottom - (ch + fh)
-            else:
-                r.bottom = r.top + ch + fh
+        if edge in (3, 4, 5):                          # a top edge moves the top, else the bottom
+            r.top = r.bottom - (ch + fh)
+        else:
+            r.bottom = r.top + ch + fh
     else:                                              # sides and corners: height follows
         nh = round(cw * ah / aw) + fh
         if edge in (4, 5):                             # top corners move the top edge
@@ -1080,6 +1084,7 @@ class PlayerWindow(QMainWindow):
         self._snap.timeout.connect(self._snap_aspect)
         self._snap_size = None
         self._own_resize = False
+        self._geo_pane = None
         notifier().clicked.connect(self._bring_to_front)     # an Android notification
         self.statusBar().showMessage("OpenStacks player ready - launch an instance from the manager.")
 
@@ -1455,21 +1460,31 @@ class PlayerWindow(QMainWindow):
         gw, gh = pane._screen_size()
         dpr = self.devicePixelRatioF()
         chrome_h = self.height() - area.height()
+        chrome_w = self.width() - area.width()
         min_h = max(self.minimumSizeHint().height(), self.minimumHeight()) - chrome_h
-        return (gw, gh, round((self.width() - area.width()) * dpr), round(chrome_h * dpr),
-                round(max(0, min_h) * dpr))
+        min_w = max(self.minimumSizeHint().width(), self.minimumWidth()) - chrome_w
+        return (gw, gh, round(chrome_w * dpr), round(chrome_h * dpr),
+                round(max(0, min_h) * dpr), round(max(0, min_w) * dpr))
+
+    def _geo_changed(self) -> None:
+        """Remember whose geometry changed: the tab in front when it did, not when the timer
+        fires (a tab switch inside the 600 ms must not save one instance's size for another)."""
+        pane = self.current_pane()
+        if pane is not None and not self._geo_save.isActive():
+            self._geo_pane = pane
+        self._geo_save.start()
 
     def resizeEvent(self, ev) -> None:
         super().resizeEvent(ev)
         if self.isVisible():
-            self._geo_save.start()
+            self._geo_changed()
             if sys.platform != "win32" and not self._own_resize:
                 self._snap.start()
 
     def moveEvent(self, ev) -> None:
         super().moveEvent(ev)
         if self.isVisible():
-            self._geo_save.start()
+            self._geo_changed()
 
     def _snap_aspect(self) -> None:
         """Linux (no WM_SIZING): after a hand resize settles, bring the other side in line
@@ -1500,8 +1515,9 @@ class PlayerWindow(QMainWindow):
     def _save_geometry(self) -> None:
         from . import winstate
         pane = self.current_pane()
-        if pane is None or pane.screen_window is not None or self.isMinimized() \
-                or not self.isVisible():
+        if pane is None or pane is not self._geo_pane:
+            return                       # the tab changed meanwhile: not this one's size
+        if pane.screen_window is not None or self.isMinimized() or not self.isVisible():
             return
         old = winstate.get(pane.inst.name)
         if self.isMaximized() or self.isFullScreen():
@@ -1519,14 +1535,15 @@ class PlayerWindow(QMainWindow):
         saved; the caller fits the window instead."""
         from PySide6.QtGui import QGuiApplication
         from . import winstate
+        from shiboken6 import isValid
+        if not isValid(pane) or not isValid(self):
+            return True                     # closed while a retry was waiting
         entry = winstate.get(pane.inst.name)
         if entry is None:
             return False
         if pane.screen_window is not None or self.isFullScreen():
             return True
-        if entry["max"] and move:
-            self.showMaximized()
-            return True
+        want_max = bool(entry["max"] and move)
         if self.isMaximized():
             return True
         area = pane.tabs.currentWidget()
@@ -1551,6 +1568,8 @@ class PlayerWindow(QMainWindow):
         self._snap_size = (sw, sh)
         if move or (x, y) != (fg.x(), fg.y()):
             self.move(x, y)
+        if want_max:                        # the normal geometry first: un-maximizing returns to it
+            self.showMaximized()
         return True
 
     def fit_to_screen(self, pane: Optional["PlayerPane"] = None) -> None:

@@ -246,11 +246,24 @@ def convert_frame(frame, tw: int, th: int, angle: int = 0):
     img = frame.toImage()
     if img.isNull():
         raise _NullPicture()
-    if angle % 360:
-        img = img.transformed(QTransform().rotate(angle % 360))
-    x, y, cw, ch = crop_rect(img.width(), img.height(), tw, th)
-    if (x, y, cw, ch) != (0, 0, img.width(), img.height()):
-        img = img.copy(x, y, cw, ch)
+    ang = angle % 360
+    W, H = img.width(), img.height()
+    # crop where the turned picture would be cropped, but on the source (cheaper: only the
+    # kept part is turned), then turn
+    rw, rh = (H, W) if ang in (90, 270) else (W, H)
+    x, y, cw, ch = crop_rect(rw, rh, tw, th)
+    if (x, y, cw, ch) != (0, 0, rw, rh):
+        if ang == 90:
+            sx, sy, sw, sh = y, H - x - cw, ch, cw
+        elif ang == 270:
+            sx, sy, sw, sh = W - y - ch, x, ch, cw
+        elif ang == 180:
+            sx, sy, sw, sh = W - x - cw, H - y - ch, cw, ch
+        else:
+            sx, sy, sw, sh = x, y, cw, ch
+        img = img.copy(sx, sy, sw, sh)
+    if ang:
+        img = img.transformed(QTransform().rotate(ang))
     if (img.width(), img.height()) != (tw, th):
         img = img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
                          Qt.TransformationMode.SmoothTransformation)

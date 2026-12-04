@@ -2281,6 +2281,29 @@ again after a second Rotate. Not verified: Linux (same Python code), Pie64 in VN
   sentence, were complete), `dumpsys input` showed no keys down after the bursts, and 30 rapid
   clicks left no touch down.
 
+### 10ag.9 Keys lost in a fast burst: the PS/2 queue (pre-existing)
+
+**Cause.** The guest's PS/2 keyboard has a 16 byte output queue (`hw/input/ps2.c`
+`PS2_QUEUE_SIZE`); `ps2_queue()` drops silently when it is full. One pass of `gr_input_drain` ran
+every queued event under the BQL, so the vCPU could not read port 0x60 meanwhile: a burst of more
+than 16 key bytes lost its tail (the first run of 10ag.8: "...a laz"), and a lost key-up left the key
+auto-repeating (`g_heldQnum` already thought it released).
+**Measured** (HMP `trace-event ps2_put_keycode on` / `ps2_read_data on`, log backend; 117 characters
+typed back to back with `keybd_event`, `work/evidence/backlog-b/ps2_trace_before_qemu.log`,
+`ps2_getevent_before.txt`, `ps2_before.png`): 351 bytes offered to the queue, 138 read by the guest
+and 138 key events in `getevent`; the text stopped after "...we type mo".
+**Fix** (`gr_render.c`): a key event waits at the head of the FIFO while the keyboard's queue holds
+more than 8 bytes (`object_resolve_path_type("", TYPE_PS2_KBD_DEVICE)`, `queue.count`); the drain
+goes on from a 1 ms timer. Everything behind it waits too, so the order of all event kinds is kept.
+A pass handles at most the events queued when it began, then continues from a new bottom half.
+The image-detection `T` / `I r` lines (they also used one newest-first BH each) go through the same
+FIFO (kind 8). Not covered: `gr_release_all_keys` (focus loss) can still send more than 16 bytes at
+once when many keys are held.
+**Verified** (Android13, Settings search field, a mixed-case 117 character sentence, 450 key bytes
+offered, Shift-heavy): three runs, each after a fresh click on the window: 450 put, 300 read (set 2
+break = 2 bytes put, 1 translated byte read: 150 key presses x 2), all text typed and in order
+(`ps2_after_strip.png`), `dumpsys input`: no key down.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

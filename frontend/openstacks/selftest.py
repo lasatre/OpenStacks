@@ -1706,10 +1706,8 @@ def check_wheel_gestures() -> None:
     # cursor with the leftover, instead of stalling at the edge until the wheel pauses
     ev.clear()
     t = 0.0
-    last_notch = 0.0
     for i in range(40):                       # a fast spin: a notch every 50 ms (480 %)
         g.on_wheel(-120, 0, 50.0, 50.0, t)
-        last_notch = t
         t = run(t, t + 0.05)
     ups_early = [e for e in ev if e[0] == "u"]
     lifted_during = len(ups_early) >= 3        # lifts and restarts while the wheel still turns

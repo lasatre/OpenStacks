@@ -3500,3 +3500,15 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   edges, refused updates leave the store unchanged, clones and three more clones get distinct ports, a listening port is skipped,
   and the dialog (in a child process; Qt on offscreen) caps typing, takes digits only and refuses taken ports.
 - Not verified: the dialog by hand on screen (only offscreen Qt).
+
+### 10ao.3 The status bar follows the selected tab
+
+- **Symptom.** With two instances open the status bar could read "Pie64 ... adb 5555" while the Android13 tab was in front
+  (`full-test/src_diag.png`).
+- **Cause.** Every `PlayerPane` connected `statusChanged` straight to the one shared status bar; a background tab's periodic adb
+  refresh (and its flash messages) overwrote whatever the tab in front had shown, and a tab switch did not redraw it.
+- **Fix** (`player.py`): a pane's status only reaches the bar while that pane is the current tab; `_on_current_tab` shows the new
+  tab's last status text at once.
+- **Verified** (`fix-050/status_check.py`, source app with Pie64 and Android13 open, tab switched every 12 s, bar sampled every
+  2 s for 36 s): the bar always named the tab in front (`item3_status_after.txt`). The failing state of 0.5.0 was not re-run
+  side by side; the cause is read from the code.

@@ -1741,6 +1741,8 @@ class PlayerWindow(QMainWindow):
             self._save_geometry(self._geo_pane)
         self._with_pane("refresh_adb")
         pane = self.current_pane()
+        if pane is not None and pane._status:
+            self.statusBar().showMessage(pane._status)       # this tab's text, at once
         self._show_mic()
         self._show_cam()
         if pane is not None and pane.controls is not None:
@@ -2029,8 +2031,10 @@ class PlayerWindow(QMainWindow):
                 self.tabs.setCurrentIndex(i)
                 return w
         pane = PlayerPane(inst, self.store, self)
+        # only the tab in front writes to the shared status bar (a background tab's refresh
+        # used to overwrite it with its own instance, NOTES 10ao.3)
         pane.statusChanged.connect(
-            lambda text: self.statusBar().showMessage(text))
+            lambda text, p=pane: self.statusBar().showMessage(text) if p is self.current_pane() else None)
         pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
         pane.camChanged.connect(lambda p=pane: self._on_mic_changed(p))
         pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)

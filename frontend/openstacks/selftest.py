@@ -1838,8 +1838,18 @@ def check_guestlink_urls() -> None:
            "http://169.254.169.254/", "http://[fc00::1]/", "http://[fe80::1]/",
            "http://[::ffff:10.0.0.1]/", "http://localhost/", "http://localhost./", "http://a.localhost/",
            "http://intranet/", "http://printer.local/", "http://0x7f.1/", "http://2130706433/",
-           "http://0177.0.0.1/", "http://0.0.0.0/"]
+           "http://0177.0.0.1/", "http://0.0.0.0/",
+           # reviewer PoCs: a trailing dot, CGNAT, other non-global ranges
+           "http://127.0.0.1./", "http://10.0.0.1./", "http://169.254.169.254./",
+           "http://0.0.0.0./", "http://192.168.1.1./", "http://8.8.8.8./", "http://[::1]./",
+           "http://224.0.0.1./", "http://255.255.255.255./", "http://100.64.0.1/",
+           "http://100.127.255.255/", "http://100.64.0.1./", "http://[64:ff9b::7f00:1]/",
+           "http://192.0.2.1/", "http://198.18.0.1/", "http://[100::1]/", "http://[::127.0.0.1]/",
+           "http://[::ffff:0:7f00:1]/", "http://[2002:7f00:1::]/"]
     b_all = [u for u in bad if G.url_check(u)[0] is not None]
+    pub = all(G.url_check(u)[0] is not None for u in
+              ("http://8.8.8.8/", "http://100.63.255.255/", "http://100.128.0.1/",
+               "http://[2607:f8b0::1]/", "https://example.com./"))        # public stay fine
     c = not b_all
     d = (G.url_check("http://localhost:3000/x", allow_private=True)[0] or {}).get("hostport") == "localhost:3000" \
         and G.url_check("http://192.168.1.1/", allow_private=True)[0] is not None \
@@ -1849,9 +1859,10 @@ def check_guestlink_urls() -> None:
     e = host_line == "xn--pple-43d.com" and addr.startswith("https://xn--pple-43d.com/ppp") \
         and addr.endswith("...") and len(addr) < 200
     f = G.decode_h("H 38 -") == (38, None) and G.decode_h("H 38 -x") is None
-    ok = a and b_all == [] and d and e and f
+    ok = a and b_all == [] and d and e and f and pub
     _record(PASS if ok else FAIL, "guestlink: URL display, punycode, spoofing/private refusals",
-            f"hosts={a} accepted-but-bad={b_all} user-local={d} display={e} truncated-marker={f}")
+            f"hosts={a} accepted-but-bad={b_all} user-local={d} display={e} truncated-marker={f} "
+            f"public-ok={pub}")
 
 
 def check_guestlink_ratelimit() -> None:
@@ -1923,16 +1934,42 @@ def check_guestlink_ratelimit() -> None:
         gl._on_open_url(req("https://example.net/"))
         never_ok = len(asks) == 2
         inst.guest_links = "ask"
+        # three back-to-back launches, QEMU refuses the middle one: only that one fails, the
+        # guest's answers then belong to #1 and #3 in order (reviewer PoC failall_poc.py)
         got = []
-        gl._expect(G.HC_LAUNCH_DONE, lambda st, s: got.append(st), 30)
-        gl._on_line("E 1011")                                 # QEMU refused / dropped 0x3f3
-        res = []
-        gl._installs["a" * 32] = lambda st, e, p: res.append(st)
-        gl._on_line("H 38 -")                                 # reply too long to forward
+        ch.out.clear()
+        for k in range(3):
+            gl.launch(f"com.a.app{k}", "com.a.Main", lambda st, k=k: got.append((k, st)))
+        tags = [l.split(" ")[2][1:] for l in ch.out]
+        gl._on_line(f"E 1011 {tags[1]}")
+        gl._on_line("E 1011 " + "f" * 16)                     # an unknown tag: nothing happens
+        gl._on_line("E 1011")                                 # no tag: nothing happens
+        after_e = list(got)
+        gl._on_line("H 40 " + b64.b64encode(struct.pack("<I", 7)).decode())
+        gl._on_line("H 40 " + b64.b64encode(struct.pack("<I", 0)).decode())
+        lines_ok = all(l.startswith("gm 1011 x") for l in ch.out)
+        fail_ok = after_e == [(1, None)] and got == [(1, None), (0, 7), (2, 0)] and lines_ok
+        # installs: E fails exactly the tagged one (NOT_SENT: safe to remove its staging folder),
+        # the other is untouched and still gets its own answer; "H 38 -" with two waiting fails
+        # neither, with one waiting fails it
+        res = {}
+        ids = ["a" * 32, "b" * 32]
+        for i in ids:
+            gl._installs[i] = lambda st, e, p, i=i: res.__setitem__(i, (st, e))
+        gl._on_line(f"E 1007 {ids[0]}")
+        e_ok = res == {ids[0]: (None, G.NOT_SENT)} and ids[1] in gl._installs
+        gl._installs["c" * 32] = lambda st, e, p: res.__setitem__("c", (st, e))
+        gl._on_line("H 38 -")
+        long2 = "c" not in res and ids[1] in gl._installs        # two waiting: left alone
+        del gl._installs["c" * 32]
+        gl._on_line("H 38 -")
+        long1 = res.get(ids[1], (0,))[0] is None and ids[1] not in gl._installs
         agent = []
-        gl._agent["b" * 32] = lambda d: agent.append(d)
-        gl._on_line("E 1049")
-        fail_ok = got == [None] and res == [None] and agent == [None]
+        gl._agent["d" * 32] = lambda d: agent.append(d)
+        gl._agent["e" * 32] = lambda d: agent.append(("e", d))
+        gl._on_line("E 1049 " + "d" * 32)
+        agent_ok = agent == [None] and ("e" * 32) in gl._agent
+        fail_ok = fail_ok and e_ok and long2 and long1 and agent_ok
         gl.stop()
     finally:
         G.time.monotonic = real
@@ -1944,12 +1981,28 @@ def check_guestlink_ratelimit() -> None:
         for i in range(500):
             activity.append("flood", f"line {i}")
         capped = len(written) == activity.LIMIT
-        activity._win["flood"][0] -= activity.WINDOW_S + 1
+        for _ in range(500):                                   # a guest flood has its own bucket
+            activity.append("mix", "guest line", guest=True)
+        activity.append("mix", "user line")                    # the user's lines still get through
+        capped = capped and written[-1] == "user line"
+        key = ("flood", False)
+        activity._win[key][0] -= activity.WINDOW_S + 1
         activity.append("flood", "later")
         capped = capped and written[-2].startswith("(440 more") and written[-1] == "later"
+        # nothing follows a flood: the dropped count is still reported when the window ends
+        for _ in range(activity.LIMIT + 5):
+            activity.append("tail", "x")
+        w = activity._win[("tail", False)]
+        w[3].cancel()
+        activity._report(("tail", False))
+        capped = capped and written[-1].startswith("(5 more lines")
     finally:
         activity.append_raw = old
-        activity._win.pop("flood", None)
+        for k in list(activity._win):
+            t = activity._win[k][3]
+            if t is not None:
+                t.cancel()
+        activity._win.clear()
     ok = refused_ok and valid_ok and open_ok and never_ok and fail_ok and capped
     _record(PASS if ok else FAIL, "guestlink: rate limits, one box at a time, Never, fail-fast",
             f"refused={refused_ok} valid={valid_ok} open={open_ok} never={never_ok} "

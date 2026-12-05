@@ -363,7 +363,8 @@ class PlayerPane(QWidget):
         self.guestlink = None
         if ch is not None:
             from .guestlink import GuestLink
-            self.guestlink = GuestLink(inst, ch, parent=self, flash=self.flash,
+            self.guestlink = GuestLink(inst, ch, parent=self,
+                                       flash=lambda t: self.flash(t, guest=True),
                                        widget=lambda: self.window(),
                                        on_block=self._save_guest_links)
 
@@ -953,7 +954,12 @@ class PlayerPane(QWidget):
             t0 = time.time()
 
             def result(st, err, pkg) -> None:
-                transfer.rmtree(hdir)
+                from .guestlink import NOT_SENT
+                # With no answer (timeout, a reply too long to read) the guest may still be
+                # reading the APK: leave the folder to the stale-staging sweep. Removed when the
+                # guest answered, or when QEMU never sent the request.
+                if st is not None or err == NOT_SENT:
+                    transfer.rmtree(hdir)
                 if st == 0:        # the agent writes the icon just after it answers
                     for ms in (0, 1500, 6000):
                         QTimer.singleShot(ms, lambda: transfer.remove_install_icon(share, pkg, t0))
@@ -1256,12 +1262,14 @@ class PlayerPane(QWidget):
         what = " - ".join(p for p in (str(n.get("appName") or n.get("packageName") or "?"),
                                       body.replace("\n", ": ")) if p)
         activity.append(self.inst.name, f"notification: {what}"
-                        + ("" if shown else " (repeat, not shown again)"))
+                        + ("" if shown else " (repeat, not shown again)"), guest=True)
 
-    def flash(self, text: str) -> None:
+    def flash(self, text: str, guest: bool = False) -> None:
+        """Status bar + activity log. guest=True: caused by something in Android (a link an app
+        asked for...): rate-limited apart from what the user did."""
         self.statusChanged.emit(text)
         from . import activity
-        activity.append(self.inst.name, text)
+        activity.append(self.inst.name, text, guest=guest)
         QTimer.singleShot(4000, self._emit_status)   # fade back to standard text
 
 

@@ -108,15 +108,29 @@ def _bad_char(ch: str) -> bool:
     return unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp", "Cn", "Co", "Cs")
 
 
+_NAT64_PREFIX = int(ipaddress.IPv6Address("64:ff9b::")) >> 32
+_SIIT_PREFIX = int(ipaddress.IPv6Address("::ffff:0:0:0")) >> 32
+
+
 def _private_ip(host: str) -> bool:
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
-                or ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False))
+    if isinstance(ip, ipaddress.IPv6Address):
+        n = int(ip)
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif (n >> 32) == _NAT64_PREFIX:                   # 64:ff9b::/96 (NAT64): the IPv4 inside
+            return _private_ip(str(ipaddress.IPv4Address(n & 0xffffffff)))
+        elif (n >> 32) in (0, _SIIT_PREFIX):             # ::a.b.c.d and ::ffff:0:a.b.c.d: the IPv4 inside
+            return _private_ip(str(ipaddress.IPv4Address(n & 0xffffffff)))
+        elif (n >> 112) == 0x2002:                         # 2002::/16 (6to4): the IPv4 in bits 16..48
+            return _private_ip(str(ipaddress.IPv4Address((n >> 80) & 0xffffffff)))
+    # not globally routable: loopback, private, link-local, shared 100.64/10 (CGNAT), unspecified,
+    # multicast, documentation and reserved ranges, site-local
+    return bool(not ip.is_global or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+                or ip.is_multicast or getattr(ip, "is_site_local", False))
 
 
 def url_check(url: str, allow_private: bool = False) -> tuple[Optional[dict], str]:
@@ -169,8 +183,8 @@ def url_check(url: str, allow_private: bool = False) -> tuple[Optional[dict], st
         if not re.match(r"^[a-z0-9_.-]+$", host):
             return None, "bad character in the host"
     if not allow_private:
-        bare = host.rstrip(".")
-        if _private_ip(host):
+        bare = host.rstrip(".")          # a trailing dot is the same host: judge it without
+        if _private_ip(bare):
             return None, "a local or private network address"
         if not v6:
             numericish = re.match(r"^[0-9a-fx.]+$", bare) and re.search(r"[0-9]", bare) and \
@@ -180,6 +194,8 @@ def url_check(url: str, allow_private: bool = False) -> tuple[Optional[dict], st
                 is_ip = True
             except ValueError:
                 is_ip = False
+            if is_ip and host.endswith("."):
+                return None, "an IP address with a trailing dot"
             if numericish and not is_ip and re.match(r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$", bare):
                 return None, "a numeric host that is not a plain IP address"
             if not is_ip and ("." not in bare or bare == "localhost"
@@ -213,6 +229,8 @@ PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 ACT_RE = re.compile(r"^[A-Za-z0-9_.$]{1,300}$")
 LOCALE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z]{4})?-[A-Za-z]{2}$")
 ATTEMPT_RE = re.compile(r"^[0-9a-f]{32}$")
+TAG_RE = re.compile(r"^[0-9a-f]{1,32}$")
+NOT_SENT = "not sent"          # install callback error text: QEMU refused it before the guest saw it
 # gcall opcodes (gcal spec 2)
 OP_SET_LOCALE = 0x3ea
 OP_INSTALL_APK = 0x3ef
@@ -356,20 +374,18 @@ class GuestLink(QObject):
                  OP_AGENT_IMPORT: HC_AGENT_DONE, OP_AGENT_EXPORT: HC_AGENT_DONE}
 
     def _on_line(self, line: str) -> None:
-        if line.startswith("E ") and line[2:].isdigit():
-            hid = self._OP_REPLY.get(int(line[2:]))
-            if hid is not None:
-                self._fail_pending(hid)
+        if line.startswith("E "):
+            p = line.split(" ")
+            if len(p) == 3 and p[1].isdigit():          # "E <op> <tag>": exactly that request
+                self._fail_tag(int(p[1]), p[2])
             return
         if not line.startswith("H "):
             return
         d = decode_h(line)
         if d is None:
             return
-        if d[1] is None:                 # too long to forward: nobody can use it, fail fast
-            if d[0] in (HC_INSTALL_DONE, HC_AGENT_DONE, HC_LOCALE_DONE, HC_LAUNCH_DONE,
-                        HC_STOP_DONE):
-                self._fail_pending(d[0])
+        if d[1] is None:                 # too long to forward: whose answer it is cannot be told
+            self._fail_if_alone(d[0])
             return
         fn = self._handlers.get(d[0])
         if fn is not None:
@@ -441,40 +457,71 @@ class GuestLink(QObject):
         self._flash("links from Android are blocked for this instance "
                     "(Settings > Links from Android)")
 
+    def _fail_tag(self, op: int, tag: str) -> None:
+        """QEMU refused or dropped the request tagged `tag` (before the guest saw it): fail exactly
+        that one, nothing else."""
+        hid = self._OP_REPLY.get(op)
+        if hid is None or not TAG_RE.match(tag):
+            return
+        for entry in list(self._waiting.get(hid, [])):
+            if entry[1] == tag:
+                self._waiting[hid].remove(entry)
+                entry[0](None, [])
+                return
+        cb = self._installs.pop(tag, None)
+        if cb is not None:
+            cb(None, NOT_SENT, "")
+            return
+        cb = self._agent.pop(tag, None)
+        if cb is not None:
+            cb(None)
+
+    def _fail_if_alone(self, hid: int) -> None:
+        """An answer for hcall `hid` was too long to forward. With one request of that kind waiting
+        it is that one's (fail it now); with several it is not known whose it is, so they are left
+        to their timeouts (failing all of them would give a later answer to the wrong one)."""
+        n = len(self._waiting.get(hid, []))
+        if hid == HC_INSTALL_DONE:
+            n += len(self._installs)
+        if hid == HC_AGENT_DONE:
+            n += len(self._agent)
+        if n == 1:
+            self._fail_pending(hid)
+
     def _fail_pending(self, hid: int) -> None:
-        """A request that cannot be answered (QEMU refused or dropped it, or the answer was too
-        long to forward): fail what waits for hcall `hid` now instead of at its timeout."""
+        """Fail everything that waits for hcall `hid`, now instead of at its timeout."""
         for entry in list(self._waiting.get(hid, [])):
             self._waiting[hid].remove(entry)
             entry[0](None, [])
         if hid == HC_INSTALL_DONE:
             for k in list(self._installs):
-                self._installs.pop(k)(None, "no answer from the guest", "")
+                self._installs.pop(k)(None, "the answer was too long to read", "")
         if hid == HC_AGENT_DONE:
             for k in list(self._agent):
                 self._agent.pop(k)(None)
 
     # -- host -> guest commands (gcal spec 3) --------------------------------------------
-    def send_gm(self, op: int, *toks: str) -> bool:
+    def send_gm(self, op: int, *toks: str, tag: str = "") -> bool:
         """One typed gcall through QEMU's `gm` line; False when the channel is closed or the
         message does not fit. QEMU validates it again."""
         if not self.ch.is_open:
             return False
         try:
-            line = gm_line(op, *toks)
+            line = gm_line(op, *((["x" + tag] if tag else []) + list(toks)))
         except ValueError:
             return False
         self.ch.send(line)
         self.ch.flush()
         return True
 
-    def _expect(self, hid: int, cb: Optional[Callable], timeout_s: float = 30.0) -> None:
+    def _expect(self, hid: int, cb: Optional[Callable], timeout_s: float = 30.0,
+                tag: str = "") -> None:
         """Call `cb(status, strings)` for the next completion hcall `hid` (the guest answers
         these in order for one kind), or `cb(None, [])` after `timeout_s` without one."""
         if cb is None:
             return
         q = self._waiting.setdefault(hid, [])
-        entry = [cb]
+        entry = [cb, tag]
         q.append(entry)
 
         def expire() -> None:
@@ -501,26 +548,29 @@ class GuestLink(QObject):
         """gcall 0x3f3 LaunchActivity (reply hcall 40: status 0 = ok)."""
         if not (PKG_RE.match(pkg) and len(pkg) <= 200 and ACT_RE.match(activity)):
             return False
-        if not self.send_gm(OP_LAUNCH_ACTIVITY, s_tok(pkg), s_tok(activity), s_tok("")):
+        tag = uuid.uuid4().hex[:16]
+        if not self.send_gm(OP_LAUNCH_ACTIVITY, s_tok(pkg), s_tok(activity), s_tok(""), tag=tag):
             return False
-        self._expect(HC_LAUNCH_DONE, lambda st, _s: cb and cb(st), 30.0)
+        self._expect(HC_LAUNCH_DONE, lambda st, _s: cb and cb(st), 30.0, tag)
         return True
 
     def stop_app(self, pkg: str, cb: Optional[Callable] = None) -> bool:
         """gcall 0x409 StopApp = force-stop (reply hcall 49)."""
         if not (PKG_RE.match(pkg) and len(pkg) <= 200):
             return False
-        if not self.send_gm(OP_STOP_APP, s_tok(pkg)):
+        tag = uuid.uuid4().hex[:16]
+        if not self.send_gm(OP_STOP_APP, s_tok(pkg), tag=tag):
             return False
-        self._expect(HC_STOP_DONE, lambda st, _s: cb and cb(st), 30.0)
+        self._expect(HC_STOP_DONE, lambda st, _s: cb and cb(st), 30.0, tag)
         return True
 
     def set_locale(self, tag: str, cb: Optional[Callable] = None) -> bool:
         """gcall 0x3ea SetLocale (reply hcall 35: status 0 = changed)."""
         t = normalize_locale(tag)
-        if not t or not self.send_gm(OP_SET_LOCALE, s_tok(t)):
+        tag = uuid.uuid4().hex[:16]
+        if not t or not self.send_gm(OP_SET_LOCALE, s_tok(t), tag=tag):
             return False
-        self._expect(HC_LOCALE_DONE, lambda st, _s: cb and cb(st), 30.0)
+        self._expect(HC_LOCALE_DONE, lambda st, _s: cb and cb(st), 30.0, tag)
         return True
 
     def install_apk(self, rel_name: str, cb: Callable, timeout_s: float = 600.0) -> bool:
@@ -528,14 +578,16 @@ class GuestLink(QObject):
         `[i status][s apk][s error][s attemptId][s package]`, matched by the attempt id; `cb(status,
         error, package)` runs once, with status None when nothing came back in `timeout_s`."""
         attempt = uuid.uuid4().hex
-        if not self.send_gm(OP_INSTALL_APK, s_tok(rel_name), s_tok(attempt), s_tok("openstacks")):
+        self._installs[attempt] = cb               # registered first: an "E" can come back at once
+        if not self.send_gm(OP_INSTALL_APK, s_tok(rel_name), s_tok(attempt), s_tok("openstacks"),
+                            tag=attempt):
+            self._installs.pop(attempt, None)
             return False
-        self._installs[attempt] = cb
 
         def expire() -> None:
             c = self._installs.pop(attempt, None)
             if c is not None:
-                c(None, "no answer from the guest", "")
+                c(None, "no answer from the guest", "")        # the guest may still be using the file
         QTimer.singleShot(int(timeout_s * 1000), self, expire)
         return True
 
@@ -555,9 +607,10 @@ class GuestLink(QObject):
         dict or None)` runs once (None: no answer, or an answer that is not the expected JSON)."""
         if op not in (OP_AGENT_IMPORT, OP_AGENT_EXPORT) or not ATTEMPT_RE.match(request_id):
             return False
-        if not self.send_gm(op, s_tok(request_id), s_tok(json_text)):
-            return False
         self._agent[request_id] = cb
+        if not self.send_gm(op, s_tok(request_id), s_tok(json_text), tag=request_id):
+            self._agent.pop(request_id, None)
+            return False
 
         def expire() -> None:
             c = self._agent.pop(request_id, None)

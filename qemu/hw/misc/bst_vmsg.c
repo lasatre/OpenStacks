@@ -349,12 +349,25 @@ static bool bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
         /* full: drop the oldest call of a kind that is a state or a stream (mouse, accelerometer,
          * rotation, time sync, pointer flags). Never the clipboard text (the front-end believes
          * the guest has it) and never a request with a completion (install, launch, locale,
-         * agent...): when only those are queued the new one is refused instead. */
+         * agent...): when only those are queued the new one is refused instead. The same
+         * holds the other way round: a state call (rotation, mouse button, accelerometer) can be
+         * refused while the queue is full of requests, and when nothing but button calls is
+         * queued the oldest one goes, which can drop a mouse press or release (pre-existing). */
         unsigned d = s->gq_h;
-        while (d != s->gq_t && !ost_g_op_allowed(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]))) {
+        /* motion first (accelerometer values, mouse moves: the next one replaces them anyway),
+         * so a queued button press/release or rotation survives; then any other state call */
+        while (d != s->gq_t &&
+               !(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3fc ||
+                 gcal_is_move(s->gq[d % VMSG_GCAL_SLOTS], s->gq_len[d % VMSG_GCAL_SLOTS]))) {
             d++;
         }
-        if (d == s->gq_t || ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
+        if (d == s->gq_t) {
+            d = s->gq_h;
+            while (d != s->gq_t && !ost_g_op_allowed(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]))) {
+                d++;
+            }
+        }
+        if (d == s->gq_t) {
             return false;
         }
         for (unsigned k = d - s->gq_h; k > 0; k--, d--) {   /* wrap-safe count */
@@ -396,8 +409,7 @@ static bool bst_vmsg_gcal_queue_clip(BstVmsgState *s, const uint8_t *txt, size_t
     stl_le_p(m + 8, (uint32_t)(len + 1));
     memcpy(m + 12, txt, len);
     m[12 + len] = 0;
-    bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(13 + len));
-    return true;
+    return bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(13 + len));
 }
 
 /* complete the parked gcal request if there is a call to send and the IRQ slot is free
@@ -1428,17 +1440,20 @@ static void ost_gcal_typed(BstVmsgState *s, char *a)
 {
     uint8_t m[OST_GCAL_MAX];
     uint32_t len = 0;
-    const char *why = ost_gcal_build(a, s->gcal_max, m, &len);
+    char tag[OST_GCAL_TAG_MAX];
+    const char *why = ost_gcal_build(a, s->gcal_max, m, &len, tag);
     uint32_t op = (uint32_t)strtoul(a, NULL, 10);
 
     if (why) {
         fprintf(stderr, "[bstvmsg] gm refused: %s\n", why);
-        ost_input_printf("E %u", op);
+        if (strcmp(why, "bad opcode")) {        /* only an opcode that parsed cleanly is answered */
+            ost_input_printf(tag[0] ? "E %u %s" : "E %u", op, tag);
+        }
         return;
     }
     if (!bst_vmsg_gcal_queue_msg(s, m, len)) {
         fprintf(stderr, "[bstvmsg] gm op=0x%x dropped: the call queue is full\n", op);
-        ost_input_printf("E %u", op);
+        ost_input_printf(tag[0] ? "E %u %s" : "E %u", op, tag);
         return;
     }
     bst_vmsg_gcal_kick(s);

@@ -2513,6 +2513,40 @@ install through the share, launch and agent import (`imported 1 of 1 ... via gue
 work. Not checked live: the `E <op>` / `H <id> -` paths against a real guest (selftest only), the
 Settings dialog by eye.
 
+### 10ah.6 Second review round (trailing dot, request tags, activity buckets)
+
+* **Hosts** (`url_check`): the address check ran on the host *with* its trailing dot, so
+  `http://127.0.0.1./`, `10.0.0.1.`, `169.254.169.254.` and `0.0.0.0.` passed. It now judges the bare
+  host, refuses a trailing dot on an IP address, and uses "not globally routable" instead of a list of
+  ranges (so 100.64/10 CGNAT, documentation, benchmarking and reserved ranges are out too); the IPv4
+  inside `::a.b.c.d`, `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses is
+  judged as well. The reviewer's PoC lists and these cases are in `check_guestlink_urls`. **Not
+  caught**: a DNS name that resolves to a local address (`localtest.me`, `127.0.0.1.nip.io`) cannot
+  be seen without resolving it (and resolving would be racy anyway); the box shows the name, in
+  punycode, and the user decides.
+* **Requests are matched by tag.** `E <op>` / `H <id> -` used to fail every waiting request of a
+  kind, which shifted the in-order answers (launch #3 got #1's reply) and removed the staged APK of
+  a sibling install the guest was still using. Now every request with a completion carries a tag
+  (`gm <op> x<hex> ...`; the tag is not part of the message, `ost_gcal_typed.h`), QEMU answers a
+  refusal or a queue drop with `E <op> <tag>` (not for an opcode that did not parse: `gm 1011x`),
+  and the front-end fails exactly that request. `H <id> -` (a reply too long to forward) fails the
+  waiter only when it is the only one of its kind; otherwise they are left to their timeouts. A
+  timeout or an unreadable answer no longer removes the install staging folder (the guest may still
+  read the APK; the stale-staging sweep takes it later); an answer, or a request QEMU never sent
+  (`NOT_SENT`), does.
+* **Queue**: `bst_vmsg_gcal_queue_clip` returns the queue's result (the "clipboard to guest" line was
+  printed even for a refused entry); the dead `== 0x3f9` check is gone. When the queue is full of
+  requests a state call (rotation, mouse button, accelerometer) can be refused; eviction now prefers
+  motion (accelerometer values, mouse moves) over anything else, and when only button calls are
+  queued the oldest goes, which can drop a mouse press or release (as before).
+* **Activity log**: a lock around the rate-limit state, the dropped-line count is written when the
+  window ends (a timer), and lines caused by the guest (`flash(..., guest=True)`: refused links,
+  notifications) have their own bucket so they cannot hide the user's installs, imports and exports.
+
+**Verified**: gcal_typed_test (52), selftest including the reviewer's PoCs (`check_guestlink_urls`,
+`check_guestlink_ratelimit` with three launches and one refused, two installs, two agent requests),
+and live on Android13: install through the share completed, and three launches sent back to back (an app, Chrome, a package that does not exist) each got their own result in order (0, 0, -1). Not checked live: the `E <op> <tag>` path against a real refusal (selftest only).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

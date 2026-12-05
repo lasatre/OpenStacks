@@ -6,6 +6,7 @@
 #include "../hw/misc/ost_gcal_typed.h"
 
 static int fails, total;
+static char g_tag[OST_GCAL_TAG_MAX];
 
 static void check(bool ok, const char *what)
 {
@@ -19,7 +20,7 @@ static void check(bool ok, const char *what)
 static const char *build(const char *line, uint32_t max, uint8_t *m, uint32_t *len)
 {
     *len = 0;
-    return ost_gcal_build(line, max, m, len);
+    return ost_gcal_build(line, max, m, len, g_tag);
 }
 
 int main(void)
@@ -135,6 +136,28 @@ int main(void)
           !ost_g_op_allowed(0x3fa) && !ost_g_op_allowed(0x402) && !ost_g_op_allowed(0) &&
           !ost_g_op_allowed(0x419), "g: everything else refused");
     check(!ost_gm_op_allowed(0x3ed) && !ost_gm_op_allowed(0x3fe), "gm: no integer opcodes");
+
+    /* request tags: not part of the message, read before anything can fail */
+    check(!build("1011 xab12 sYQ==", 0x41b, m, &len) && !strcmp(g_tag, "ab12") && len == 8 + 6,
+          "tag is captured and not encoded");
+    check(build("1011 xab12 sYQ== !", 0x41b, m, &len) != NULL && !strcmp(g_tag, "ab12"),
+          "tag survives a later error");
+    check(build("1011 xAB sYQ==", 0x41b, m, &len) != NULL, "tag: upper case refused");
+    check(build("1011 x sYQ==", 0x41b, m, &len) != NULL, "tag: empty refused");
+    check(build("1011 xab xcd sYQ==", 0x41b, m, &len) != NULL, "tag: twice refused");
+    memset(big, 'a', 33);
+    big[33] = 0;
+    {
+        static char l2[8300];
+        snprintf(l2, sizeof(l2), "1011 x%s", big);
+        check(build(l2, 0x41b, m, &len) != NULL, "tag: 33 characters refused");
+        snprintf(l2, sizeof(l2), "1011 x%.32s", big);
+        check(!build(l2, 0x41b, m, &len) && strlen(g_tag) == 32, "tag: 32 characters fit");
+    }
+    check(build("1011x xab", 0x41b, m, &len) != NULL && !strcmp(build("1011x", 0x41b, m, &len), "bad opcode"),
+          "opcode with junk: \"bad opcode\" (no E is sent for it)");
+    check(!strcmp(build("1000 xab12", 0x41b, m, &len), "opcode not allowed") && !strcmp(g_tag, ""),
+          "a refused opcode leaves the tag unread");
 
     printf("summary: %d passed, %d failed\n", total - fails, fails);
     return fails ? 1 : 0;

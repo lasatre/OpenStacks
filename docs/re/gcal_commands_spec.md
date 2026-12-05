@@ -175,8 +175,9 @@ list (0x3ed, 0x3f8, 0x3fc/`a`, 0x3fd, 0x3fe, 0x40a; the ones the controls engine
 Then `bst_vmsg_gcal_queue_msg` + `bst_vmsg_gcal_kick`. Coalescing: 0x3ed and 0x3fe join the "latest
 replaces queued" set. When the 32-entry queue is full only a state/stream call (the `g` list) is
 dropped; a request that has a completion (install, launch, locale, agent, ...) is never dropped: the
-new one is refused instead. A refused or dropped `gm` makes QEMU send `E <op>` so the front-end fails
-what waits for that op's completion. Log op and total only (never strings: URLs/text can be private).
+new one is refused instead. A request carries a tag token (`x<1..32 hex>`, first on the line, not part
+of the message); a refused or dropped `gm` makes QEMU send `E <op> <tag>` (only when the opcode parsed
+cleanly) and the front-end fails exactly that request. Log op and total only (never strings: URLs/text can be private).
 
 ### 4.2 Completion hcalls back to the front-end
 Answer 35, 38, 39, 40, 42, 49, 54, 62 (code 10), 69, 70, 71 with u32 0 at out+0 (hcalls spec 4.1) and

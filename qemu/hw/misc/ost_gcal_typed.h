@@ -3,6 +3,10 @@
  * qemu/tests/gcal_typed_test.c can build and run it (docs/re/gcal_commands_spec.md 4.1).
  *
  *   gm <op> <tok>...    tok = i<u32 decimal> | q<u64 decimal> | s<base64 of the bytes, no NUL>
+ *                           | x<tag: 1..32 of [0-9a-f], not part of the message>
+ *
+ * The tag names the request: a refused or dropped one is answered "E <op> <tag>", so the
+ * front-end fails exactly that request (put it first: it is read before anything can fail).
  *
  * A string goes out as {u32 len + 1, bytes, NUL}. The whole line is refused on anything odd:
  * an opcode that is not on the allow list or above the image's range, a malformed token (an
@@ -20,6 +24,7 @@
 #include <stdlib.h>
 
 #define OST_GCAL_MAX 0x1000u
+#define OST_GCAL_TAG_MAX 33         /* tag characters + NUL */
 
 static inline void ost_put32(uint8_t *p, uint32_t v)
 {
@@ -99,12 +104,13 @@ static inline long ost_b64_decode(const char *s, size_t n, uint8_t *out, size_t 
 /* Build the message for the arguments after "gm " into m[OST_GCAL_MAX]. Returns NULL and sets
  * *len_out, or the reason it was refused. */
 static inline const char *ost_gcal_build(const char *a, uint32_t gcal_max, uint8_t *m,
-                                         uint32_t *len_out)
+                                         uint32_t *len_out, char *tag)
 {
     uint32_t len = 8;
     char *end;
     unsigned long op;
 
+    tag[0] = 0;
     if (*a < '0' || *a > '9') {
         return "bad opcode";
     }
@@ -156,6 +162,19 @@ static inline const char *ost_gcal_build(const char *a, uint32_t gcal_max, uint8
                 ost_put64(m + len, (uint64_t)v);
                 len += 8;
             }
+        } else if (kind == 'x') {
+            size_t n = (size_t)(te - t);
+
+            if (tag[0] || n < 1 || n >= OST_GCAL_TAG_MAX) {
+                return "bad tag";
+            }
+            for (size_t i = 0; i < n; i++) {
+                if (!((t[i] >= '0' && t[i] <= '9') || (t[i] >= 'a' && t[i] <= 'f'))) {
+                    return "bad tag";
+                }
+            }
+            memcpy(tag, t, n);
+            tag[n] = 0;
         } else if (kind == 's') {
             long n;
             if (len + 5 > OST_GCAL_MAX) {

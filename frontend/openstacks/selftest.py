@@ -182,6 +182,9 @@ def check_irq_slots(store: Store | None = None) -> None:
             name = argv[i + 1].split(",")[0]
             m = re.search(r",addr=(0x[0-9a-fA-F]+)", argv[i + 1])
             seen[name] = int(m.group(1), 16) if m else -1
+    if "bstaudio" not in seen:           # this QEMU build lacks the OpenStacks devices
+        _record(SKIP, "irq slots", "QEMU build without the bst devices")
+        return
     unpinned = [n for n, s in seen.items() if s < 0]
     link = {n: (s - 1) & 3 for n, s in seen.items() if s >= 0}
     others = {n: v for n, v in link.items() if n not in ("bstaudio", "hvmem")}
@@ -2405,10 +2408,17 @@ def check_gamepad_rumble() -> None:
         g.rumble(0)                                   # Vibrator.cancel(): stop at once
         cancel = list(vp.rumbles)
         vp.rumbles.clear()
+        # the 5 s cap: asked for 10^9 ms, SDL gets 5000 (a request that long is still running
+        # after 0.35 s, so no stop is recorded), and the clamp itself
+        vp.rumbles.clear()
         g.rumble(10 ** 9)
-        longcut = g.sdl.SDL_JoystickGetPlayerIndex is not None and RUMBLE_MAX_MS == 5000
+        time.sleep(0.35)
+        g.pump()
+        capped = (Gamepads.clamp_ms(10 ** 9) == RUMBLE_MAX_MS == 5000 and Gamepads.clamp_ms(-5) == 0
+                  and Gamepads.clamp_ms(7) == 7 and vp.rumbles == [(0xFFFF, 0xFFFF)])
         ok = (first >= 1 and got == [(0xFFFF, 0xFFFF)] and expired == [(0xFFFF, 0xFFFF), (0, 0)]
-              and cancel[-1] == (0, 0) and cancel[0] == (0xFFFF, 0xFFFF) and longcut)
+              and len(cancel) >= 2 and cancel[-1] == (0, 0) and cancel[0] == (0xFFFF, 0xFFFF)
+              and capped)
         g.rumble(0)
         _record(PASS if ok and ok_fmt and ok_flag else FAIL,
                 "gamepad rumble: Vibrator payload, props switch, SDL rumble on the virtual pad",
@@ -2448,6 +2458,7 @@ def check_qemucopy() -> None:
         manifest = qc.build_manifest(src)
         (src / qc.MANIFEST).write_text(manifest, encoding="utf-8")
         cache = d / "cache"
+        old_env = os.environ.get("OPENSTACKS_CACHE")
         os.environ["OPENSTACKS_CACHE"] = str(cache)
         try:
             qc._result.clear()
@@ -2553,8 +2564,67 @@ def check_qemucopy() -> None:
                 ok(False, "manifest path with ..")
             except ValueError:
                 pass
+            # the rename collision: another process finishes the same copy first -> its copy is
+            # used, ours discarded
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            real_copy = qc._copy_verified
+
+            def racing(src_dir, dst_dir, entries):
+                why = real_copy(src_dir, dst_dir, entries)
+                final = cache / f"qemu-9.9.9-{qc.build_id(manifest)}"
+                shutil.copytree(dst_dir, final)          # "the other process" got there first
+                (final / qc.MANIFEST).write_text(manifest, encoding="utf-8")
+                (final / qc.DONE).write_text("9.9.9" + chr(10))
+                return why
+            qc._copy_verified = racing
+            try:
+                e7 = qc.ensure(exe, "9.9.9")
+            finally:
+                qc._copy_verified = real_copy
+            ok(e7.parent.name.startswith("qemu-9.9.9-") and e7.exists()
+               and qc.verify(e7.parent, qc.parse_manifest(manifest)) is None
+               and "another process" in qc.last_note
+               and not [p for p in cache.iterdir() if p.name.startswith(".")],
+               f"rename collision uses the winner's copy ({qc.last_note})")
+            # block=False answers at once with the bundle while a copy is made in the background
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            qc._failed.clear()
+            first = qc.ensure(exe, "9.9.9", block=False)
+            for _ in range(100):
+                time.sleep(0.05)
+                if str(exe) in qc._result:
+                    break
+            second = qc.ensure(exe, "9.9.9", block=False)
+            ok(first == exe and second != exe and second.exists(),
+               "block=False: the bundle at once, the copy once it is ready")
+            # "used now" is refreshed on the early-return path too
+            done = second.parent / qc.DONE
+            os.utime(done, (1, 1))
+            qc.ensure(exe, "9.9.9")
+            ok(done.stat().st_mtime > 1000, "a later ensure() touches .complete")
+            # a cache folder that is a link is not used
+            if hasattr(os, "symlink") and sys.platform.startswith("linux"):
+                shutil.rmtree(cache)
+                os.makedirs(d / "elsewhere")
+                os.symlink(d / "elsewhere", cache)
+                qc._result.clear()
+                qc._verified.clear()
+                qc._failed.clear()
+                ok(qc.ensure(exe, "9.9.9") == exe and "link" in qc.last_note,
+                   f"a symlinked cache folder is refused ({qc.last_note})")
+                os.unlink(cache)
         finally:
-            os.environ.pop("OPENSTACKS_CACHE", None)
+            if old_env is None:
+                os.environ.pop("OPENSTACKS_CACHE", None)
+            else:
+                os.environ["OPENSTACKS_CACHE"] = old_env
+            qc._result.clear()
+            qc._verified.clear()
+            qc._failed.clear()
     _record(PASS if not bad else FAIL, "qemu copy outside the AppImage (atomic, verified, cleaned)",
             "; ".join(bad) if bad else "copy, reuse, repair, corrupt bundle, cleanup, race")
 

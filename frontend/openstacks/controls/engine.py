@@ -124,6 +124,7 @@ class Engine(QObject):
         self._timer.start()
 
     def stop(self) -> None:
+        self.pads.rumble(0)              # a rumble must not outlive the tab
         self.release_all()
         self.native_pads.detach_all()
         gamepad.release(self)
@@ -222,6 +223,7 @@ class Engine(QObject):
             self.pads.reset_state()
             self._attach_native()
         else:
+            self.pads.rumble(0)          # the pads went to another tab: stop what we started
             for name in [n for n in self.held if n.startswith("Gamepad")]:
                 self.dispatch(name, False)
             for st in ("LeftStick", "RightStick"):

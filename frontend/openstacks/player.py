@@ -926,7 +926,9 @@ class PlayerPane(QWidget):
 
     def _on_vibrate(self, raw: bytes) -> None:
         """hcall 30: the guest's Vibrator -> rumble on the pads of this tab, as HD-Player does
-        when `bst.enable_gamepad_vibration` is set (NOTES 10ai.2). Rate-limited by SDL itself."""
+        when `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are set (NOTES 10ai.2).
+        Every call restarts the pads' rumble (SDL replaces the running one), so a flood of calls
+        costs one SDL call each and never queues."""
         from .guestlink import props_flag, vibrate_ms
         ms = vibrate_ms(raw)
         if ms is None or self.controls is None or getattr(self.inst, "gamepad", "auto") == "off":
@@ -936,8 +938,9 @@ class PlayerPane(QWidget):
             self._vib_checked = now
             try:
                 f = qemu_engine.serial_log_path(self.inst).with_name(f"{self.inst.name}.bst.props")
-                self._vib_on = props_flag(f.read_text(encoding="utf-8", errors="replace"),
-                                          "bst.enable_gamepad_vibration")
+                text = f.read_text(encoding="utf-8", errors="replace")
+                self._vib_on = (props_flag(text, "bst.enable_gamepad_vibration") and
+                                props_flag(text, "bst.enable_gamepad_detection"))
             except OSError:
                 self._vib_on = True
         if self._vib_on:

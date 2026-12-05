@@ -65,7 +65,7 @@ def run(global_settings, instances=()) -> list[Problem]:
     """Problems that stop instances from starting. With `instances`, the renderer check
     covers only the renderers they use (BlueStacks' DLL vs the open gfxstream one)."""
     out: list[Problem] = []
-    qemu = global_settings.resolved_qemu_path()
+    qemu = global_settings.resolved_qemu_path(block=False)   # GUI thread: no waiting for a copy
     build = r"qemu\build.cmd" if paths.WINDOWS else "qemu/build.sh"
     if not qemu or not Path(qemu).exists():
         out.append(Problem("qemu", "QEMU not found",

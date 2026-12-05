@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -38,6 +39,7 @@ MANIFEST = "MANIFEST"
 DONE = ".complete"
 USED_GRACE_S = 600.0            # a copy used this recently is left alone by the cleanup
 _lock = threading.Lock()
+_failed: set = set()             # bundled exes whose copy failed (not retried from the GUI thread)
 _verified: dict[str, bool] = {}  # final dir -> verified by this process
 _result: dict[str, str] = {}     # bundled exe -> exe to run
 last_note = ""                   # what ensure() did / why it fell back (for logs)
@@ -150,7 +152,7 @@ def _in_use(d: Path) -> bool:
     """A running process executes a file below d (its /proc/<pid>/exe)."""
     if not os.path.isdir("/proc"):
         return False                         # not Linux: the copy is never used there
-    prefix = str(d) + os.sep
+    prefix = os.path.realpath(d) + os.sep      # /proc/<pid>/exe is fully resolved
     try:
         pids = [p for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
@@ -180,8 +182,8 @@ def cleanup(root: Path, keep: Path) -> list[str]:
                 used = (d / DONE).stat().st_mtime if (d / DONE).exists() else 0.0
                 if now - used < USED_GRACE_S or _in_use(d):
                     continue
-            elif d.name.startswith(".qemu-") and ".tmp-" in d.name:
-                pid = d.name.rsplit(".tmp-", 1)[1].split("-")[0]
+            elif d.name.startswith(".qemu-") and (".tmp-" in d.name or ".broken-" in d.name):
+                pid = d.name.rsplit(".tmp-" if ".tmp-" in d.name else ".broken-", 1)[1].split("-")[0]
                 if (pid.isdigit() and _pid_alive(int(pid))) or now - d.stat().st_mtime < 600:
                     continue
             else:
@@ -193,19 +195,39 @@ def cleanup(root: Path, keep: Path) -> list[str]:
     return gone
 
 
-def ensure(bundled_exe: Path, version: str) -> Path:
+def _touch(exe: Path) -> None:
+    try:
+        os.utime(exe.parent / DONE)          # "used now": a long-running front-end's copy is
+    except OSError:                          # not taken for an unused one by another version
+        pass
+
+
+def ensure(bundled_exe: Path, version: str, block: bool = True) -> Path:
     """The QEMU executable to run for a packaged build: the cached copy of the bundled
-    `qemu/` folder (made now if needed), else `bundled_exe` itself."""
+    `qemu/` folder (made now if needed), else `bundled_exe` itself. block=False (the GUI
+    thread) never waits for a copy: it starts one in the background and answers with the
+    bundled path until that is ready."""
     global last_note
     key = str(bundled_exe)
+    if not block and key not in _result:
+        if key in _failed:
+            return bundled_exe
+        if not _lock.acquire(blocking=False):
+            return bundled_exe               # a copy is being made right now
+        _lock.release()
+        threading.Thread(target=ensure, args=(bundled_exe, version), name="qemu-copy",
+                         daemon=True).start()
+        return bundled_exe
     with _lock:
         cached = _result.get(key)
         if cached and Path(cached).exists() and (Path(cached).parent / DONE).exists():
+            _touch(Path(cached))
             return Path(cached)
         try:
             exe = _ensure(bundled_exe, version)
             _can_run(exe)
         except Exception as e:               # never stop the app over a cache problem
+            _failed.add(key)
             last_note = f"QEMU copy failed ({type(e).__name__}: {e}); running from the bundle"
             return bundled_exe
         _result[key] = str(exe)
@@ -235,6 +257,9 @@ def _ensure(bundled_exe: Path, version: str) -> Path:
     name = f"qemu-{version.replace(os.sep, '_')}-{build_id(mtext)}"
     final = root / name
     root.mkdir(parents=True, exist_ok=True)
+    st = os.lstat(root)                      # not a link, and ours: no one else's folder
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or             (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        raise OSError(f"{root} is a link or belongs to someone else")
     os.chmod(root, 0o700)
 
     def good() -> bool:
@@ -250,6 +275,8 @@ def _ensure(bundled_exe: Path, version: str) -> Path:
         return True
 
     if final.exists() and not good():
+        if _in_use(final):                   # a running QEMU executes from it: leave it alone
+            raise OSError(f"{name} is damaged but in use")
         broken = root / f".{name}.broken-{os.getpid()}"
         try:
             final.rename(broken)

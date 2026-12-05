@@ -109,13 +109,14 @@ class GlobalSettings:
     theme: str = "system"              # system | light | dark (Settings > Appearance)
     controls_download: bool = True     # fetch BlueStacks' controls for a game with none
 
-    def resolved_qemu_path(self) -> str:
+    def resolved_qemu_path(self, block: bool = True) -> str:
+        """block=False: for the GUI thread, never wait for the AppImage's QEMU copy (10ai.4)."""
         if self.qemu_path:
             return self.qemu_path
         found = _first_existing(DEFAULT_QEMU_CANDIDATES)
         if found and Path(found) == paths.QEMU_EXE and qemucopy.active():
             # the AppImage's mount goes away with its runtime: QEMU runs from a copy (10ai.4)
-            return str(qemucopy.ensure(paths.QEMU_EXE, __version__))
+            return str(qemucopy.ensure(paths.QEMU_EXE, __version__, block))
         return found
 
     def resolved_adb_path(self) -> str:

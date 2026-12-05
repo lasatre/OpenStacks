@@ -154,13 +154,17 @@ class Gamepads:
     def pad_ids(self) -> list[int]:
         return list(self._pads)
 
+    @staticmethod
+    def clamp_ms(ms: int) -> int:
+        return max(0, min(int(ms), RUMBLE_MAX_MS))
+
     def rumble(self, ms: int) -> int:
         """Both motors at full strength on every pad for `ms` milliseconds, 0 = stop: what
         HD-Player does for the guest's Vibrator (hcall 30, docs/re/gamepad_spec.md 7). Returns
         how many pads accepted it (a pad without rumble, or an SDL without it, says no)."""
         if not self.sdl or not hasattr(self.sdl, "SDL_GameControllerRumble"):
             return 0
-        ms = max(0, min(int(ms), RUMBLE_MAX_MS))
+        ms = self.clamp_ms(ms)
         n = 0
         for pad in list(self._pads.values()):
             level = 0xFFFF if ms else 0

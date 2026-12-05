@@ -85,7 +85,7 @@ class SettingsDialog(QDialog):
         self.cb_prio.addItem("High", "high")
         self.cb_prio.setCurrentIndex(max(0, self.cb_prio.findData(g.priority)))
         form.addRow("Process priority", self.cb_prio)
-        w, self.ed_qemu = _path_row(box, g.qemu_path, store.global_settings.resolved_qemu_path()
+        w, self.ed_qemu = _path_row(box, g.qemu_path, store.global_settings.resolved_qemu_path(block=False)
                                     if not g.qemu_path else "", False, "QEMU executable")
         form.addRow("QEMU", w)
         w, self.ed_adb = _path_row(box, g.adb_path, store.global_settings.resolved_adb_path()

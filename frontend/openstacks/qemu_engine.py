@@ -460,10 +460,7 @@ class QemuEngine:
             argv += disk_args(str(root), str(data) if has_data else None,
                               disk_format(data) if has_data else "vhdx")
 
-        # PCI slots decide the interrupt line (NOTES 10ai.3): PIRQ = (slot - 1 + pin) & 3 and the
-        # guests see A, C -> IRQ 11 and B, D -> IRQ 10. bstaudio (slot 0x0c, PIRQ D) is alone on
-        # IRQ 10 because its ISR logs "Unknown cmd = 0" for every interrupt that is not its own:
-        # every other INTx device sits at a slot with PIRQ A or C (IRQ 11).
+        # the network card sits at a pinned PCI slot (SLOT_NET): see the SLOT_* comment, NOTES 10ai.3
         argv += ["-netdev", f"user,id=ostnet0,hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555",
                  "-device", f"virtio-net-pci,netdev=ostnet0,mac={guest_mac(inst.name)},"
                             f"addr={SLOT_NET}"]

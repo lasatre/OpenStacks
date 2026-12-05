@@ -28,12 +28,12 @@ pick the version in New instance).
 |---|---|---|---|---|
 | **Free Fire MAX** (`com.dts.freefiremax`) | Untested | Untested | Untested | Works: reaches the login screen. May freeze later in a session, see issue #14 |
 | **Free Fire** (`com.dts.freefireth`) | Untested | Untested | Works | Works to its menu; the same freeze risk as Free Fire MAX (issue #14) |
-| **Free Fire India** (`com.garena.game.ffi`) | Untested | Untested | Untested | Broken: crashes 12-40 seconds after the start (the ARM translator, libhoudini) |
+| **Free Fire India** (`com.garena.game.ffi`) | Untested | Untested | Untested | Broken: crashes within about 40 seconds of the start and drops back to the home screen. Checked twice: also after the Android 13 patch-library fix of this release (the fault is in the game's Unity thread) |
 | **Roblox** (`com.roblox.client`) | Untested | Untested | Works: home screen | Works: home screen |
 | **Stardew Valley** (`com.chucklefish.stardewvalley`) | Broken: white screen, restarts over and over | Broken: black screen | Untested | Works |
 | **Brawl Stars** (`com.supercell.brawlstars`) | Untested | Untested | Works | Works since the fix in this release: loads, no crash loop. Before it, an Android 13 instance made with the older 5.22.290 download crashed every app (see below) |
 | **Standoff 2** (`com.axlebolt.standoff2`) | Untested | Untested | Broken: black screen. The game refuses to run on emulators | Untested |
-| **Minecraft** (modded, ARM-only APK, `com.mojang.minecraftpe`) | Untested | Untested | Broken: exits at launch (issue #26) | Untested; also hits #26 |
+| **Minecraft** (modded, ARM-only APK, `com.mojang.minecraftpe`) | Untested | Untested | Broken: exits at launch (issue #26) | Untested |
 | **Fall Buddies** (`com.kitkagames.fallbuddies`) | Untested | Untested | Works | Untested |
 | **Toca Kitchen 2** (`com.tocaboca.tocakitchen2`) | Untested | Untested | Works | Untested |
 | **Fishing Food** (`com.dicedpixel.fishingfood`) | Untested | Untested | Works | Untested |
@@ -41,8 +41,8 @@ pick the version in New instance).
 | **I Am Monkey** (`com.NewFolderGames.IAmMonkey`) | Untested | Untested | Works | Untested |
 | **Car** (`io.heseri.car`) | Untested | Works | Works | Works |
 | **Dinosaur Evolution** (`com.dino.runnergames.adventure.evolution`) | Untested | Works | Untested | Untested |
-| **Hide Ball** | Untested | Untested | Untested | Works |
-| **Draw Car** (`com.higame.draw.car`) | Untested | Untested | Broken: crashes on its own (a bug inside the app, not the emulator) | Untested |
+| **Hide Ball** (modded APK, `com.hide.ball.mod`) | Untested | Untested | Untested | Starts: only its notification permission prompt was seen, nothing beyond it was checked |
+| **Draw Car** (`com.higame.draw.car`) | Untested | Broken: crashes with an error inside the app itself (a Kotlin library assertion), not an emulator fault | Broken: no menu; the log shows the same app error. The process stayed up showing nothing (0 frames) | Untested |
 
 ## Rules of thumb
 
@@ -82,7 +82,7 @@ happens automatically; there is nothing to set up.
 | 7 | Yes |
 | 9 | Yes |
 | 11 | Yes |
-| 13 | Yes (all Android 13 instances, including ones made from the older 5.22.290 download, since this release) |
+| 13 | Yes, for instances OpenStacks downloaded from BlueStacks build 5.22.290 or later (every Android 13 download, including the older 5.22.290 one, since this release). An instance whose download version is not recorded gets none |
 
 The list and the library refresh themselves about once a day when you start an instance (turn this
 off in Settings > Online checks). Anti-cheat and sign-in checks of the games themselves are not

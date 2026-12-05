@@ -3488,8 +3488,10 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   port - 5900), the monitor port at most 62535 because the controls channel (monitor + 2000) and camera channel (monitor + 3000) are
   derived from it. Integers only (`parse_port`: ASCII digits, no sign/space inside/decimals). A port may not equal another port of
   the same instance, nor any port of any other instance, derived ports included (`Instance.port_map`, `Store.port_conflicts`).
-  `Instance.validate` reports range problems; `Store.update` refuses a port change that collides (ports that did not change are
-  not judged, so an old conf with an overlap can still be edited); `Store.create` refuses an explicit bad ADB port.
+  `Instance.validate` reports range problems; `Store.changed_port_problems` / `Store.update` judge only the ports that changed against the stored instance (10ao.8.2: the first
+  version judged all of them, which locked out any instance whose other ports already overlapped); `Store.create` refuses an explicit
+  bad ADB port. (`Store.update` compares with the stored object, so the manager checks `changed_port_problems(inst, work)` before it
+  copies the edit into the instance.)
 - **UI.** The edit/new dialog's port field only takes up to five digits, selects its whole text when it gets focus, and `accept()`
   shows "Invalid port" with the reason (range, not a number, "already used by instance X (monitor)") and does not close. Only the
   ADB port is editable in the dialog; VNC and monitor ports exist only in `instances.conf` and are chosen by the store.
@@ -3508,7 +3510,8 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
 - **Cause.** Every `PlayerPane` connected `statusChanged` straight to the one shared status bar; a background tab's periodic adb
   refresh (and its flash messages) overwrote whatever the tab in front had shown, and a tab switch did not redraw it.
 - **Fix** (`player.py`): a pane's status only reaches the bar while that pane is the current tab; `_on_current_tab` shows the new
-  tab's last status text at once.
+  tab's last status text at once. Side effect (review L10): a background tab's `flash` messages (rate-limited guest events, adb
+  state changes) no longer reach the status bar at all; they still go to its activity log.
 - **Verified** (`fix-050/status_check.py`, source app with Pie64 and Android13 open, tab switched every 12 s, bar sampled every
   2 s for 36 s): the bar always named the tab in front (`item3_status_after.txt`). The failing state of 0.5.0 was not re-run
   side by side; the cause is read from the code.
@@ -3563,7 +3566,8 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
 - **Decision: they are reserved by the player.** The front-end tells QEMU its combinations over the controls channel (`hot <mods << 10 |
   evdev> ...`, mods 1 Ctrl, 2 Shift, 4 Alt; up to 32; sent at each connect by `Engine.set_hotkeys`). `gr_render.c` `gr_input_key`
   (the one place both the Win32 child window and the X11 path end up, in evdev codes) tracks the modifiers from the key stream, and a
-  press whose exact modifier set matches goes out as `H <index>` instead of to the guest; its auto-repeats and its release are taken
+  press whose exact modifier set matches goes out as `Y <code>` (10ao.8.3; first `H <index>`, which collides with guestlink's
+  `H <id> <b64>` completions) instead of to the guest; its auto-repeats and its release are taken
   too. The front-end triggers the `QAction` (`PlayerWindow._on_hotkey`, queued, so the dialog does not run inside the channel's read
   slot). It also works from the popped-out screen window. The modifier keys themselves still reach the guest (a lone Ctrl does
   nothing in Android); the letter does not. A plain letter, or any other modifier combination, is untouched.
@@ -3612,3 +3616,52 @@ no `xsave` line in that instance's QEMU log over the boot, both games and a norm
   (or failed decompact), cleared on a good one, and `whpx_set_xsave_state` is skipped while it is set.
 - **Only seen on one CPU.** The 2432 vs 2472 byte sizes were measured on an AMD Ryzen 7 7800X3D (Windows 11, WHPX). The retry takes
   the size from the API, so it should hold on other CPUs, but no Intel host was tried (BACKLOG).
+
+### 10ao.8.2 Port edits on instances whose ports already overlap; start-up repair; delete safety (review M2, L8)
+
+- **M2.** The dialog's `port_problem` and `Store.update` judged all five ports, so a 0.5.0 clone (the defaults, same as the original)
+  could not be edited at all, not even its RAM, and an out-of-range VNC/monitor port (only settable in `instances.conf`) blocked every
+  edit with no UI to fix it. Now only ports that changed are judged (`Store.changed_port_problems(old, new)`; the dialog skips an
+  unchanged ADB port; the manager filters the unchanged range errors out of `validate()`), and a rejected store update shows the
+  reason instead of raising out of the slot.
+- **Repair.** `Store.repair_ports(is_running)` runs when the manager starts: instances are taken oldest folder first (the folder's
+  creation time; a clone is newer; name as the tie-break), and an instance whose port clashes with an earlier one (derived controls
+  and camera ports included), with its own other ports, or is out of range gets free ports for exactly the clashing kinds (the ADB
+  port is kept when it is not the one in conflict). An instance that is running is left alone (QEMU holds its ports; it is tried
+  again at the next start). The conf is saved and the status bar says what changed. Live (`overlap_edit_check.txt`, temp conf,
+  offscreen manager): with the clone marked running the repair skips it and the Edit flow saves a RAM change (no error box); with
+  nothing running the clone got ADB 5555 -> 5558, VNC 70000 -> 5902, monitor 4446 -> 4447, the older instance kept its ports, all ports distinct and valid.
+- **L8, delete.** The data-folder delete is also refused when another instance's name differs only by case (on Windows they share
+  the folder) and when another instance's `data_disk` lies inside the folder; an empty folder can be removed (the checkbox is enabled
+  whenever the folder exists); the dialog shows the exact folder path (text and tooltip), also when `instances_dir` is not the default;
+  running is re-checked right before the delete (the store takes the state at call time). Selftest cases for each.
+
+### 10ao.8.3 Shortcuts: protocol, acting pane, yield rule, VK-only keys (review M3, M4, L6, L7)
+
+- **L6.** The out line was `H <index>`, which collides with guestlink's `H <id> <b64>` hcall completions (a two-field `H 26` would
+  have been taken for shortcut 26). It is now `Y <code>` with the combination's code (`mods << 10 | evdev`), the front-end keeps a
+  code -> key sequence map (no positional list, so an invalid entry cannot shift the others) and accepts exactly two fields; QEMU's
+  `hot` parser takes only codes with a known modifier set and a key below 768. Selftest feeds `Y`/`H` lines to a real `Engine`.
+- **M3.** A shortcut typed in a popped-out screen acted on the tab in front. `_on_hotkey` now runs the action with the sending pane
+  (`PlayerWindow._acting_pane`, consumed by `_with_pane`). Live (`hotkey2_result.txt`, Android11 + Android13 open, Android13 in
+  front): Ctrl+L in the main tab acted on Android13; with Android11's screen popped out, Ctrl+L typed into it acted on Android11.
+- **M4.** The yield rule was only for plain Ctrl+key. It now applies to any modifier set: a combination goes to the game when its
+  controls map the letter or any modifier held (Ctrl crouch + Shift sprint + R is not a rotate). Live: Ctrl+Shift+R rotated with
+  nothing mapped, and did not with `cap 19` (R) or `cap 42 54` (Shift) set on the controls channel (rotate calls 1, then still 1).
+  The 10ao.6 sentence that Ctrl+Shift is always the player's is superseded by this.
+- **L7.** Scan code 0 (VK-only injection): `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` with the 0xE0 prefix as the extended bit.
+  Measured: for the arrow/navigation VKs it returns the numpad scan code without the prefix (arrows arrived as KP4/KP6/KP8/KP7/KPDOT
+  with the first version of the fix), so the extended VKs (PgUp..Down, Insert, Delete, PrtSc, right Ctrl/Alt, numpad divide,
+  NumLock, Win keys, Apps) are marked extended by VK. Live with `WM_KEYDOWN`, lParam 0 (`a11_getevent_vk.txt`): Left, Up, Right, Down,
+  Home, End, PgUp, PgDn, Insert, Delete and A arrived in the guest as KEY_LEFT ... KEY_DELETE and KEY_A.
+- Linux: both QEMU files compile in OpenStacksDev (`qemu_build_linux_review.log`); the review's xsave work is Windows only.
+
+### 10ao.8.4 Compatibility guide corrections (review M5)
+
+- Draw Car: the crash with the Kotlin assertion is the Android 9 result (`games_p9.txt`); on Android 11 the log has the same error and
+  the process showed nothing (0 frames), so both are "broken", worded as such. Hide Ball is `com.hide.ball.mod` and only its
+  notification prompt was seen (downgraded from "works"). Minecraft on Android 13 is "Untested" (the #26 guess removed). The Android 13
+  patch library row says an instance with no recorded download build gets none.
+- Free Fire India retested on the fixed Android13 (`a13_ffi_retest.png`, `a13_ffi_retest_logcat.txt`): it still dies with
+  `SIGSEGV 0xdead1007` in `UnityMain` (pid 3627) and the launcher comes back, so the missing patch lib was not the cause; the table says
+  broken on 13 and no longer ties it to the lib.

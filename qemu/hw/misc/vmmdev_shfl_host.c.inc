@@ -24,9 +24,10 @@
  *     OPEN_REPARSE_POINT, truncation through the handle afterwards).
  *   - Symlinks/junctions are reported to the guest as symlinks (lstat semantics);
  *     opening one is refused, removing/renaming one acts on the link itself.
- *     shfl_host_readlink() answers only for a link whose final target lies under the
- *     root, with the path from the link's directory; no other call follows a link (the
- *     guest resolves hop by hop).
+ *     shfl_host_readlink() answers only for a link whose target, resolved by reading the
+ *     link's text and walking it from the root (Windows) or by openat2(RESOLVE_BENEATH)
+ *     (Linux), stays under the root, with the path from the link's directory; no other
+ *     call follows a link (the guest resolves hop by hop), nothing outside is opened.
  * A read-only share is enforced by the protocol layer (VERR_WRITE_PROTECT) and also
  * here for remove/rename/create.
  *
@@ -656,9 +657,6 @@ typedef ULONG (NTAPI *ShflNtStatusToDosFn)(SHFL_NTSTATUS);
 #define SHFL_FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
 #define SHFL_FILE_OPEN_REPARSE_POINT   0x00200000
 #define SHFL_OBJ_CASE_INSENSITIVE      0x00000040
-/* private opts bit: follow links in the name (READLINK's target check only; every other
- * open leaves the last component alone, FILE_OPEN_REPARSE_POINT) */
-#define SHFL_NT_FOLLOW                 0x80000000u
 
 /* The verified parent: no FILE_SHARE_DELETE, so nobody can rename or move it (and so
  * swap a junction in its place) while an operation runs relative to it. */
@@ -683,9 +681,6 @@ static int shfl_nt_open(HANDLE dir, const wchar_t *name, ACCESS_MASK access, ULO
     SHFL_IOSB io;
     SHFL_NTSTATUS st;
     size_t l = name ? wcslen(name) : 0;
-    ULONG rp = (opts & SHFL_NT_FOLLOW) ? 0 : SHFL_FILE_OPEN_REPARSE_POINT;
-
-    opts &= ~(ULONG)SHFL_NT_FOLLOW;
     *out = INVALID_HANDLE_VALUE;
     if (!ntcreate) {
         HMODULE m = GetModuleHandleW(L"ntdll.dll");
@@ -710,7 +705,7 @@ static int shfl_nt_open(HANDLE dir, const wchar_t *name, ACCESS_MASK access, ULO
     memset(&io, 0, sizeof(io));
     st = ntcreate(out, access | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, share, disp,
                   opts | SHFL_FILE_SYNCHRONOUS_IO_NONALERT | SHFL_FILE_OPEN_FOR_BACKUP_INTENT |
-                  rp, NULL, 0);
+                  SHFL_FILE_OPEN_REPARSE_POINT, NULL, 0);
     if (st < 0) {
         *out = INVALID_HANDLE_VALUE;
         return shfl_err_win(ntdos(st));
@@ -996,6 +991,7 @@ static int shfl_host_lookup(const char *root, const ShflPath *p, ShflInfo *info)
  */
 #define SHFL_MAX_HOPS 40
 #define SHFL_WALK_CAP 600
+#define SHFL_MAX_STEPS 4096       /* components looked at per READLINK, links' text included */
 #ifndef FSCTL_GET_REPARSE_POINT
 # define FSCTL_GET_REPARSE_POINT 0x000900A8
 #endif
@@ -1082,6 +1078,20 @@ static bool shfl_win_comp_ok(const wchar_t *c)
     return ok;
 }
 
+/* length of the case-insensitive head of a final path: \\?\X: | \\?\UNC\ | \\?\Volume{guid} */
+static size_t shfl_win_prefix_len(const wchar_t *r)
+{
+    size_t n = wcslen(r);
+    if (n >= 8 && !_wcsnicmp(r, L"\\\\?\\UNC\\", 8)) {
+        return 8;
+    }
+    if (n >= 11 && !_wcsnicmp(r, L"\\\\?\\Volume{", 11)) {
+        const wchar_t *e = wcschr(r + 11, L'}');
+        return e ? (size_t)(e - r) + 1 : n;
+    }
+    return n >= 6 ? 6 : n;
+}
+
 /*
  * The text of the link behind h as components to walk. *absolute: the walk restarts at the
  * root. Returns 0 or a refusal (VERR_ACCESS_DENIED).
@@ -1147,7 +1157,7 @@ static int shfl_win_link_text(HANDLE h, const wchar_t *rootcmp, ShflPend *out, b
     if (tag == SHFL_TAG_MOUNTPOINT || !(flags & 1 /* SYMLINK_FLAG_RELATIVE */)) {
         /* absolute: only \??\X:\... or \??\Volume{...}\..., textually under the root */
         wchar_t *norm;
-        size_t rl = wcslen(rootcmp), nl;
+        size_t rl = wcslen(rootcmp), nl, pl;
         if (n < 5 || wcsncmp(s, L"\\??\\", 4) != 0) {
             goto out;
         }
@@ -1160,7 +1170,12 @@ static int shfl_win_link_text(HANDLE h, const wchar_t *rootcmp, ShflPend *out, b
         while (nl > 0 && norm[nl - 1] == L'\\') {
             norm[--nl] = 0;
         }
-        if (nl < rl || _wcsnicmp(norm, rootcmp, rl) != 0 ||
+        /* the drive letter / UNC / Volume{guid} head is case-insensitive, the folder names are
+         * compared exactly (as shfl_win_under does): a case-sensitive folder can hold both
+         * "share" and "Share" */
+        pl = shfl_win_prefix_len(rootcmp);
+        if (nl < rl || pl > rl || _wcsnicmp(norm, rootcmp, pl) != 0 ||
+            wcsncmp(norm + pl, rootcmp + pl, rl - pl) != 0 ||
             (norm[rl] != 0 && norm[rl] != L'\\')) {
             free(norm);
             goto out;
@@ -1205,13 +1220,17 @@ static void shfl_stk_pop(ShflStk *stk, int *sn)
  * absolute one restarts at the root). Returns 0 with the resolved entries on the stack.
  */
 static int shfl_win_walk(ShflStk *stk, int *sn, ShflPend *pd, int *hops, bool strict,
-                         const wchar_t *rootcmp)
+                         const wchar_t *rootcmp, int *steps)
 {
     while (pd->head < pd->n) {
         wchar_t *c = pd->v[pd->head];
         HANDLE h;
         ShflInfo info;
         int rc;
+
+        if (++*steps > SHFL_MAX_STEPS) {
+            return SHFL_VERR_ACCESS_DENIED;          /* 41 links of 8K targets are not a walk */
+        }
 
         if (!wcscmp(c, L".")) {
             free(c);
@@ -1230,7 +1249,7 @@ static int shfl_win_walk(ShflStk *stk, int *sn, ShflPend *pd, int *hops, bool st
         if (!shfl_win_comp_ok(c) || *sn >= SHFL_WALK_CAP) {
             return SHFL_VERR_ACCESS_DENIED;
         }
-        rc = shfl_nt_open(stk[*sn - 1].h, c, FILE_READ_ATTRIBUTES, SHFL_SHARE_ALL,
+        rc = shfl_nt_open(stk[*sn - 1].h, c, FILE_READ_ATTRIBUTES, SHFL_SHARE_PARENT,
                           SHFL_FILE_OPEN, 0, &h);
         if (rc) {
             return SHFL_VERR_ACCESS_DENIED;          /* missing, or anything else */
@@ -1255,6 +1274,7 @@ static int shfl_win_walk(ShflStk *stk, int *sn, ShflPend *pd, int *hops, bool st
             /* the rest of what was pending follows the link's own components */
             for (int i = pd->head + 1; i < pd->n; i++) {
                 if (!shfl_pend_add(&np, pd->v[i])) {
+                    shfl_pend_free(&np);
                     return SHFL_VERR_NO_MEMORY;
                 }
                 pd->v[i] = NULL;
@@ -1292,7 +1312,7 @@ static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, si
     ShflPath none = { 0 };
     ShflWinTarget t;
     ShflStk *stk = NULL;
-    int sn = 1, hops = 0, rc;
+    int sn = 1, hops = 0, steps = 0, rc;
     ShflPend pd = { 0 }, np = { 0 };
     bool absolute = false;
     HANDLE lh = INVALID_HANDLE_VALUE;
@@ -1322,7 +1342,7 @@ static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, si
             goto out;
         }
     }
-    rc = shfl_win_walk(stk, &sn, &pd, &hops, true, t.rootcmp);
+    rc = shfl_win_walk(stk, &sn, &pd, &hops, true, t.rootcmp, &steps);
     shfl_pend_free(&pd);
     if (rc) {
         goto out;
@@ -1358,7 +1378,7 @@ static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, si
     pd = np;
     memset(&np, 0, sizeof(np));
     hops = 1;
-    rc = shfl_win_walk(stk, &sn, &pd, &hops, false, t.rootcmp);
+    rc = shfl_win_walk(stk, &sn, &pd, &hops, false, t.rootcmp, &steps);
     if (rc) {
         goto out;
     }
@@ -2306,7 +2326,14 @@ static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, si
     memset(&how, 0, sizeof(how));
     how.flags = O_PATH | O_CLOEXEC;
     how.resolve = SHFL_RESOLVE_BENEATH | SHFL_RESOLVE_NO_MAGICLINKS;
-    tfd = (int)syscall(SYS_openat2, rfd, rel, &how, sizeof(how));
+    /* EAGAIN: RESOLVE_BENEATH's ".." handling gives up when any rename happens anywhere on
+     * the host meanwhile (a global lock); retry a few times, then refuse */
+    for (int tries = 0; tries < 8; tries++) {
+        tfd = (int)syscall(SYS_openat2, rfd, rel, &how, sizeof(how));
+        if (tfd >= 0 || errno != EAGAIN) {
+            break;
+        }
+    }
     if (tfd < 0) {
         rc = (errno == ENOSYS || errno == EPERM) ? SHFL_VERR_NOT_SUPPORTED
                                                  : SHFL_VERR_ACCESS_DENIED;

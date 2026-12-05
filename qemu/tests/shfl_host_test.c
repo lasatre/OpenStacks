@@ -1217,6 +1217,110 @@ static void test_links_inside(void)
         }
     }
 
+    /* ---- second review: case-sensitive folders, step cap, unrelated renames ----------- */
+#ifdef _WIN32
+    {   /* poc_cs: in a case-sensitive folder "share" and "Share" differ; a link from the share
+         * "Share" to the outside sibling "share" must not be taken for an in-share link */
+        char cs[1300], a[1400], b[1400], t2[1500], cmd[3000];
+        jp(cs, sizeof(cs), g_lsh, "cs");
+        host_mkdir(cs);
+        snprintf(cmd, sizeof(cmd), "fsutil file setCaseSensitiveInfo \"%s\" enable >NUL 2>&1", cs);
+        if (system(cmd) == 0) {
+            char shr[1500];
+            jp(a, sizeof(a), cs, "Share");
+            jp(b, sizeof(b), cs, "share");
+            host_mkdir(a);
+            host_mkdir(b);
+            jp(t2, sizeof(t2), a, "secret");
+            host_write(t2, "inside");
+            jp(t2, sizeof(t2), b, "secret");
+            host_write(t2, "OUTSIDE");
+            snprintf(shr, sizeof(shr), "%s", a);
+            jp(t2, sizeof(t2), a, "j");
+            jp(cmd, sizeof(cmd), b, "secret");
+            mklink(t2, cmd, false, false);              /* -> ...\cs\share\secret (outside) */
+            jp(t2, sizeof(t2), a, "jok");
+            jp(cmd, sizeof(cmd), a, "secret");
+            mklink(t2, cmd, false, false);              /* -> ...\cs\Share\secret (inside) */
+            check(do_readlink(shr, "/j", out, sizeof(out)) == SHFL_VERR_ACCESS_DENIED,
+                  "case-sensitive folder: a link to the sibling 'share' is not the share 'Share'");
+            rc = do_readlink(shr, "/jok", out, sizeof(out));
+            check(rc == 0 && !strcmp(out, "secret"),
+                  "case-sensitive folder: a link with the share's own spelling still works (rc=%d)",
+                  rc);
+        } else {
+            skip("case-sensitive folder test (fsutil setCaseSensitiveInfo not available)");
+        }
+    }
+    {   /* the drive letter may be spelled in either case */
+        char tgt2[1500];
+        snprintf(tgt2, sizeof(tgt2), "%s", g_lsh);
+        tgt2[0] = (char)(tgt2[0] >= 'a' ? tgt2[0] - 32 : tgt2[0] + 32);
+        jp(p2, sizeof(p2), tgt2, "real");
+        mklink(LK("dl_case"), p2, true, false);
+        rc = do_readlink(g_lsh, "/dl_case", out, sizeof(out));
+        check(rc == 0 && !strcmp(out, "real"), "drive letter in the other case still matches "
+              "(rc=%d '%s')", rc, rc ? "" : out);
+    }
+    {   /* 8 links with 600-component targets each: more steps than any real walk needs */
+        char big[1300], nm[40], tg[1400];
+        long t0 = now_ms();
+        big[0] = 0;
+        for (int i = 0; i < 600; i++) {
+            strcat(big, "./");
+        }
+        for (int i = 0; i < 8; i++) {
+            snprintf(nm, sizeof(nm), "bg%d", i);
+            if (i < 7) {
+                snprintf(tg, sizeof(tg), "%sbg%d", big, i + 1);
+            } else {
+                snprintf(tg, sizeof(tg), "%sreal/f.txt", big);
+            }
+            mklink(LK(nm), tg, false, false);
+        }
+        rc = do_readlink(g_lsh, "/bg0", out, sizeof(out));
+        check(rc == SHFL_VERR_ACCESS_DENIED && now_ms() - t0 < 2000,
+              "walk step cap: eight 600-component link targets refused (rc=%d, %ld ms)", rc,
+              now_ms() - t0);
+        snprintf(tg, sizeof(tg), "%sreal/f.txt", big);
+        mklink(LK("bg_ok"), tg, false, false);
+        rc = do_readlink(g_lsh, "/bg_ok", out, sizeof(out));
+        check(rc == 0 && !strcmp(out, "real/f.txt"), "walk step cap: one long target is fine");
+    }
+#else
+    {   /* poc_lx: unrelated renames elsewhere on the host make openat2 return EAGAIN now and
+         * then; READLINK retries, so (nearly) every call still answers */
+        char ob[1400], x[1500], y[1500];
+        shfl_thr_t th4;
+        int ok2 = 0, refused2 = 0;
+        jp(ob, sizeof(ob), g_lout, "unrelated");
+        host_mkdir(ob);
+        jp(x, sizeof(x), ob, "r1");
+        jp(y, sizeof(y), ob, "r2");
+        host_mkdir(x);
+        snprintf(g_m2a, sizeof(g_m2a), "%s", x);
+        snprintf(g_m2b, sizeof(g_m2b), "%s", y);
+        mklink(LK("rn_up"), "real/f.txt", false, false);
+        jp(p2, sizeof(p2), g_lsh, "real/deep/up2");
+        mklink(p2, "../f.txt", false, false);
+        g_lstop = 0;
+        if (thr_start(&th4, m2_thread)) {
+            for (int i = 0; i < 40000; i++) {
+                if (do_readlink(g_lsh, "/real/deep/up2", out, sizeof(out)) == 0) {
+                    ok2++;
+                } else {
+                    refused2++;
+                }
+            }
+            g_lstop = 1;
+            thr_join(th4);
+            check(refused2 * 200 < ok2 + refused2,
+                  "unrelated host renamer: %d answers, %d refusals of 40000 (EAGAIN retried)",
+                  ok2, refused2);
+        }
+    }
+#endif
+
     /* ---- the link swapped while it is read -------------------------------------- */
     {
         char *secs = getenv("SHFL_RACE_SECONDS");

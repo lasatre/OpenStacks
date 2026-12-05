@@ -1566,6 +1566,19 @@ class PlayerWindow(QMainWindow):
         super().changeEvent(ev)
 
     # -- pane helpers -----------------------------------------------------------------
+    def _host_actions(self) -> list:
+        """The window's actions that have a shortcut (Ctrl+L, Ctrl+S, Ctrl+Shift+R ...)."""
+        return [a for a in self.actions() if not a.shortcut().isEmpty()]
+
+    def _on_hotkey(self, pane, seq: str) -> None:
+        """QEMU saw a registered shortcut typed into the screen of `pane` (NOTES 10ao.6)."""
+        if pane is not self.current_pane() and pane.screen_window is None:
+            return
+        for a in self._host_actions():
+            if a.shortcut().toString() == seq:
+                QTimer.singleShot(0, a.trigger)        # not inside the channel's read slot
+                return
+
     def current_pane(self) -> Optional[PlayerPane]:
         w = self.tabs.currentWidget()
         return w if isinstance(w, PlayerPane) else None
@@ -2036,6 +2049,11 @@ class PlayerWindow(QMainWindow):
         pane.statusChanged.connect(
             lambda text, p=pane: self.statusBar().showMessage(text) if p is self.current_pane() else None)
         pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
+        if pane.controls is not None:
+            # keys typed into the native screen never reach Qt: QEMU is told the shortcuts
+            eng = pane.controls.engine
+            eng.set_hotkeys([a.shortcut().toString() for a in self._host_actions()])
+            eng.hotkey.connect(lambda seq, p=pane: self._on_hotkey(p, seq))
         pane.camChanged.connect(lambda p=pane: self._on_mic_changed(p))
         pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)
         i = self.tabs.addTab(pane, QIcon(), inst.name)

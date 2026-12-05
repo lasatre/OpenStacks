@@ -3431,6 +3431,37 @@ def check_delete_instance_data() -> None:
     _record(FAIL if bad else PASS, "delete with disks: own folder only, no links followed", "; ".join(bad))
 
 
+def check_player_hotkeys() -> None:
+    """Player shortcuts typed into the native screen (NOTES 10ao.6): the front-end's combination
+    -> "hot" code mapping that QEMU matches (mods << 10 | evdev), for every shortcut the player
+    window defines."""
+    from .controls.engine import Engine
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        hc = Engine.hot_code
+        ok(hc("Ctrl+L") == (1 << 10 | 38), f"Ctrl+L {hc('Ctrl+L')}")
+        ok(hc("Ctrl+Shift+L") == (3 << 10 | 38), "Ctrl+Shift+L")
+        ok(hc("Ctrl+Alt+S") == (5 << 10 | 31), "Ctrl+Alt+S")
+        ok(hc("Ctrl+Shift+R") == (3 << 10 | 19) and hc("Ctrl+Shift+I") == (3 << 10 | 23), "R, I")
+        ok(hc("L") == 0 and hc("") == 0 and hc("Ctrl+") == 0 and hc("Meta+L") == 0 and hc("Ctrl+Nope") == 0,
+           "no modifier / unknown key / unknown modifier: 0")
+        import re
+        src = (Path(__file__).parent / "player.py").read_text(encoding="utf-8")
+        seqs = set(re.findall(r'"(Ctrl\+(?:Shift\+)?[A-Z])"', src))
+        ok({"Ctrl+L", "Ctrl+Shift+L", "Ctrl+S", "Ctrl+I", "Ctrl+Shift+R", "Ctrl+Shift+F", "Ctrl+Shift+I",
+            "Ctrl+Shift+P"} <= seqs, f"player shortcuts found {sorted(seqs)}")
+        ok(all(hc(q) for q in seqs), f"every player shortcut has a code: {[q for q in seqs if not hc(q)]}")
+        ok(len({hc(q) for q in seqs}) == len(seqs), "codes are distinct")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "player shortcuts: combination codes for the native screen", "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -3986,6 +4017,7 @@ def main() -> int:
     check_reported_version_option()
     check_port_validation()
     check_delete_instance_data()
+    check_player_hotkeys()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

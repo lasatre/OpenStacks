@@ -2852,8 +2852,72 @@ bool ost_input_focus(void)
     return g_ostFocus;
 }
 
+/* Player shortcuts (NOTES 10ao.6). Keys typed into this window never reach the front-end's Qt
+ * shortcuts, so the front-end registers its combinations ("hot" line) and a matching key press
+ * goes there as "H <index>" instead of to the guest; its repeats and release are taken too.
+ * Modifiers are tracked here from the key stream (evdev codes, both display backends), the
+ * ones the guest sees stay as they are (a lone Ctrl does nothing in Android). Ctrl+Shift
+ * combinations are always the player's; a plain Ctrl+key yields to the game controls when
+ * they map that key, so Ctrl (crouch) + S (back) in a game is not a screenshot. */
+static unsigned g_modKeys;           /* bit per modifier key held: LCtrl RCtrl LShift RShift LAlt RAlt */
+static uint64_t g_hotHeld[12];       /* evdev keys whose press went to the front-end as a shortcut */
+
+static unsigned gr_mod_bit(unsigned lnx)
+{
+    switch (lnx) {
+    case 29: return 1; case 97: return 2;        /* KEY_LEFTCTRL, KEY_RIGHTCTRL */
+    case 42: return 4; case 54: return 8;        /* KEY_LEFTSHIFT, KEY_RIGHTSHIFT */
+    case 56: return 16; case 100: return 32;     /* KEY_LEFTALT, KEY_RIGHTALT */
+    }
+    return 0;
+}
+
+static unsigned gr_hot_mods(void)
+{
+    return ((g_modKeys & 3) ? 1u : 0) | ((g_modKeys & 12) ? 2u : 0) | ((g_modKeys & 48) ? 4u : 0);
+}
+
+/* true: the key was a player shortcut (press, repeat or release) and is not for the guest */
+static bool gr_hotkey_taken(unsigned lnx, bool down)
+{
+    unsigned mb = gr_mod_bit(lnx);
+    if (mb) {
+        if (down) {
+            g_modKeys |= mb;
+        } else {
+            g_modKeys &= ~mb;
+        }
+        return false;
+    }
+    if (!lnx || lnx >= 768) {
+        return false;
+    }
+    bool taken = g_hotHeld[lnx / 64] >> (lnx % 64) & 1;
+    if (!down) {
+        g_hotHeld[lnx / 64] &= ~(1ull << (lnx % 64));
+        return taken;
+    }
+    if (taken) {
+        return true;                              /* auto-repeat */
+    }
+    unsigned mods = gr_hot_mods();
+    unsigned idx = mods ? ost_input_hotkey(lnx, mods) : 0;
+    if (!idx) {
+        return false;
+    }
+    if (mods != 3 && ost_input_wants_key(lnx)) {  /* plain Ctrl+key: a mapped key stays the game's */
+        return false;
+    }
+    g_hotHeld[lnx / 64] |= 1ull << (lnx % 64);
+    ost_input_printf("H %u", idx - 1);
+    return true;
+}
+
 static void gr_input_key(unsigned lnx, int qnum, bool evdev, bool down)
 {
+    if (gr_hotkey_taken(lnx, down)) {
+        return;
+    }
     bool held = lnx && lnx < 768 && (g_keyFwd[lnx / 64] >> (lnx % 64) & 1);
     if (lnx && lnx < 768 && (down ? ost_input_wants_key(lnx) || held : held)) {
         if (down) {
@@ -2893,6 +2957,8 @@ static void gr_release_all_keys(void)
     memset(g_heldQnum, 0, sizeof(g_heldQnum));
     memset(g_heldLinux, 0, sizeof(g_heldLinux));
     memset(g_keyFwd, 0, sizeof(g_keyFwd));
+    memset(g_hotHeld, 0, sizeof(g_hotHeld));
+    g_modKeys = 0;
     g_btnFwd = 0;
 }
 
@@ -3314,7 +3380,10 @@ static bool gr_input_msg(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_KEYUP: case WM_SYSKEYUP: {
         int sc = (int)((l >> 16) & 0xff);
         bool ext = (l >> 24) & 1;
-        if (sc == 0) return true;
+        if (sc == 0) {                  /* injected by VK only (some automation): derive the scan code */
+            sc = (int)MapVirtualKeyW((UINT)w, MAPVK_VK_TO_VSC);
+            if (sc == 0) return true;
+        }
         gr_input_post((GrInputEv){ .kind = 1, .qnum = ext ? (0x80 | sc) : sc,
                                    .down = (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) });
         return true;

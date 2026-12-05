@@ -3547,3 +3547,33 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   printed three. Because the state is now really read back at those syncs, the later live runs in this batch (Android 13 games,
   item 6 tests) double as a regression check.
 - Windows/WHPX only: the file is not built on Linux, so there is no Linux compile check for it.
+
+### 10ao.6 Player shortcuts while the keyboard focus is inside the native screen
+
+- **Symptom.** Ctrl+L / Ctrl+Shift+L did nothing with the focus in the native display; they worked with the focus on the Screen tab
+  (VNC) or elsewhere in the window.
+- **Reproduced** with real input (`fix-050/hotkey_check.py`: `SendInput` with scan codes, `KEYEVENTF_SCANCODE`, a mouse click into the
+  screen for the focus; Android7 and Android11): Ctrl+L, Ctrl+Shift+L, Ctrl+Shift+I opened nothing (`hotkey_before.txt`).
+- **Cause.** The native screen is QEMU's own child window inside the player. Keys typed into it go to QEMU's window procedure (and to
+  Xlib on Linux) and from there to the guest or the controls channel; Qt never sees them, so no `QAction` shortcut fires. This holds
+  for every shortcut of the player, not only these two.
+- **The shortcuts** (all `QAction`s of `PlayerWindow`): Ctrl+L open a web address in Android, Ctrl+Shift+L launch an app by package
+  name, Ctrl+Shift+R rotate, Ctrl+S screenshot, Ctrl+I install APK, Ctrl+Shift+F Files, Ctrl+Shift+I Import files, Ctrl+Shift+P pop
+  the screen out / back.
+- **Decision: they are reserved by the player.** The front-end tells QEMU its combinations over the controls channel (`hot <mods << 10 |
+  evdev> ...`, mods 1 Ctrl, 2 Shift, 4 Alt; up to 32; sent at each connect by `Engine.set_hotkeys`). `gr_render.c` `gr_input_key`
+  (the one place both the Win32 child window and the X11 path end up, in evdev codes) tracks the modifiers from the key stream, and a
+  press whose exact modifier set matches goes out as `H <index>` instead of to the guest; its auto-repeats and its release are taken
+  too. The front-end triggers the `QAction` (`PlayerWindow._on_hotkey`, queued, so the dialog does not run inside the channel's read
+  slot). It also works from the popped-out screen window. The modifier keys themselves still reach the guest (a lone Ctrl does
+  nothing in Android); the letter does not. A plain letter, or any other modifier combination, is untouched.
+- **One exception, for games.** A plain Ctrl+key (not Ctrl+Shift) yields to the game controls when they map that key: Ctrl (crouch) +
+  S (back) in a shooter must not take a screenshot. Ctrl+Shift combinations are always the player's.
+- Windows: a key event that arrives with scan code 0 (injected by virtual key only) used to be dropped; the scan code is now derived
+  with `MapVirtualKeyW`, so such input reaches the guest or a shortcut like any other.
+- **Verified** on Android11 with the fixed build (`hotkey_check.py` + the guest's own `getevent`, `a11_getevent_hotkeys.txt`):
+  Ctrl+L opens "Open in Android", Ctrl+Shift+L "Launch app", Ctrl+Shift+I the import file dialog, the focus being re-clicked into the
+  screen before each chord; the guest saw 3 x LeftCtrl and 2 x LeftShift (down/up) and **no** L or I from the three chords, and
+  exactly one L (down/up) from the plain L pressed afterwards (no dialog). Linux: `gr_render.c`/`bst_vmsg.c` compile in
+  OpenStacksDev (`qemu_build_linux.log`); the X11 path shares `gr_input_key` and was not run there. Not run live: Ctrl+S, Ctrl+I,
+  Ctrl+Shift+R/F/P (same path, codes checked by the selftest), the controls yield rule.

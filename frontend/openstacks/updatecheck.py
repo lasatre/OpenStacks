@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
@@ -55,13 +56,34 @@ def _save(path: Path, st: dict) -> None:
         pass
 
 
+HOSTS = ("api.github.com", "github.com")
+
+
+def _host_ok(url: str) -> bool:
+    u = urllib.parse.urlsplit(url)
+    return u.scheme == "https" and (u.hostname or "").lower() in HOSTS
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is followed only to https on api.github.com / github.com."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_ok(newurl):
+            raise OSError(f"refusing redirect to {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(req: urllib.request.Request, timeout: float):
+    return urllib.request.build_opener(_SafeRedirect()).open(req, timeout=timeout)
+
+
 def fetch_latest(timeout: float = 6.0) -> Optional[dict]:
     """The latest release's {tag, url, name} from GitHub, or None on any failure."""
     req = urllib.request.Request(API, headers={
         "User-Agent": f"OpenStacks-update-check/{__version__}",
         "Accept": "application/vnd.github+json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             d = json.loads(r.read(1 << 20).decode("utf-8"))
     except Exception:       # noqa: BLE001 - offline, 403/429 rate limit, 404, bad JSON: silent
         return None

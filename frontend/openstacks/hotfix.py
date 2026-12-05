@@ -1,32 +1,45 @@
-"""Front-end side of the app-hotfix data refresh (NOTES 10aj.2; the logic is patches/_hpp.py).
+"""Front-end side of the app-hotfix data refresh (NOTES 10aj.2, 10aj.6; the logic is patches/_hpp.py).
 
 Rules (which games get BlueStacks' hotfix hook) and the hook library are fetched from
 BlueStacks' own servers at most once a day, when an instance starts, unless the global setting
-`online_refresh` is off. A refresh changes the image's patch fingerprint, so images.ensure_patched
-then re-patches the boot ramdisk before QEMU starts. Offline: the committed snapshot and the
-last cached copy are used."""
+`online_refresh` is off. A refresh that changes what would be shipped changes the image's patch
+fingerprint, so images.ensure_patched then re-patches the boot ramdisk before QEMU starts.
+Offline: the committed snapshot and the last cached copy are used. A library that is not on the
+committed list of known hashes is not shipped unless `follow_lib_updates` is on."""
 from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Optional
 
 from . import images, paths
 
 
 def configure(g) -> None:
-    """Apply the global setting to images.apply_patches (env switches for the patch)."""
+    """Apply the global settings to images.apply_patches (env switches for the patch). Called
+    when the manager / player opens, after the Settings dialog is saved, and at each start."""
     images.ONLINE_REFRESH = bool(getattr(g, "online_refresh", True))
+    images.FOLLOW_LIB_UPDATES = bool(getattr(g, "follow_lib_updates", False))
 
 
-def refresh_if_due(image: str, g) -> list[str]:
-    """Daily refresh of the rules and of `image`'s lib. Returns notes for the launch warnings
-    (only when something changed). Never raises."""
+def refresh_if_due(image: str, g, progress: Optional[Callable[[str], None]] = None) -> list[str]:
+    """Daily refresh of the rules and of `image`'s lib (20 s in all for each). Returns notes for
+    the launch warnings (only when something changed or was refused). Never raises."""
     configure(g)
     if not images.ONLINE_REFRESH:
         return []
     try:
         hpp = images._hpp_module()
-        msgs = [hpp.refresh_rules(), hpp.refresh_lib(image)]
+        due = hpp.due("rules") or hpp.due(f"lib:{image}")
+        if due and progress:
+            progress("Checking BlueStacks' app-compatibility data...")
+        build = images.manifest_build(image, Path(g.resolved_assets_dir(image)).parent)
+        msgs = [hpp.refresh_rules(), hpp.refresh_lib(image, client_build=build)]
+        if due and progress:
+            progress("; ".join(m for m in msgs if "checked within" not in m)[:200])
     except Exception:       # noqa: BLE001
         return []
-    return [f"app hotfix data: {m}" for m in msgs if any(w in m for w in ("fetched", "updated"))]
+    return [f"app hotfix data: {m}" for m in msgs
+            if any(w in m for w in ("fetched", "updated", "NOT shipped"))]
 
 
 def dry_run(image_names: list[str], fetch: bool = True) -> list[str]:
@@ -40,9 +53,10 @@ def dry_run(image_names: list[str], fetch: bool = True) -> list[str]:
     out.append("cache: " + (f"{len(cached['packages'])} packages, config db "
                             f"{cached['source']['stamp']}" if cached else "empty"))
     if fetch:
-        url, stamp = hpp.config_db_location()
+        dl = hpp.Deadline()
+        url, stamp = hpp.config_db_location(dl)
         out.append(f"server: {url} (stamp {stamp})")
-        new = hpp.fetch_rules(have_stamp=0)
+        new = hpp.fetch_rules(dl, have_stamp=0)
         d = hpp.diff_rules(snap["packages"], new["packages"])
         out.append(f"fetched: {len(new['packages'])} hotfix packages of "
                    f"{new['source']['packages_total']} in the db")
@@ -52,16 +66,28 @@ def dry_run(image_names: list[str], fetch: bool = True) -> list[str]:
                                          else "the snapshot (not newer)"))
     for n in image_names:
         have = hpp.lib_cached(n)
-        line = f"{n}: cached lib " + (have[2]["so_version"] if have else "none")
+        build = images.manifest_build(n)
+        line = f"{n} (client build {build or '?'}): cached lib " + (have[2]["so_version"] if have else "none")
         if fetch:
             try:
-                for pv in [hpp.PLAYER_VERSION, *hpp.FALLBACK_PLAYER_VERSIONS]:
-                    ver, cdn = hpp.lib_query(n, pv)
+                asks = [hpp.PLAYER_VERSION] + (list(hpp.FALLBACK_PLAYER_VERSIONS)
+                                               if hpp.fallback_allowed(build) else [])
+                for pv in asks:
+                    dl = hpp.Deadline()
+                    ver, cdn = hpp.lib_query(n, pv, dl)
                     if cdn:
-                        line += f"; server serves {ver} to client {pv}"
+                        _, _, body = hpp._get(cdn, dl, limit=hpp.MAX_LIB)
+                        _, data = hpp.validate_lib_zip(n, body)
+                        import hashlib
+                        sha = hashlib.sha256(data).hexdigest()
+                        line += (f"; server serves {ver} to client {pv}, sha256 {sha[:16]}... "
+                                 + ("= on the known list (would be shipped)" if hpp.is_known(n, ver, sha)
+                                    else "NOT on the known list (kept out)"))
                         break
                 else:
-                    line += "; server serves none"
+                    line += "; server serves none" + (
+                        " (5.22-only lib not used for this image's build)" if n == "Tiramisu64"
+                        and not hpp.fallback_allowed(build) else "")
             except Exception as e:     # noqa: BLE001
                 line += f"; query failed ({e})"
         out.append(line)

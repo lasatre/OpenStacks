@@ -1323,6 +1323,8 @@ class PlayerWindow(QMainWindow):
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
+        from . import hotfix
+        hotfix.configure(store.global_settings)      # online_refresh / follow_lib_updates (10aj.6)
         self.setWindowTitle("OpenStacks Player")
         self.resize(1280, 760)
 

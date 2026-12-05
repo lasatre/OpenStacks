@@ -311,10 +311,12 @@ def extract(exe: Path, staging: Path, progress: Optional[ProgressFn] = None,
 
 # -- 3. patch hook ----------------------------------------------------------------------
 ONLINE_REFRESH = True     # the global setting online_refresh (hotfix.configure); False: no fetches
+FOLLOW_LIB_UPDATES = False  # the global setting follow_lib_updates: ship unlisted libhpp versions
 
 
 def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = None,
-                  refresh: bool = False) -> list[str]:
+                  refresh: bool = False, client_build: str = "",
+                  accept_new_lib: bool = False) -> list[str]:
     """Run patches/all/*.py then patches/<Image>/*.py (name order) against the extracted
     files. Each patch module defines `apply(image_dir: Path, image: str) -> None`.
     Returns the names of the patches applied (recorded in the manifest)."""
@@ -328,6 +330,12 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
     # the app-hotfix patch's network use (patches/_hpp.py): refresh = --repatch asked for the
     # current rules and lib; the setting online_refresh = off turns it all off
     os.environ["OST_HPP_REFRESH"] = "1" if refresh and ONLINE_REFRESH else "0"
+    os.environ["OST_HPP_CLIENT_BUILD"] = client_build       # decides the 5.22-only lib (10aj.6)
+    for key, on in (("OST_HPP_ACCEPT", accept_new_lib), ("OST_HPP_FOLLOW", FOLLOW_LIB_UPDATES)):
+        if on:
+            os.environ[key] = "1"
+        else:
+            os.environ.pop(key, None)
     if not ONLINE_REFRESH:
         os.environ["OST_HPP_OFFLINE"] = "1"
         os.environ["OST_HPP_OFFLINE_SET_BY"] = "images"
@@ -344,7 +352,17 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
     return done
 
 
-def patch_fingerprint(image: str) -> str:
+def manifest_build(image: str, out_root: Path = ASSETS_ROOT) -> str:
+    """The BlueStacks client build an installed image was downloaded from ("" if unknown)."""
+    try:
+        man = json.loads((out_root / image / "manifest.json").read_text(encoding="utf-8"))
+        return str(man.get("source", {}).get("client_build", ""))
+    except (OSError, ValueError):
+        return ""
+
+
+def patch_fingerprint(image: str, client_build: Optional[str] = None,
+                      out_root: Path = ASSETS_ROOT) -> str:
     """Hash of everything the patches of `image` are made of (scripts, helpers, assets), so
     an installed image can tell that a newer OpenStacks patches it differently."""
     h = hashlib.sha256()
@@ -357,7 +375,9 @@ def patch_fingerprint(image: str) -> str:
     for p in files:
         h.update(f"{p.parent.name}/{p.name}|{p.stat().st_size}|".encode())
         h.update(p.read_bytes())
-    h.update(_hpp_state(image).encode())      # fetched rules / lib: a refresh re-patches
+    if client_build is None:
+        client_build = manifest_build(image, out_root)
+    h.update(_hpp_state(image, client_build).encode())   # shipped rules / lib: a change re-patches
     return h.hexdigest()
 
 
@@ -369,9 +389,9 @@ def _hpp_module():
     return _hpp
 
 
-def _hpp_state(image: str) -> str:
+def _hpp_state(image: str, client_build: str = "") -> str:
     try:
-        return _hpp_module().state_token(image)
+        return _hpp_module().state_token(image, client_build)
     except Exception:       # noqa: BLE001 - a fingerprint must never break a start
         return ""
 
@@ -386,7 +406,8 @@ def ensure_patched(image: str, out_root: Path = ASSETS_ROOT) -> Optional[list[st
         return None
     man = json.loads(man_path.read_text(encoding="utf-8"))
     src = man.get("source", {})
-    if "patches" not in src or src.get("patch_fingerprint") == patch_fingerprint(image):
+    if "patches" not in src or src.get("patch_fingerprint") == patch_fingerprint(
+            image, str(src.get("client_build", "")), out_root):
         return None
     return repatch(image, out_root=out_root)
 
@@ -481,18 +502,22 @@ def kernel_version(kernel: Path) -> tuple[int, int]:
 
 def uses_mt_touch(kernel: Path) -> bool:
     """Does this image's bstinput.ko take the multi-touch frame (type 5, bstvmsg touch-mt=on)
-    instead of the 16-slot type 2? Read from the module itself (it carries the
-    `inpMtTouchDispatch` symbol): the kernel's version is no guide, 5.22.296's Pie64 has a
-    4.19 kernel and type 5 only (NOTES 10aj.1). Without a readable ramdisk: kernel >= 5."""
-    for name in ("initramfs.orig.bin", "initramfs.bin"):
-        rd = kernel.parent / name
-        try:
-            data = __import__("gzip").decompress(rd.read_bytes())
-        except (OSError, EOFError, zlib.error):
-            continue
-        i = data.find(b"bstinput")
-        if i >= 0:
-            return b"inpMtTouchDispatch" in data
+    instead of the 16-slot type 2? Read from the module itself (the ELF boot/bstmods/bstinput.ko
+    in the ramdisk carries the `inpMtTouchDispatch` symbol): the kernel's version is no guide,
+    5.22.296's Pie64 has a 4.19 kernel and type 5 only (NOTES 10aj.1). No readable ELF module
+    (unusual ramdisk, renamed file): the old rule, kernel >= 5."""
+    try:
+        _hpp_module()                         # puts patches/ on sys.path
+        from _lib import Ramdisk
+        for name in ("initramfs.orig.bin", "initramfs.bin"):
+            rd = kernel.parent / name
+            if not rd.exists():
+                continue
+            data = Ramdisk.load(rd).read("boot/bstmods/bstinput.ko")
+            if data[:4] == b"\x7fELF":
+                return b"inpMtTouchDispatch" in data
+    except Exception:       # noqa: BLE001 - not found / not a cpio: fall back
+        pass
     return kernel_version(kernel)[0] >= 5
 
 
@@ -574,9 +599,9 @@ def install_image(name: str, progress: Optional[ProgressFn] = None,
     staging = CACHE_DIR / f"{name}.staging"
     extract(exe, staging, progress=progress, cancel=cancel)
     cut_boot_files(staging)
-    patches = apply_patches(staging, name, progress=progress)
+    patches = apply_patches(staging, name, progress=progress, client_build=info.build)
     src = {"from": "download", "url": info.url, "client_build": info.build,
-           "md5": info.md5, "patches": patches, "patch_fingerprint": patch_fingerprint(name)}
+           "md5": info.md5, "patches": patches, "patch_fingerprint": patch_fingerprint(name, info.build)}
     out = build_assets(staging, name, out_root=out_root, move=True, source=src,
                        progress=progress)
     shutil.rmtree(staging, ignore_errors=True)
@@ -594,37 +619,73 @@ def cut_boot_files(d: Path) -> None:
     (d / "initramfs.orig.bin").write_bytes(initrd)
 
 
+class _RepatchLock:
+    """One re-patch per image at a time (two instances of an image starting together, or the
+    CLI next to the app): an O_EXCL lock file in the asset dir; a lock older than 15 minutes is
+    stale (a crashed run) and taken over."""
+
+    def __init__(self, out: Path):
+        self.path = out / ".repatch.lock"
+
+    def __enter__(self):
+        for _ in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > 900:
+                        self.path.unlink()
+                        continue
+                except OSError:
+                    pass
+                raise RuntimeError(f"{self.path.parent.name}: another re-patch is running")
+        raise RuntimeError(f"{self.path.parent.name}: cannot take the re-patch lock")
+
+    def __exit__(self, *exc):
+        self.path.unlink(missing_ok=True)
+
+
 def repatch(image: str, out_root: Path = ASSETS_ROOT,
-            progress: Optional[ProgressFn] = None, refresh: bool = False) -> list[str]:
+            progress: Optional[ProgressFn] = None, refresh: bool = False,
+            accept_new_lib: bool = False) -> list[str]:
     """Re-run the patches on an installed image from its pristine ramdisk (no download).
-    Patches that edit Root.vhd are not re-applied here (only ramdisk-level patches)."""
+    Patches that edit Root.vhd are not re-applied here (only ramdisk-level patches).
+    One at a time per image (lock file); the ramdisk is replaced by a rename."""
     out = out_root / image
-    orig = out / "initramfs.orig.bin"
-    if not orig.exists():
-        # assets made before patching existed: the current ramdisk is the original
-        data = (out / "initramfs.bin").read_bytes()
-        if b"/boot/ost/ost_boot.sh" in __import__("gzip").decompress(data):
-            raise RuntimeError(f"{image}: no initramfs.orig.bin and the ramdisk is already "
-                               "patched; re-run prepare_assets for this image")
-        orig.write_bytes(data)
-    work = CACHE_DIR / f"{image}.repatch"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    for name in ("kernel.bin", f"oem_{image}.cfg", "Android.bstk.in"):
-        if (out / name).exists():
-            shutil.copy2(out / name, work / name)
-    shutil.copy2(orig, work / "initramfs.bin")
-    patches = apply_patches(work, image, progress=progress, refresh=refresh)
-    shutil.copy2(work / "initramfs.bin", out / "initramfs.bin")
-    shutil.rmtree(work, ignore_errors=True)
-    man_path = out / "manifest.json"
-    man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
-    man.setdefault("source", {})["patches"] = patches
-    man["source"]["patch_fingerprint"] = patch_fingerprint(image)
-    man["patched"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    man.setdefault("files", {})["initramfs.bin"] = _sha256(out / "initramfs.bin")
-    man_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
-    return patches
+    with _RepatchLock(out):
+        orig = out / "initramfs.orig.bin"
+        if not orig.exists():
+            # assets made before patching existed: the current ramdisk is the original
+            data = (out / "initramfs.bin").read_bytes()
+            if b"/boot/ost/ost_boot.sh" in __import__("gzip").decompress(data):
+                raise RuntimeError(f"{image}: no initramfs.orig.bin and the ramdisk is already "
+                                   "patched; re-run prepare_assets for this image")
+            orig.write_bytes(data)
+        build = manifest_build(image, out_root)
+        work = CACHE_DIR / f"{image}.repatch"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        for name in ("kernel.bin", f"oem_{image}.cfg", "Android.bstk.in"):
+            if (out / name).exists():
+                shutil.copy2(out / name, work / name)
+        shutil.copy2(orig, work / "initramfs.bin")
+        patches = apply_patches(work, image, progress=progress, refresh=refresh,
+                                client_build=build, accept_new_lib=accept_new_lib)
+        tmp = out / "initramfs.bin.new"
+        shutil.copy2(work / "initramfs.bin", tmp)
+        os.replace(tmp, out / "initramfs.bin")
+        shutil.rmtree(work, ignore_errors=True)
+        man_path = out / "manifest.json"
+        man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
+        man.setdefault("source", {})["patches"] = patches
+        man["source"]["patch_fingerprint"] = patch_fingerprint(image, build, out_root)
+        man["patched"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        man.setdefault("files", {})["initramfs.bin"] = _sha256(out / "initramfs.bin")
+        man_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        return patches
 
 
 def _cli_progress(stage: str, done: int, total: int) -> None:

@@ -358,12 +358,17 @@ class InstanceEditDialog(QDialog):
 class ManagerWindow(QMainWindow):
     micFailed = Signal(str)             # set-microphone worker -> GUI thread
     updateFound = Signal(object)        # update-check thread -> GUI thread (NOTES 10aj.3)
+    statusMsg = Signal(str)             # launch worker (hotfix refresh) -> status bar
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.store = Store()
         # the shutdown's guest sync uses the configured adb (NOTES 10af.1)
         qemu_engine.adb_path = self.store.global_settings.resolved_adb_path() or None
+        from . import hotfix
+        hotfix.configure(self.store.global_settings)    # online_refresh etc. for image installs too
+        self.statusMsg.connect(lambda m: self.statusBar().showMessage(m, 15000))
+        qemu_engine.status = self.statusMsg.emit
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 

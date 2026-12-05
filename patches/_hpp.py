@@ -23,6 +23,11 @@ Header: `User-Agent: OpenStacks-patch/1.0` and nothing else of note. BlueStacks'
 a form with guid, install_id, machine_id, account id, installed apps and more; none of it is
 needed and none is sent.
 
+Every hop is checked: an answer that redirects anywhere but https://*.bluestacks.com is refused.
+The lib is also pinned: a fetched libhpp is only shipped when its sha256 is on the committed list
+patches/assets/hpp_known_libs.json (NOTES 10aj.6); an unlisted one needs --accept-new-hpp-lib
+(OST_HPP_ACCEPT=1) or the global setting follow_lib_updates (OST_HPP_FOLLOW=1).
+
 Switch: the app's global setting "Keep app compatibility data up to date" (instances.conf
 `online_refresh`), or OST_HPP_OFFLINE=1 in the environment, turns every call off; the committed
 snapshot and whatever is cached are used.
@@ -32,6 +37,7 @@ Pure standard library; imported by the patch and by the front-end (openstacks/ho
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -46,16 +52,24 @@ CLOUD = "https://cloud.bluestacks.com"
 CONFIG_INFO = CLOUD + "/get_config_file_info"
 LIB_API = CLOUD + "/app_player/get_patch_so_file"
 UA = "OpenStacks-patch/1.0"
-# the client build we report as bst.version (frontend/openstacks/bstprops.py)
+ALLOWED_SUFFIXES = (".bluestacks.com",)      # every hop must be https on one of these
+# The client build asked for by default (what a 5.21.550 install is). An instance may report a
+# different bst.version (Instance.bst_version, 10aj.5); the lib answer does not depend on that.
 PLAYER_VERSION = "5.21.550.1031"
-# Tiramisu64's lib is only served to 5.22+ clients (the 5.21 answer is empty): ask again
-# with this build when the reported one gets nothing
+# Tiramisu64's lib is only served to 5.22+ clients (the 5.21 answer is empty). Asking again as
+# this build is only done for images installed from a client build >= FALLBACK_MIN_BUILD
+# (their manifest's client_build), or with OST_HPP_FALLBACK=1: older Tiramisu64 images get none.
 FALLBACK_PLAYER_VERSIONS = ("5.22.296.1002",)
+FALLBACK_MIN_BUILD = (5, 22, 296)
 SNAPSHOT = Path(__file__).resolve().parent / "assets" / "hpp_hotfix_rules.json"
+KNOWN_LIBS = Path(__file__).resolve().parent / "assets" / "hpp_known_libs.json"
 STAMP_RE = re.compile(r"\.config\.db_(\d+)$")
+LIB_NAME_RE = re.compile(r"(?:.*/)?libhpp(32|64)\.so$")
 MAX_DB = 32 << 20
+MAX_LIB = 16 << 20            # uncompressed (and the zip's download) cap
 DAY = 24 * 3600
 RETRY = 3600                    # after a failed attempt (offline): try again in an hour
+BUDGET = 20.0                   # seconds for one whole refresh (rules, or one image's lib)
 
 
 def deps() -> Path:
@@ -67,6 +81,77 @@ def offline() -> bool:
     return os.environ.get("OST_HPP_OFFLINE") == "1"
 
 
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write next to the target, then rename over it: a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+# -- network: https on *.bluestacks.com on every hop, one deadline for the whole refresh -----
+class Deadline:
+    def __init__(self, seconds: float = BUDGET):
+        self.end = time.monotonic() + seconds
+
+    def left(self) -> float:
+        r = self.end - time.monotonic()
+        if r <= 0:
+            raise IOError("refresh took too long (deadline passed)")
+        return r
+
+    def timeout(self, cap: float = 15.0) -> float:
+        return max(0.5, min(cap, self.left()))
+
+
+def host_ok(url: str, suffixes=ALLOWED_SUFFIXES) -> bool:
+    u = urllib.parse.urlsplit(url)
+    h = (u.hostname or "").lower()
+    return u.scheme == "https" and bool(h) and any(h == x.lstrip(".") or h.endswith(x)
+                                                   for x in suffixes)
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses a redirect to anything that is not https on an allowed host (urllib would
+    follow any scheme/host the server names)."""
+
+    def __init__(self, suffixes=ALLOWED_SUFFIXES):
+        self.suffixes = suffixes
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not host_ok(newurl, self.suffixes):
+            raise IOError(f"refusing redirect to {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _get(url: str, dl: Deadline, follow: bool = True, limit: int = MAX_DB):
+    """(status, headers, body). Refuses non-https / foreign hosts (also after redirects) and
+    bodies over `limit` (an error, not a silent cut)."""
+    if not host_ok(url):
+        raise IOError(f"refusing {url!r}")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
+    opener = urllib.request.build_opener(SafeRedirect() if follow else _NoRedirect())
+    try:
+        with opener.open(req, timeout=dl.timeout()) as r:
+            buf = bytearray()
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > limit:
+                    raise IOError(f"answer larger than {limit} bytes")
+                dl.left()
+            return r.status, dict(r.headers), bytes(buf)
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), b""
+
+
 # -- small state file: when did we last ask ------------------------------------------------
 def _state() -> dict:
     try:
@@ -76,9 +161,7 @@ def _state() -> dict:
 
 
 def _save_state(st: dict) -> None:
-    d = deps()
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "state.json").write_text(json.dumps(st, indent=1), encoding="utf-8")
+    _atomic_write(deps() / "state.json", json.dumps(st, indent=1).encode("utf-8"))
 
 
 def due(key: str, now: float | None = None) -> bool:
@@ -91,14 +174,18 @@ def due(key: str, now: float | None = None) -> bool:
 
 
 def _mark(key: str, ok: bool, now: float | None = None, **info) -> None:
-    now = time.time() if now is None else now
-    st = _state()
-    e = st.setdefault(key, {})
-    e["tried"] = now
-    if ok:
-        e["ok"] = now
-    e.update(info)
-    _save_state(st)
+    """Record an attempt. Never raises: a read-only cache dir must not fail a re-patch."""
+    try:
+        now = time.time() if now is None else now
+        st = _state()
+        e = st.setdefault(key, {})
+        e["tried"] = now
+        if ok:
+            e["ok"] = now
+        e.update(info)
+        _save_state(st)
+    except OSError:
+        pass
 
 
 # -- the rules --------------------------------------------------------------------------
@@ -130,6 +217,13 @@ def effective_rules() -> tuple[list[dict], str, int]:
     return snap["packages"], f"committed snapshot (config db {sstamp})", sstamp
 
 
+def rules_hash() -> str:
+    """Identity of the rules that would be shipped (not of the db stamp: a newer db with the
+    same hotfix rules changes nothing and must not re-patch)."""
+    pk = effective_rules()[0]
+    return hashlib.sha256(json.dumps(pk, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def hotfix_subset(db: dict) -> list[dict]:
     """The packages of a config db that have a "hotfix": "true" rule, reduced to those rules
     (same shape as the committed snapshot). Sorted by package name."""
@@ -144,41 +238,30 @@ def hotfix_subset(db: dict) -> list[dict]:
     return out
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):
-        return None
-
-
-def _get(url: str, timeout: float, follow: bool = True, limit: int = MAX_DB):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
-    opener = urllib.request.build_opener() if follow else urllib.request.build_opener(_NoRedirect)
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), r.read(limit + 1)
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), b""
-
-
-def config_db_location(timeout: float = 8) -> tuple[str, int]:
-    """(url, unix time) of the current config db: the redirect target of get_config_file_info."""
-    code, hdr, _ = _get(CONFIG_INFO, timeout, follow=False)
+def config_db_location(dl: Deadline | None = None) -> tuple[str, int]:
+    """(url, unix time) of the current config db: the redirect target of get_config_file_info.
+    Must be https on *.bluestacks.com with a plausible stamp (not in the future)."""
+    code, hdr, _ = _get(CONFIG_INFO, dl or Deadline(), follow=False)
     loc = {k.lower(): v for k, v in hdr.items()}.get("location", "")
-    host = urllib.parse.urlsplit(loc).hostname or ""
     m = STAMP_RE.search(urllib.parse.urlsplit(loc).path)
-    if code not in (301, 302, 307) or not m or not host.endswith(".bluestacks.com"):
+    if code not in (301, 302, 307) or not m or not host_ok(loc):
         raise IOError(f"unexpected answer from get_config_file_info: {code} {loc!r}")
-    return loc, int(m.group(1))
+    stamp = int(m.group(1))
+    if stamp > time.time() + DAY:
+        raise IOError(f"config db stamp {stamp} is in the future")
+    return loc, stamp
 
 
-def fetch_rules(timeout: float = 15, have_stamp: int = 0) -> dict | None:
+def fetch_rules(dl: Deadline | None = None, have_stamp: int = 0) -> dict | None:
     """Download the current config db and reduce it to the hotfix rules. None when the
     server's db is not newer than `have_stamp`. Raises IOError on anything odd."""
-    url, stamp = config_db_location(timeout)
+    dl = dl or Deadline()
+    url, stamp = config_db_location(dl)
     if stamp <= have_stamp:
         return None
-    code, _, body = _get(url, max(timeout, 30))
-    if code != 200 or len(body) > MAX_DB:
-        raise IOError(f"config db download failed: {code}, {len(body)} bytes")
+    code, _, body = _get(url, dl)
+    if code != 200:
+        raise IOError(f"config db download failed: {code}")
     db = json.loads(body.decode("utf-8"))
     pk = hotfix_subset(db)
     base = len(snapshot().get("packages", []))
@@ -188,27 +271,24 @@ def fetch_rules(timeout: float = 15, have_stamp: int = 0) -> dict | None:
                        "fetched": time.strftime("%Y-%m-%d")}, "packages": pk}
 
 
-def refresh_rules(force: bool = False, timeout: float = 15) -> str:
+def refresh_rules(force: bool = False, seconds: float = BUDGET) -> str:
     """Fetch the rules into the cache when due (or forced). Returns a one-line status.
-    Never raises: offline means the snapshot / the older cache stays in use."""
+    Never raises: offline, a bad answer or an unwritable cache mean the snapshot / the older
+    cache stays in use."""
     if offline():
         return "rules: online refresh is off"
     if not force and not due("rules"):
         return "rules: checked within the last day"
     try:
         have = max(snapshot_stamp(), int((cached_rules() or {}).get("source", {}).get("stamp", 0)))
-        new = fetch_rules(timeout, have_stamp=have)
-    except Exception as e:      # noqa: BLE001 - offline, rate limit, bad file: keep what we have
+        new = fetch_rules(Deadline(seconds), have_stamp=have)
+        _mark("rules", True, error="")
+        if new is None:
+            return f"rules: up to date ({effective_rules()[1]})"
+        _atomic_write(deps() / "rules.json", json.dumps(new, indent=1).encode("utf-8"))
+    except Exception as e:      # noqa: BLE001 - offline, rate limit, bad file, read-only cache
         _mark("rules", False, error=str(e)[:200])
         return f"rules: refresh failed ({e}); using {effective_rules()[1]}"
-    _mark("rules", True, error="")
-    if new is None:
-        return f"rules: up to date ({effective_rules()[1]})"
-    d = deps()
-    d.mkdir(parents=True, exist_ok=True)
-    tmp = d / "rules.json.tmp"
-    tmp.write_text(json.dumps(new, indent=1), encoding="utf-8")
-    tmp.replace(d / "rules.json")
     return f"rules: fetched {len(new['packages'])} hotfix packages (config db {new['source']['stamp']})"
 
 
@@ -225,8 +305,37 @@ def lib_dir(image: str) -> Path:
     return deps() / image
 
 
-def lib_cached(image: str) -> tuple[str, bytes, dict] | None:
-    """(file name, bytes, info) of the cached lib, or None."""
+def known_libs() -> dict:
+    try:
+        return json.loads(KNOWN_LIBS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def is_known(image: str, version: str, sha: str) -> bool:
+    return (known_libs().get(image) or {}).get(version) == sha
+
+
+def _build_tuple(build: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(x) for x in build.split("."))
+    except ValueError:
+        return ()
+
+
+def fallback_allowed(client_build: str = "") -> bool:
+    """May this image be given the lib that is only served to 5.22+ clients? Only when it was
+    installed from a client build >= 5.22.296 (its manifest's client_build), or on request."""
+    if os.environ.get("OST_HPP_FALLBACK") == "1":
+        return True
+    b = _build_tuple(client_build or os.environ.get("OST_HPP_CLIENT_BUILD", ""))
+    return bool(b) and b[:3] >= FALLBACK_MIN_BUILD
+
+
+def lib_cached(image: str, client_build: str | None = None) -> tuple[str, bytes, dict] | None:
+    """(file name, bytes, info) of the cached lib, or None. A lib that was fetched under the
+    5.22 fallback only counts for images allowed to use it (client_build=None: no such check,
+    for inspection)."""
     d = lib_dir(image)
     so, info = d / "lib.so", d / "version.txt"
     if not so.exists():
@@ -234,79 +343,114 @@ def lib_cached(image: str) -> tuple[str, bytes, dict] | None:
     lines = info.read_text().splitlines() if info.exists() else []
     meta = {"so_version": lines[0] if lines else "", "sha256": lines[1] if len(lines) > 1 else "",
             "player_version": lines[4] if len(lines) > 4 else ""}
+    if client_build is not None and meta["player_version"] in FALLBACK_PLAYER_VERSIONS \
+            and not fallback_allowed(client_build):
+        return None
     name = lines[3] if len(lines) > 3 and lines[3] else "libhpp64.so"
     return name, so.read_bytes(), meta
 
 
-def lib_query(image: str, player_version: str, timeout: float = 15) -> tuple[str, str]:
+def lib_query(image: str, player_version: str, dl: Deadline | None = None) -> tuple[str, str]:
     """(so_version, cdn url) the cloud serves for this image + client build ("", "" = none)."""
     q = urllib.parse.urlencode({"oem": "nxt", "player_version": player_version,
                                 "android_image": image})
-    code, _, body = _get(f"{LIB_API}?{q}", timeout, limit=1 << 16)
+    code, _, body = _get(f"{LIB_API}?{q}", dl or Deadline(), limit=1 << 16)
     if code != 200:
         raise IOError(f"get_patch_so_file: HTTP {code}")
     meta = json.loads(body.decode() or "null") or {}
     ver, cdn = meta.get("so_version") or "", meta.get("so_file_cdn_url") or ""
-    if cdn:
-        u = urllib.parse.urlsplit(cdn)
-        if u.scheme != "https" or not (u.hostname or "").endswith(".bluestacks.com") \
-                or not re.fullmatch(r"v?[0-9][0-9A-Za-z._-]{0,30}", ver):
-            raise IOError(f"refusing odd hotfix lib answer: {ver!r} {cdn!r}")
+    if cdn and (not host_ok(cdn) or not re.fullmatch(r"v?[0-9][0-9A-Za-z._-]{0,30}", ver)):
+        raise IOError(f"refusing odd hotfix lib answer: {ver!r} {cdn!r}")
     return ver, cdn
 
 
-def refresh_lib(image: str, force: bool = False, timeout: float = 15) -> str:
-    """Make the cache hold the newest lib BlueStacks serves for `image`. Never raises."""
+def validate_lib_zip(image: str, body: bytes) -> tuple[str, bytes]:
+    """(member name, .so bytes) of a lib zip, or ValueError: one libhpp32/64.so of the right name
+    for the image, at most MAX_LIB uncompressed, ELF of the right class and machine (Nougat32:
+    32-bit x86, the others x86-64)."""
+    want32 = image == "Nougat32"
+    with zipfile.ZipFile(io.BytesIO(body)) as z:
+        infos = z.infolist()
+        if sum(i.file_size for i in infos) > MAX_LIB or len(infos) > 8:
+            raise ValueError("zip too large or too many members")
+        sos = [i for i in infos if LIB_NAME_RE.fullmatch(i.filename)]
+        if len(sos) != 1:
+            raise ValueError(f"zip must hold exactly one libhpp32/64.so, has {[i.filename for i in infos]}")
+        info = sos[0]
+        if LIB_NAME_RE.fullmatch(info.filename).group(1) != ("32" if want32 else "64"):
+            raise ValueError(f"{info.filename} is the wrong lib for {image}")
+        with z.open(info) as f:
+            data = f.read(MAX_LIB + 1)
+    if len(data) > MAX_LIB or len(data) < 64:
+        raise ValueError("lib size out of range")
+    cls, machine = data[4], int.from_bytes(data[18:20], "little")
+    if data[:4] != b"\x7fELF" or (cls, machine) != ((1, 3) if want32 else (2, 62)):
+        raise ValueError(f"not a {'32-bit x86' if want32 else 'x86-64'} ELF (class {cls}, machine {machine})")
+    return info.filename.rsplit("/", 1)[-1], data
+
+
+def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
+                client_build: str = "", accept: bool = False) -> str:
+    """Make the cache hold the newest lib BlueStacks serves for `image` - when it is on the
+    known list (hpp_known_libs.json); an unlisted one is only taken with accept=True /
+    OST_HPP_ACCEPT=1 / OST_HPP_FOLLOW=1. Never raises."""
     key = f"lib:{image}"
     if offline():
         return f"{image}: online refresh is off"
     if not force and not due(key):
         return f"{image}: lib checked within the last day"
+    accept = accept or os.environ.get("OST_HPP_ACCEPT") == "1" or os.environ.get("OST_HPP_FOLLOW") == "1"
     pin = os.environ.get("OST_HPP_PIN", "")
     try:
-        versions = [os.environ.get("OST_HPP_PLAYER_VERSION", PLAYER_VERSION)]
+        dl = Deadline(seconds)
+        asks = [os.environ.get("OST_HPP_PLAYER_VERSION", PLAYER_VERSION)]
+        if fallback_allowed(client_build):
+            asks += [v for v in FALLBACK_PLAYER_VERSIONS if v not in asks]
         ver = cdn = used = ""
-        for pv in versions + [v for v in FALLBACK_PLAYER_VERSIONS if v not in versions]:
-            ver, cdn = lib_query(image, pv, timeout)
+        for pv in asks:
+            ver, cdn = lib_query(image, pv, dl)
             if cdn and ver:
                 used = pv
                 break
         if not (cdn and ver):
             _mark(key, True, so_version="")
-            return f"{image}: BlueStacks serves no hotfix lib for it"
-        cached = lib_cached(image)
+            return f"{image}: BlueStacks serves no hotfix lib for it" + \
+                   (" (Tiramisu64 images from before client build 5.22.296 get none)"
+                    if image == "Tiramisu64" and len(asks) == 1 else "")
+        cached = lib_cached(image, client_build)
         if cached and cached[2]["so_version"] == ver and not pin:
             _mark(key, True, so_version=ver)
             return f"{image}: lib {ver} is current"
-        d = lib_dir(image)
-        d.mkdir(parents=True, exist_ok=True)
-        zip_path = d / f"{ver}.zip"
-        if not zip_path.exists():
-            code, _, body = _get(cdn, max(timeout, 60), limit=8 << 20)
-            if code != 200 or not body:
-                raise IOError(f"lib download failed: HTTP {code}")
-            zip_path.write_bytes(body)
-        with zipfile.ZipFile(zip_path) as z:
-            files = [(n, z.read(n)) for n in z.namelist() if n.endswith(".so")]
-        if not files or files[0][1][:4] != b"\x7fELF":
-            raise ValueError(f"{cdn}: no ELF .so in the zip")
-        data = files[0][1]
+        code, _, body = _get(cdn, dl, limit=MAX_LIB)
+        if code != 200 or not body:
+            raise IOError(f"lib download failed: HTTP {code}")
+        name, data = validate_lib_zip(image, body)
         got = hashlib.sha256(data).hexdigest()
         if pin and got != pin:
             raise IOError(f"hotfix lib sha256 {got} != pinned {pin}")
-        (d / "lib.so").write_bytes(data)
-        (d / "version.txt").write_text(f"{ver}\n{got}\n{zip_path.name}\n{files[0][0]}\n{used}\n")
-        _mark(key, True, so_version=ver)
-        return f"{image}: lib updated to {ver} (asked as client {used})"
+        listed = is_known(image, ver, got)
+        if not listed and not accept:
+            _mark(key, True, so_version=ver, unlisted=got)
+            return (f"{image}: BlueStacks now serves lib {ver} (sha256 {got[:16]}...), which is not on the "
+                    "known list; NOT shipped. Re-patch with --accept-new-hpp-lib, or turn on "
+                    "'follow BlueStacks lib updates' in Settings, to take it")
+        d = lib_dir(image)
+        _atomic_write(d / f"{ver}.zip", body)
+        _atomic_write(d / "lib.so", data)
+        _atomic_write(d / "version.txt", f"{ver}\n{got}\n{ver}.zip\n{name}\n{used}\n".encode())
+        _mark(key, True, so_version=ver, unlisted="")
+        return f"{image}: lib updated to {ver} (asked as client {used}" + \
+               ("" if listed else f"; NOT on the known list, accepted on request, sha256 {got}") + ")"
     except Exception as e:      # noqa: BLE001
         _mark(key, False, error=str(e)[:200])
-        have = lib_cached(image)
+        have = lib_cached(image, client_build)
         return f"{image}: lib refresh failed ({e}); " + \
             (f"using cached {have[2]['so_version']}" if have else "no cached lib")
 
 
-def state_token(image: str) -> str:
-    """Identity of the data a patched ramdisk was made from (rules stamp + lib sha): part of
-    the image's patch fingerprint, so a refresh re-patches installed images."""
-    lib = lib_cached(image)
-    return f"rules={effective_rules()[2]};lib={(lib[2]['sha256'] if lib else '')[:16]}"
+def state_token(image: str, client_build: str = "") -> str:
+    """Identity of the data a patched ramdisk is made from (a hash of the rules that would be
+    shipped + the lib's sha): part of the image's patch fingerprint, so a refresh that changes
+    either re-patches installed images and one that changes nothing does not."""
+    lib = lib_cached(image, client_build)
+    return f"rules={rules_hash()[:16]};lib={(lib[2]['sha256'] if lib else '')[:16]}"

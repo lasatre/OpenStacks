@@ -71,12 +71,14 @@ ANCHOR = 'log_echo "Starting Android"'
 
 
 def _lib_files(image: str) -> list[tuple[str, bytes]] | None:
-    """The hook lib for `image` from the cache; fetched first when the cache is empty or a
-    refresh was asked for (--repatch sets OST_HPP_REFRESH=1)."""
+    """The hook lib for `image` from the cache; fetched first when the cache has none for this
+    image or a refresh was asked for (--repatch sets OST_HPP_REFRESH=1). The image's client build
+    (OST_HPP_CLIENT_BUILD, from its manifest) decides whether the 5.22-only lib may be used."""
+    build = os.environ.get("OST_HPP_CLIENT_BUILD", "")
     force = os.environ.get("OST_HPP_REFRESH") == "1"
-    if force or _hpp.lib_cached(image) is None:
-        print("30_hpp_hotfix:", _hpp.refresh_lib(image, force=True))
-    have = _hpp.lib_cached(image)
+    if force or _hpp.lib_cached(image, build) is None:
+        print("30_hpp_hotfix:", _hpp.refresh_lib(image, force=True, client_build=build))
+    have = _hpp.lib_cached(image, build)
     return [(have[0], have[1])] if have else None
 
 

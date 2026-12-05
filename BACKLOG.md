@@ -154,9 +154,11 @@ brackets). Move an item to NOTES when it lands.
 - **Magisk extras** - Zygisk is off and modules are untested. Magisk's db read fails early in
   boot, which the per-boot adb-shell grant works around [10t].
 - **Hotfix data: untested corners** - the rules and the lib are refreshed from BlueStacks daily
-  and on `--repatch` [10aj.2]. Open: Android 13 now ships libhpp v2.0.229, which no HPP game has
-  exercised there; there is no UI to force a refresh (`tools/hotfix_refresh.py --update`); rules
-  gated on `prodversion_gte` 5.22+ stay off while we report 5.21.550 [10aj.5].
+  and on `--repatch`, the lib only when its hash is on `patches/assets/hpp_known_libs.json`
+  [10aj.2, 10aj.6]. Open: images from 5.22.296 (new Tiramisu64) ship libhpp v2.0.229, which no HPP game has
+  exercised; the known-lib list needs a line (and an OpenStacks release) per new BlueStacks lib, there is no
+  UI to force a refresh (`tools/hotfix_refresh.py --update`); rules gated on `prodversion_gte` 5.22+ stay
+  off while we report 5.21.550 [10aj.5].
 - **houdini crashes loading a Minecraft world from an ARM-only APK** (#26) - a modded APK
   with only `lib/arm64-v8a` runs all of Minecraft through houdini (the official APK has
   x86_64 and runs natively). Loading a world, houdini dereferences a bad guest pointer
@@ -174,8 +176,8 @@ brackets). Move an item to NOTES when it lands.
   string in its HD-MultiInstanceManager.exe, also the guid in its installer URL), so add the
   version and key to `images.CLIENT_BUILDS`. Known builds: 5.21.550 (default), 5.22.290 (adds
   Tiramisu64) and 5.22.296.1002 (current in Dec 2026, all five images, tested on Pie64 and
-  Tiramisu64). Newer image re-releases stay opt-in (`--build`) because their renderer DLL differs
-  from the installed one [10aj.1]. Open: the new images with `renderer=bluestacks`, Rvc64/Nougat
+  Tiramisu64). Images the default build has stay on it; newer re-releases of those are opt-in (`--build`) because the renderer DLL
+  differs from the installed one, while Tiramisu64 (only in 5.22 builds) comes from the newest, 296 [10aj.1]. Open: the new images with `renderer=bluestacks`, Rvc64/Nougat
   of 296 not booted, and nothing watches for newer builds (find them through the
   `getdownloadnow` redirect).
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one

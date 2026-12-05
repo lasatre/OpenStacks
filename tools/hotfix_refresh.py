@@ -2,7 +2,10 @@
 """Refresh / inspect the app-hotfix data (rules + hook libs) from BlueStacks' servers.
 
   python tools/hotfix_refresh.py --dry-run          fetch, diff against the committed snapshot, change nothing
-  python tools/hotfix_refresh.py --update           refresh the cache now (rules + libs of installed images)
+  python tools/hotfix_refresh.py --update           refresh the cache now (rules + libs of installed images);
+                                                    an explicit update also takes a lib that is not on the
+                                                    known list (printed with its sha256: add it to
+                                                    patches/assets/hpp_known_libs.json)
   python tools/hotfix_refresh.py --write-snapshot   rewrite patches/assets/hpp_hotfix_rules.json from the server
 
 What the requests contain: patches/_hpp.py docstring / NOTES 10aj.2.
@@ -37,7 +40,7 @@ def main() -> int:
     if a.update:
         print(hpp.refresh_rules(force=True))
         for n in names:
-            print(hpp.refresh_lib(n, force=True))
+            print(hpp.refresh_lib(n, force=True, client_build=images.manifest_build(n), accept=True))
         return 0
     for line in hotfix.dry_run(names):
         print(line)

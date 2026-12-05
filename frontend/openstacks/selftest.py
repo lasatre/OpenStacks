@@ -2493,7 +2493,7 @@ def check_update_check() -> None:
 
                 def __exit__(self, *a):
                     return False
-            orig = urllib.request.urlopen
+            orig = uc._open
 
             def body(**kw):
                 base = {"tag_name": "v9.0.0", "name": "n",
@@ -2501,35 +2501,42 @@ def check_update_check() -> None:
                 base.update(kw)
                 return R(json.dumps(base).encode())
             try:
-                urllib.request.urlopen = lambda req, timeout=0: body()
+                uc._open = lambda req, timeout=0: body()
                 ok((uc.fetch_latest() or {}).get("tag") == "v9.0.0", "fake response parsed")
-                urllib.request.urlopen = lambda req, timeout=0: body(draft=True)
+                uc._open = lambda req, timeout=0: body(draft=True)
                 ok(uc.fetch_latest() is None, "draft ignored")
-                urllib.request.urlopen = lambda req, timeout=0: body(prerelease=True)
+                uc._open = lambda req, timeout=0: body(prerelease=True)
                 ok(uc.fetch_latest() is None, "prerelease ignored")
-                urllib.request.urlopen = lambda req, timeout=0: body(html_url="https://evil.example/x")
+                uc._open = lambda req, timeout=0: body(html_url="https://evil.example/x")
                 ok(uc.fetch_latest() is None, "foreign link refused")
 
                 def boom(req, timeout=0):
                     raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, None)
-                urllib.request.urlopen = boom
+                uc._open = boom
                 ok(uc.fetch_latest() is None, "rate limit silent")
-                urllib.request.urlopen = lambda req, timeout=0: R(b"not json")
+                uc._open = lambda req, timeout=0: R(b"not json")
                 ok(uc.fetch_latest() is None, "garbage silent")
             finally:
-                urllib.request.urlopen = orig
+                uc._open = orig
     except Exception as e:      # noqa: BLE001
         bad.append(f"exception {e!r}")
     _record(FAIL if bad else PASS, "update check (fake GitHub answer)", "; ".join(bad))
 
 
 def check_hotfix_refresh() -> None:
-    """Hotfix rule/lib refresh (patches/_hpp.py, NOTES 10aj.2) on fake server answers: the
-    config db is reduced to hotfix rules, used only when newer than the snapshot, a bad file is
-    refused, the daily gate and the off switch hold, the lib answer is validated."""
+    """Hotfix rule/lib refresh (patches/_hpp.py, NOTES 10aj.2 / 10aj.6) on fake server answers:
+    rules reduced to the hotfix subset and used only when newer, bad files refused, the daily gate
+    and the off switch hold; libs are validated (name, size, ELF class/machine), pinned by a known
+    hash, and the 5.22-only lib is limited to images from a 5.22.296+ build; redirects off
+    *.bluestacks.com / off https are refused; the settings reach the patch run."""
+    import hashlib
+    import http.server
     import io
     import os
     import tempfile
+    import threading
+    import time as _time
+    import urllib.request
     import zipfile
     from . import images
     bad: list[str] = []
@@ -2537,58 +2544,136 @@ def check_hotfix_refresh() -> None:
     def ok(cond: bool, what: str) -> None:
         if not cond:
             bad.append(what)
-    old_env = {k: os.environ.get(k) for k in ("OST_DEPS_DIR", "OST_HPP_OFFLINE")}
+    env_keys = ("OST_DEPS_DIR", "OST_HPP_OFFLINE", "OST_HPP_ACCEPT", "OST_HPP_FOLLOW",
+                "OST_HPP_FALLBACK", "OST_HPP_CLIENT_BUILD", "OST_HPP_REFRESH")
+    old_env = {k: os.environ.get(k) for k in env_keys}
     hpp = None
-    orig = None
+    saved = {}
     try:
         hpp = images._hpp_module()
-        orig = hpp._get
+        saved = {k: getattr(hpp, k) for k in ("_get", "KNOWN_LIBS", "host_ok")}
+        for k in env_keys[1:]:
+            os.environ.pop(k, None)
         snap = hpp.snapshot()
         ok(len(snap["packages"]) > 200 and snap["source"]["stamp"] > 0, "snapshot has rules + stamp")
+        ok(all(v for img in hpp.known_libs().values() if isinstance(img, dict) for v in img.values()),
+           "known-lib list has hashes")
+        # -- redirects and hosts
+        for good in ("https://cloud.bluestacks.com/x", "https://ak-build.bluestacks.com/a"):
+            ok(hpp.host_ok(good), f"host ok {good}")
+        for badu in ("http://cloud.bluestacks.com/x", "https://evil.example/x",
+                     "https://bluestacks.com.evil.example/x", "https://evilbluestacks.com/x",
+                     "ftp://cdn.bluestacks.com/x", "file:///etc/passwd"):
+            ok(not hpp.host_ok(badu), f"host refused {badu}")
+        rd = hpp.SafeRedirect()
+        req = urllib.request.Request("https://cloud.bluestacks.com/a")
+        for newurl in ("http://cdn3.bluestacks.com/x", "https://evil.example/x", "ftp://x.bluestacks.com/"):
+            try:
+                rd.redirect_request(req, None, 302, "", {}, newurl)
+                bad.append(f"redirect to {newurl} not refused")
+            except OSError:
+                pass
+        ok(rd.redirect_request(req, io.BytesIO(b""), 302, "", {}, "https://ak-build.bluestacks.com/y")
+           is not None, "redirect to *.bluestacks.com https followed")
+        from . import updatecheck as uc
+        urd = uc._SafeRedirect()
+        ureq = urllib.request.Request("https://api.github.com/a")
+        for newurl in ("http://github.com/x", "https://evil.example/x", "https://github.com.evil.example/x"):
+            try:
+                urd.redirect_request(ureq, None, 302, "", {}, newurl)
+                bad.append(f"update check: redirect to {newurl} not refused")
+            except OSError:
+                pass
+        ok(urd.redirect_request(ureq, io.BytesIO(b""), 302, "", {}, "https://github.com/lasatre/x") is not None,
+           "update check: github redirect followed")
+        # -- size limit / deadline against a local server (host check bypassed for it only)
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"x" * 200000)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        hpp.host_ok = lambda u, s=None: True
+        try:
+            try:
+                hpp._get(f"http://127.0.0.1:{srv.server_port}/", hpp.Deadline(5), limit=1000)
+                bad.append("answer over the limit not refused")
+            except IOError:
+                pass
+            ok(hpp._get(f"http://127.0.0.1:{srv.server_port}/", hpp.Deadline(5), limit=300000)[2]
+               == b"x" * 200000, "answer under the limit read whole")
+            dl = hpp.Deadline(0.05)
+            _time.sleep(0.1)
+            try:
+                dl.left()
+                bad.append("deadline did not expire")
+            except IOError:
+                pass
+        finally:
+            hpp.host_ok = saved["host_ok"]
+            srv.shutdown()
+        # -- rules
         db = {"packages": [
             {"pkgname": "a.b", "rules": [{"hotfix": "true", "prodversion_gte": "5.0.0.0"},
                                          {"hotfix": "false"}, {"GLMBRH": "true"}]},
             {"pkgname": "c.d", "rules": [{"GLMBRH": "true"}]}, {"rules": []}, "junk"]}
-        sub = hpp.hotfix_subset(db)
-        ok(sub == [{"pkgname": "a.b", "rules": [{"hotfix": "true", "prodversion_gte": "5.0.0.0"}]}],
-           f"hotfix subset {sub}")
+        ok(hpp.hotfix_subset(db) == [{"pkgname": "a.b", "rules": [{"hotfix": "true",
+                                                                   "prodversion_gte": "5.0.0.0"}]}],
+           "hotfix subset")
         ok(hpp.diff_rules([{"pkgname": "x", "rules": [1]}, {"pkgname": "y", "rules": [1]}],
                           [{"pkgname": "y", "rules": [2]}, {"pkgname": "z", "rules": [1]}])
            == {"added": ["z"], "removed": ["x"], "changed": ["y"]}, "diff")
         with tempfile.TemporaryDirectory() as d:
             os.environ["OST_DEPS_DIR"] = d
-            os.environ.pop("OST_HPP_OFFLINE", None)
             ok(hpp.effective_rules()[1].startswith("committed snapshot"), "snapshot when no cache")
-            big = {"packages": [{"pkgname": f"p{i}", "rules": [{"hotfix": "true"}]}
-                                for i in range(300)]}
+            big = {"packages": [{"pkgname": f"p{i}", "rules": [{"hotfix": "true"}]} for i in range(300)]}
             st = snap["source"]["stamp"]
             calls: list[str] = []
 
-            def fake_get(url, timeout, follow=True, limit=0):
+            def fake_get(url, dl, follow=True, limit=0):
                 calls.append(url)
                 if url == hpp.CONFIG_INFO:
-                    return 302, {"Location": "https://ak-build.bluestacks.com/public/appsettings/"
-                                 f"config_db_files/.config.db_{fake_get.stamp}"}, b""
+                    return 302, {"Location": fake_get.loc or ("https://ak-build.bluestacks.com/public/"
+                                 f"appsettings/config_db_files/.config.db_{fake_get.stamp}")}, b""
                 return 200, {}, json.dumps(fake_get.body).encode()
-            fake_get.stamp, fake_get.body = st + 100, big
+            fake_get.stamp, fake_get.body, fake_get.loc = st + 100, big, ""
             hpp._get = fake_get
             msg = hpp.refresh_rules(force=True)
             ok("fetched 300" in msg, msg)
             pk, origin, stamp = hpp.effective_rules()
             ok(len(pk) == 300 and stamp == st + 100 and "fetched" in origin, "newer fetch wins")
+            tok1 = hpp.state_token("Pie64")
             n = len(calls)
             ok("checked within" in hpp.refresh_rules() and len(calls) == n, "daily gate, no request")
-            msg = hpp.refresh_rules(force=True)
-            ok("up to date" in msg and all(c == hpp.CONFIG_INFO for c in calls[n:]),
+            ok("up to date" in hpp.refresh_rules(force=True) and all(c == hpp.CONFIG_INFO for c in calls[n:]),
                "same stamp: only the redirect is read, no download")
-            fake_get.stamp = st - 5           # a server db older than the snapshot
+            fake_get.stamp = st + 500          # newer db, identical hotfix rules
+            hpp.refresh_rules(force=True)
+            ok(hpp.state_token("Pie64") == tok1, "same rules, new stamp: same state token (no re-patch)")
+            fake_get.body = {"packages": big["packages"][:299]}
+            fake_get.stamp = st + 600
+            hpp.refresh_rules(force=True)
+            ok(hpp.state_token("Pie64") != tok1, "other rules: other state token")
             os.remove(os.path.join(d, "hpp", "rules.json"))
+            fake_get.stamp, fake_get.body = st - 5, big
             hpp.refresh_rules(force=True)
             ok(hpp.effective_rules()[1].startswith("committed snapshot"), "older fetch ignored")
             fake_get.stamp, fake_get.body = st + 200, {"packages": big["packages"][:3]}
             msg = hpp.refresh_rules(force=True)
-            ok("failed" in msg and hpp.effective_rules()[1].startswith("committed"),
-               "truncated db refused: " + msg)
+            ok("failed" in msg and hpp.effective_rules()[1].startswith("committed"), "truncated db refused")
+            fake_get.stamp, fake_get.body = int(_time.time()) + 10 * 86400, big
+            ok("failed" in hpp.refresh_rules(force=True) and "future" in hpp.refresh_rules(force=True),
+               "db stamp in the future refused")
+            fake_get.stamp = st + 100
+            for loc in ("http://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_%d" % (st + 100),
+                        "https://evil.example/config_db_files/.config.db_%d" % (st + 100)):
+                fake_get.loc = loc
+                ok("failed" in hpp.refresh_rules(force=True), f"config db location refused: {loc[:30]}")
+            fake_get.loc = ""
             os.environ["OST_HPP_OFFLINE"] = "1"
             n = len(calls)
             ok("off" in hpp.refresh_rules(force=True) and "off" in hpp.refresh_lib("Pie64", force=True)
@@ -2596,58 +2681,168 @@ def check_hotfix_refresh() -> None:
             os.environ.pop("OST_HPP_OFFLINE")
             from . import hotfix
             g = GlobalSettings()
-            ok(g.online_refresh is True, "setting defaults on")
+            ok(g.online_refresh is True and g.follow_lib_updates is False, "setting defaults")
             g.online_refresh = False
             n = len(calls)
             ok(hotfix.refresh_if_due("Pie64", g) == [] and len(calls) == n and not images.ONLINE_REFRESH,
                "setting off: front-end makes no request")
-            g.online_refresh = True
+            g.online_refresh, g.follow_lib_updates = True, True
             hotfix.configure(g)
-            ok(images.ONLINE_REFRESH, "setting on again")
+            ok(images.ONLINE_REFRESH and images.FOLLOW_LIB_UPDATES, "settings applied by configure")
+            g.follow_lib_updates = False
+            hotfix.configure(g)
+            # an unwritable cache must not raise
+            fpath = os.path.join(d, "afile")
+            open(fpath, "w").close()
+            os.environ["OST_DEPS_DIR"] = fpath
+            fake_get.stamp, fake_get.body = st + 700, big
+            try:
+                hpp.refresh_rules(force=True)
+                hpp.refresh_lib("Pie64", force=True)
+            except Exception as e:      # noqa: BLE001
+                bad.append(f"unwritable cache raised {e!r}")
+            os.environ["OST_DEPS_DIR"] = d
 
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w") as z:
-                z.writestr("libhpp64.so", b"\x7fELF" + b"\0" * 60)
-            zbytes = buf.getvalue()
+            # -- libs
+            def elf(cls=2, machine=62, pad=64):
+                return b"\x7fELF" + bytes([cls, 1, 1]) + b"\0" * 11 + machine.to_bytes(2, "little") + b"\0" * pad
 
-            def fake_lib(url, timeout, follow=True, limit=0):
+            def zipof(files):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as z:
+                    for name, data in files:
+                        z.writestr(name, data)
+                return buf.getvalue()
+            good = elf()
+            ok(hpp.validate_lib_zip("Pie64", zipof([("libhpp64.so", good)]))[1] == good, "valid lib zip")
+            for label, image, files in (
+                    ("wrong member name", "Pie64", [("evil.so", good)]),
+                    ("path member", "Pie64", [("../../x/libhpp64.so.sh", good)]),
+                    ("two libs", "Pie64", [("libhpp64.so", good), ("a/libhpp64.so", good)]),
+                    ("32-bit name for a 64-bit image", "Pie64", [("libhpp32.so", elf(1, 3))]),
+                    ("64-bit name for Nougat32", "Nougat32", [("libhpp64.so", good)]),
+                    ("i386 ELF in a 64-bit image", "Pie64", [("libhpp64.so", elf(1, 3))]),
+                    ("x86-64 ELF in Nougat32", "Nougat32", [("libhpp32.so", elf(2, 62))]),
+                    ("ARM ELF", "Pie64", [("libhpp64.so", elf(2, 183))]),
+                    ("not an ELF", "Pie64", [("libhpp64.so", b"MZ" + b"\0" * 100)]),
+                    ("over 16 MB", "Pie64", [("libhpp64.so", good + b"\0" * (17 << 20))])):
+                try:
+                    hpp.validate_lib_zip(image, zipof(files))
+                    bad.append(f"lib zip not refused: {label}")
+                except ValueError:
+                    pass
+            ok(hpp.validate_lib_zip("Nougat32", zipof([("libhpp32.so", elf(1, 3))]))[0] == "libhpp32.so",
+               "Nougat32 takes a 32-bit x86 lib")
+            zbytes = zipof([("libhpp64.so", good)])
+            sha = hashlib.sha256(good).hexdigest()
+            served = {"ver": "v9.9.9"}
+
+            def fake_lib(url, dl, follow=True, limit=0):
                 if url.startswith(hpp.LIB_API):
                     if "player_version=5.21" in url and "Tiramisu" in url:
                         return 200, {}, b'{"so_file_cdn_url":"","so_version":""}'
-                    return 200, {}, (b'{"so_file_cdn_url":"https://ak-build.bluestacks.com/x/'
-                                     b'libhpp64.zip","so_version":"v9.9.9"}')
+                    return 200, {}, ('{"so_file_cdn_url":"https://ak-build.bluestacks.com/x/libhpp64.zip",'
+                                     '"so_version":"%s"}' % served["ver"]).encode()
                 return 200, {}, zbytes
             hpp._get = fake_lib
-            ok("updated to v9.9.9" in hpp.refresh_lib("Pie64", force=True), "lib fetched")
+            klist = os.path.join(d, "known.json")
+            open(klist, "w").write("{}")
+            hpp.KNOWN_LIBS = type(hpp.KNOWN_LIBS)(klist)
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("NOT shipped" in msg and "known list" in msg and hpp.lib_cached("Pie64") is None,
+               "unlisted lib kept out: " + msg)
+            os.environ["OST_HPP_FOLLOW"] = "1"
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("updated to v9.9.9" in msg and "NOT on the known list" in msg and hpp.lib_cached("Pie64"),
+               "follow_lib_updates takes an unlisted lib: " + msg)
+            os.environ.pop("OST_HPP_FOLLOW")
+            import shutil
+            shutil.rmtree(hpp.lib_dir("Pie64"))
+            ok("updated" in hpp.refresh_lib("Pie64", force=True, accept=True), "accept=True takes it too")
+            shutil.rmtree(hpp.lib_dir("Pie64"))
+            open(klist, "w").write(json.dumps({"Pie64": {"v9.9.9": sha}}))
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("updated to v9.9.9" in msg and "NOT on" not in msg, "listed lib shipped: " + msg)
             have = hpp.lib_cached("Pie64")
-            ok(bool(have) and have[2]["so_version"] == "v9.9.9" and have[1][:4] == b"\x7fELF",
-               "lib cached")
+            ok(bool(have) and have[2]["so_version"] == "v9.9.9" and have[1] == good, "lib cached")
             ok("current" in hpp.refresh_lib("Pie64", force=True), "same version: no download")
-            ok("updated" in hpp.refresh_lib("Tiramisu64", force=True)
-               and hpp.lib_cached("Tiramisu64")[2]["player_version"]
-               == hpp.FALLBACK_PLAYER_VERSIONS[0],
-               "empty answer for the reported build: asked again as the 5.22 build")
-            f1 = hpp.state_token("Pie64")
-            (hpp.lib_dir("Pie64") / "version.txt").write_text(
-                "v9.9.8\n" + "ab" * 32 + "\n\nlibhpp64.so\n")
-            ok(hpp.state_token("Pie64") != f1, "state token follows the lib (re-patch trigger)")
+            served["ver"] = "v9.9.10"
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("NOT shipped" in msg and hpp.lib_cached("Pie64")[2]["so_version"] == "v9.9.9",
+               "new unlisted version: old one stays")
+            served["ver"] = "v9.9.9"
+            # Tiramisu64: the 5.22-only lib only for images from a 5.22.296+ build
+            open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
+            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
+               "Tiramisu64 from 5.22.290: no lib: " + msg)
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.21.550.1031")
+            ok("serves no hotfix lib" in msg, "Tiramisu64 from 5.21: no lib")
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.296.1002")
+            ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.296.1002"), "Tiramisu64 from 5.22.296: lib")
+            ok(hpp.lib_cached("Tiramisu64", "5.22.290.1031") is None
+               and hpp.lib_cached("Tiramisu64", "") is None
+               and hpp.lib_cached("Tiramisu64") is not None,
+               "a fallback lib in the cache is not used for older Tiramisu64 images")
+            ok(hpp.state_token("Tiramisu64", "5.22.290.1031") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
+               "state token differs by build (older image re-patches back to no lib)")
 
-            def odd(url, timeout, follow=True, limit=0):
+            def odd(url, dl, follow=True, limit=0):
                 return 200, {}, b'{"so_file_cdn_url":"https://evil.example/a.zip","so_version":"v1"}'
             hpp._get = odd
             ok("failed" in hpp.refresh_lib("Rvc64", force=True), "foreign lib host refused")
+            # -- the settings reach the patch run
+            pd = Path(d) / "patches" / "all"
+            pd.mkdir(parents=True)
+            (pd / "50_probe.py").write_text(
+                "import os, json\n"
+                "def apply(image_dir, image):\n"
+                "    keys = ['OST_HPP_OFFLINE', 'OST_HPP_REFRESH', 'OST_HPP_FOLLOW', 'OST_HPP_ACCEPT',"
+                " 'OST_HPP_CLIENT_BUILD']\n"
+                "    open(str(image_dir / 'env.json'), 'w').write(json.dumps({k: os.environ.get(k) for k in keys}))\n")
+            old_pd, old_on, old_fo = images.PATCH_DIR, images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES
+            try:
+                images.PATCH_DIR = Path(d) / "patches"
+                stg = Path(d) / "stg"
+                stg.mkdir()
+                images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = False, False
+                images.apply_patches(stg, "Pie64", refresh=True, client_build="5.22.296.1002")
+                e1 = json.loads((stg / "env.json").read_text())
+                ok(e1["OST_HPP_OFFLINE"] == "1" and e1["OST_HPP_REFRESH"] == "0" and e1["OST_HPP_FOLLOW"] is None
+                   and e1["OST_HPP_CLIENT_BUILD"] == "5.22.296.1002", f"setting off reaches the patch: {e1}")
+                images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = True, True
+                images.apply_patches(stg, "Pie64", refresh=True, accept_new_lib=True)
+                e2 = json.loads((stg / "env.json").read_text())
+                ok(e2["OST_HPP_OFFLINE"] is None and e2["OST_HPP_REFRESH"] == "1" and e2["OST_HPP_FOLLOW"] == "1"
+                   and e2["OST_HPP_ACCEPT"] == "1", f"setting on reaches the patch: {e2}")
+            finally:
+                images.PATCH_DIR, images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = old_pd, old_on, old_fo
+            # -- re-patch lock, touch fallback
+            lk = images._RepatchLock(Path(d))
+            with lk:
+                try:
+                    with images._RepatchLock(Path(d)):
+                        bad.append("second re-patch lock taken")
+                except RuntimeError:
+                    pass
+            ok(not (Path(d) / ".repatch.lock").exists(), "lock released")
+            kd = Path(d) / "kern"
+            kd.mkdir()
+            (kd / "kernel.bin").write_bytes(b"\0" * 0x9000)
+            ok(images.uses_mt_touch(kd / "kernel.bin") is False, "no ramdisk: kernel-version rule")
     except Exception as e:      # noqa: BLE001
         import traceback
-        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+        bad.append(f"exception {e!r} {traceback.format_exc()[-400:]}")
     finally:
-        if hpp is not None and orig is not None:
-            hpp._get = orig
+        if hpp is not None:
+            for k, v in saved.items():
+                setattr(hpp, k, v)
         for k, v in old_env.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-    _record(FAIL if bad else PASS, "hotfix rule/lib refresh (fake BlueStacks answers)",
+    _record(FAIL if bad else PASS, "hotfix refresh: pinning, validation, redirects, settings",
             "; ".join(bad))
 
 

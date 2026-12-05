@@ -392,6 +392,7 @@ class QemuEngine:
         self.instances: dict[str, "QemuInstance"] = {}
         self.adb_path: str | None = None  # for the shutdown sync; None = adb.find_adb()
         self.stopping: set[str] = set()   # names being shut down (manager: STOPPING)
+        self.status = None   # optional callable(str): progress text for the front-end's status bar
 
     # -- argv ----------------------------------------------------------------
     def build_argv(self, inst: Instance, g: GlobalSettings) -> tuple[list[str], list[str]]:
@@ -789,8 +790,7 @@ class QemuEngine:
             pass
         return LaunchResult(True, argv, warnings)
 
-    @staticmethod
-    def _refresh_patches(inst: Instance, g: GlobalSettings) -> list[str]:
+    def _refresh_patches(self, inst: Instance, g: GlobalSettings) -> list[str]:
         """Re-patch the image's boot ramdisk when this OpenStacks patches it differently from
         the version that installed it (images.ensure_patched). Fails soft: e.g. another
         instance of the same image keeps initramfs.bin open on Windows."""
@@ -802,7 +802,7 @@ class QemuEngine:
         notes = []
         try:
             from . import hotfix, images
-            notes = hotfix.refresh_if_due(inst.image, g)   # at most once a day, off by setting
+            notes = hotfix.refresh_if_due(inst.image, g, self.status)   # daily, off by setting
             done = images.ensure_patched(inst.image, out_root=asset_dir.parent)
         except Exception as e:      # noqa: BLE001 - the old ramdisk still boots
             return notes + [f"{inst.image}: could not apply updated image patches ({e})"]

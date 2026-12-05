@@ -2965,9 +2965,10 @@ Linux with ASan 139).
   `deps/hpp/rules.json` is used when its stamp is newer, else the snapshot (offline, off, older, or a
   suspicious file: fewer than half the snapshot's hotfix packages, or not JSON, is refused).
   The lib: `get_patch_so_file` per image as before, cached in `deps/hpp/<Image>/`; a lib is only
-  accepted from an https `*.bluestacks.com` URL, a sane version, and an ELF inside the zip.
+  accepted from an https `*.bluestacks.com` URL, a sane version, and an ELF inside the zip (all hardened and
+  hash-pinned in 10aj.6; the first version of this claimed every hop was checked, it was only the first).
 - When: at most once a day per item (rules; lib per image), on instance start
-  (`QemuEngine._refresh_patches` -> `hotfix.refresh_if_due`, blocking, 15 s timeouts, an hour of
+  (`QemuEngine._refresh_patches` -> `hotfix.refresh_if_due`, blocking, one 20 s deadline per refresh (10aj.6), an hour of
   back-off after a failure), and always on `prepare_assets.py --repatch` (`refresh=True`). A refresh
   changes the image's `patch_fingerprint` (the cache's rules stamp and lib sha are part of it), so the
   existing `ensure_patched` re-patches the ramdisk before QEMU starts. The check for "newer" costs one
@@ -2980,10 +2981,10 @@ Linux with ASan 139).
 - Switch: global setting `online_refresh` (Settings > Online checks, default on) or
   `OST_HPP_OFFLINE=1`; `prepare_assets.py --offline`. Off = snapshot + whatever is cached.
 - Tiramisu64: `get_patch_so_file` answers empty for client 5.21.550 and **v2.0.229 for 5.22.296**
-  (the Android 13 image never got a hotfix lib; its `deps/hpp` was empty). The refresh asks again as
-  5.22.296 when the reported build gets nothing (`FALLBACK_PLAYER_VERSIONS`). So Android 13
-  instances now ship the lib. Unverified on an HPP game (needs one installed); the loader only
-  touches apps on the rule list.
+  (the Android 13 image never got a hotfix lib; its `deps/hpp` was empty). The refresh can ask again as
+  5.22.296 when the reported build gets nothing (`FALLBACK_PLAYER_VERSIONS`), but only for images installed from
+  a client build >= 5.22.296 (10aj.6): images from 5.22.290 get none, as before. Unverified on an HPP game (needs one
+  installed); the loader only touches apps on the rule list.
 - Pie64's served lib moved on to v2.0.228 (the cache had 226); picked up by the first refresh.
 - `tools/hotfix_refresh.py --dry-run` fetches and prints the diff without touching anything
   (`work/evidence/backlog-d/item2_dry_run.txt`: 226 hotfix packages of 5240, +0 -0 changed 0 against the new
@@ -3069,6 +3070,42 @@ Linux with ASan 139).
   packages with nothing older to match. Use the option per instance for a game that needs one of the newer rules.
 - Unverified: a 5.21 image with a reported 5.22 version (booted only the other way round; unknown keys are ignored by
   construction), any game's behaviour under 5.22 rules, whether libhpp v2.0.229 (Tiramisu64) expects `bst.version` >= 5.22.
+
+### 10aj.6 Review fixes for the hotfix refresh (hash pin, redirects, builds, settings)
+
+- **Every hop is checked (the 10aj.2 text overstated this).** `_hpp._get` installs `SafeRedirect`: a redirect to anything but
+  https on `*.bluestacks.com` raises (urllib followed any scheme/host before); the first URL, the config db location
+  (`config_db_location` now requires https there too) and the lib's CDN URL go through `host_ok`. The update check does
+  the same for `api.github.com` / `github.com`. Unit tests: http, other host, look-alike hosts (`bluestacks.com.evil`,
+  `evilbluestacks.com`), ftp/file.
+- **libhpp is hash-pinned.** `patches/assets/hpp_known_libs.json` lists the sha256 per image and version seen on 2026-12-04
+  (Nougat32/64 v2.0.140, Pie64 v2.0.226 + v2.0.228, Rvc64 v2.0.185 = the hash in hotfix_hpp_spec 2.1, Tiramisu64 v2.0.229). A fetched
+  lib is saved to the cache only when its hash is listed; otherwise the note "BlueStacks now serves lib vX (sha256 ...), not on the
+  known list; NOT shipped" goes to the launch warnings and the cached one stays. Ways in: `prepare_assets.py --repatch X
+  --accept-new-hpp-lib`, `tools/hotfix_refresh.py --update` (explicit; prints the sha256 to add to the list), or the global
+  setting `follow_lib_updates` ("Also take new hotfix library versions", Settings > Online checks, default off). Also checked
+  before saving: one member named `libhpp32|64.so` (matching the image), zip total <= 16 MB uncompressed, ELF class/machine
+  (Nougat32: 32-bit x86; others x86-64), the download itself over the cap is an error (no silent cut), files are written to a temp
+  name and renamed. Evidence: `work/evidence/backlog-d/fix_pinning_simulation.txt` (a hypothetical v2.0.300 is kept out, then
+  taken with the accept flag), `fix_dry_run_live.txt` (all five served libs are on the list).
+- **The 5.22 fallback is per image build.** The lib that only 5.22 clients are served is used only for images whose manifest
+  `client_build` is >= 5.22.296 (`images.manifest_build`, passed to the patch as `OST_HPP_CLIENT_BUILD`), or `OST_HPP_FALLBACK=1`;
+  `lib_cached(image, build)` refuses a fallback-fetched cache entry for older images and the state token includes the build, so
+  the dev Android13 (installed from 5.22.290) was re-patched back to no lib on its next start: ramdisk without
+  `boot/ost/hpp`, no hook script, `isHotFixApp` false (`fix_m3_android13_*`). The v2.0.229 file my earlier run had copied
+  into that instance's `/data/downloads/.hpp` stays on the data disk (the boot script only adds); I removed it with a guest-side
+  `rm` over adb. An image downloaded from 5.22.296 (new Tiramisu64 instances) gets the lib.
+- **Settings reach every path.** `hotfix.configure(global_settings)` runs when the manager and the player window open, after the
+  Settings dialog is saved, at each launch, and in `prepare_assets.py` (the saved settings; `--offline` forces off). The selftest runs
+  `apply_patches` against a probe patch and checks the env the patch sees for online_refresh off/on, follow, accept and the build.
+- **Smaller fixes.** One re-patch per image at a time (`.repatch.lock`, stale after 15 min); `initramfs.bin` replaced by a rename;
+  the patch fingerprint hashes the rules that would be shipped (not the db stamp: a newer db with the same hotfix rules does
+  not re-patch) and the lib's sha; cache writes and the state file never raise (an unwritable cache dir is a failed refresh, not a
+  failed re-patch); db stamps more than a day in the future are refused; one `Deadline` of 20 s per refresh (rules, or one image's lib)
+  replaces per-socket timeouts, with chunked reads that check it, and the manager's status bar shows "Checking BlueStacks'
+  app-compatibility data..." plus the result (`QemuEngine.status`); `uses_mt_touch` reads the ramdisk's `bstinput.ko` as an ELF through
+  the cpio and falls back to the kernel-version rule when there is none; the `PLAYER_VERSION` comment no longer claims it
+  is the reported bst.version (10aj.5 made that per instance).
 
 ## 11. Next
 

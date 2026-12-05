@@ -82,6 +82,13 @@ class SettingsDialog(QDialog):
             "id (only the BlueStacks build and image name). Off: the list shipped with "
             "OpenStacks and what was fetched before is used.")
         form.addRow(self.ck_refresh)
+        self.ck_follow = QCheckBox("Also take new hotfix library versions BlueStacks publishes", box)
+        self.ck_follow.setChecked(g.follow_lib_updates)
+        self.ck_follow.setToolTip(
+            "Off (default): a hotfix library is only used when OpenStacks knows its checksum "
+            "(a new OpenStacks release lists new versions). On: whatever BlueStacks serves is "
+            "installed into your Android images, which then run it inside game processes.")
+        form.addRow(self.ck_follow)
         self.ck_update = QCheckBox("Check for a new OpenStacks release", box)
         self.ck_update.setChecked(g.update_check)
         self.ck_update.setToolTip(
@@ -139,6 +146,9 @@ class SettingsDialog(QDialog):
         g.controls_download = self.ck_download.isChecked()
         g.online_refresh = self.ck_refresh.isChecked()
         g.update_check = self.ck_update.isChecked()
+        g.follow_lib_updates = self.ck_follow.isChecked()
+        from . import hotfix
+        hotfix.configure(g)                  # takes effect now, not at the next instance start
         g.acceleration = self.cb_accel.currentData()
         g.priority = self.cb_prio.currentData()
         g.qemu_path = self.ed_qemu.text().strip()

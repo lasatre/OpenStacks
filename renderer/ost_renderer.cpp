@@ -29,6 +29,7 @@
 #include "render-utils/Renderer.h"
 #include "render-utils/render_api.h"
 #include "common/imgd.h"   // glestranslator/common: image detection core
+#include "frame_buffer.h"  // FrameBuffer::getFB(): the settle read below
 
 using gfxstream::RenderChannel;
 
@@ -102,6 +103,7 @@ struct Puller {
     bool pending = false, quit = false;
     int width = 0, height = 0;
     gfxstream::Renderer::ReadPixelsCallback read = nullptr;
+    bool unsettled = false;   // frames were pulled since the screen last went quiet
     std::thread thread;
 };
 // Never destroyed: the host process may exit without ost_renderer_shutdown (QEMU does),
@@ -110,15 +112,46 @@ struct Puller {
 // blocks until the waiter leaves, i.e. forever.
 Puller& gp = *new Puller();
 
+// The screen went quiet: read the last posted colour buffer once, synchronously, and deliver
+// that. gfxstream's async readback (a PBO pipeline) runs behind the guest: a post hands out an
+// older frame, and after the guest's last post of a burst (the end of a rotation, any still
+// screen) the newest frame never comes out until something else is drawn. That left the VNC
+// console on a half-turned animation frame or the old orientation (NOTES 10al).
+void settleRead(int w, int h) {
+    auto* fb = gfxstream::host::FrameBuffer::getFB();
+    if (!fb || w <= 0 || h <= 0) return;
+    gfxstream::host::HandleType cb = fb->getLastPostedColorBuffer();
+    if (!cb) return;
+    static std::vector<uint8_t> buf;
+    buf.resize((size_t)w * h * 4);
+    fb->readColorBuffer(cb, 0, 0, w, h, gfxstream::host::GfxstreamFormat::R8G8B8A8_UNORM,
+                        buf.data(), buf.size());
+    deliverFrame(w, h, buf.data(), false);   // top row first, like the async pull
+}
+
 void pullerMain() {
     std::vector<uint8_t> buf;
     for (;;) {
         int w, h;
         {
             std::unique_lock<std::mutex> lk(gp.mu);
+            if (!gp.pending && !gp.quit && gp.unsettled) {
+                // quiet for 40 ms (a frame every 16 ms while the guest animates)
+                gp.cv.wait_for(lk, std::chrono::milliseconds(40),
+                               [] { return gp.pending || gp.quit; });
+                if (!gp.pending && !gp.quit) {
+                    gp.unsettled = false;
+                    w = gp.width;
+                    h = gp.height;
+                    lk.unlock();
+                    settleRead(w, h);
+                    continue;
+                }
+            }
             gp.cv.wait(lk, [] { return gp.pending || gp.quit; });
             if (gp.quit) return;
             gp.pending = false;
+            gp.unsettled = true;
             w = gp.width;
             h = gp.height;
         }

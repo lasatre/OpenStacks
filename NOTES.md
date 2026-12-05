@@ -3232,6 +3232,50 @@ re-patch lock (10ak.1: token, stale takeover), builds the ramdisk in a work dir 
 reads a half-written file; a second instance of the same image started during a re-patch fails soft on the lock and boots the previous ramdisk
 (a different failure from a mount panic). Nothing found; recorded in BACKLOG with what to keep if it returns.
 
+## 10al. Backlog batch G (VNC display stuck on a stale frame after a rotation)
+
+Laptop re-test of 10ak.4 (Fedora 45 KDE/Xwayland, KVM, Android 13, `display=vnc`): after Rotate 4 of 6
+pictures were wrong for good (the landscape launcher turned 90 degrees in a portrait window, or a frame
+from the middle of the rotation animation), the guest's own screencap was upright, QEMU's VNC server
+sent the wrong image (`tools/vnc_rawgrab.py`: `DesktopSize 900 1600`, one raw rect equal to the player
+window). Any new guest frame (a swipe) fixed it. Native display: right within ~0.25 s.
+
+**Cause, measured.** The frame source of the VNC console is gfxstream's async readback (GLES 3 hosts: a
+PBO triple buffer, `ReadbackWorkerGl::doNextReadback`): each post starts a `glReadPixels` into one
+buffer and hands out the one read before, so it runs behind the guest, and the last post of a burst
+(end of the rotation, any still screen) stays inside the pipeline until the next post. That alone is one
+frame, but what came out after the guest went quiet was a frame from the middle of the animation: with a
+debug build that dumped the pulled frame, the pull after gfxstream's own `flushReadPixelPipeline` and a
+fresh `repaintOpenGLDisplay` readback of the last posted colour buffer were both the tilted frame, while
+a synchronous `FrameBuffer::readColorBuffer(getLastPostedColorBuffer())` of the same buffer 40 ms
+after the last post was the right, final picture, and so was the native window (readback forced on next to
+a native display, 8 rotations: the readback frame wrong 3 times, the window never). So the async pipeline
+never gets the final picture out; QEMU's side (`gx_frame`, `pga_con_tick`: it re-copies on a rotation
+change and on every new frame) was right all along. Windows did not show it in 12 cycles (the guest
+posts more frames there, the last posts repeat the picture); the same pipeline is in use there (ES 3.0).
+The `glTexImage2D: got err pre 0x502` lines are an old GL error from an earlier guest call (9 at boot on
+Windows too), they are not tied to the rotation and were left alone.
+
+**Fix** (`renderer/ost_renderer.cpp`, the puller thread): after a pull, if no post arrives for 40 ms the
+puller reads the last posted colour buffer once, synchronously (`FrameBuffer::readColorBuffer`, RGBA, top
+row first) and delivers that as the frame. One read per burst of posts (a flag set by a real post and
+cleared by the settle read), nothing polls, a still screen costs nothing. Only active with the readback
+(VNC display, screenshots); the native display never uses it. `renderer/CMakeLists.txt` adds the gfxstream
+host include directories for `frame_buffer.h`.
+
+**Verified** (Android13, ten-plus Rotate cycles each way, 0/1/3 rotations; `rotverify`: a raw VNC client
+keeps timestamped thumbnails, the guest screencap at 6-7 s is the truth, time-to-correct = first frame
+that matches and stays matched; `work/evidence/laptop-fixes/`):
+
+| | Laptop VNC, pipeline only | Laptop VNC, fix | Laptop native | Windows VNC (A13 / Pie64) |
+|---|---|---|---|---|
+| Rotate cycles right at 6 s | 3 of 12 | 12 of 12, twice | 12 of 12 (0.5 s) | 12 of 12 / 8 of 8 |
+| time to correct picture | never (9 stale) | 1.0-1.7 s through an ssh tunnel (adb and grab), 0.8-1.0 s measured on the laptop | window turned at 0.2-0.27 s | 0.5-0.9 s / 0.8-1.2 s |
+
+App-initiated rotation (Settings forced portrait with `.app.settings`, then Home) on the laptop: VNC
+6 of 6 right (landscape->portrait 1.2-1.4 s, portrait->landscape 1.6-1.7 s through the tunnel); native 6
+of 6 right at 0.5 s. Windows native (A13 and Pie64) turns within a second as before.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

@@ -29,11 +29,10 @@ brackets). Move an item to NOTES when it lands.
   buttons stay fixed), minimum window 394x360 px at 100% scale instead of 394x702 [10ak.5]. Open:
   confirm on the laptop (1.45x Xwayland) that the aspect snap now works below ~1560 px wide; the
   hidden tools have no scroll hint.
-- **Linux (laptop) re-test list for 10ak** - VNC display after Rotate in both directions (sheared
-  landscape: the laptop's raw grab was black, so QEMU's VNC server image is suspect, grab with
-  `tools/vnc_rawgrab.py`, look for `gfxstream frame ... != fb` in the qemu log) [10ak.4]; player window
-  y over 3 restarts [10ak.5]; zero-gap doubled keys over X11 injection [10ak.6]; Stop app and the
-  hostile-folder export on Android 11 [10ak.2, 10ak.3].
+- **Linux (laptop) re-test list for 10ak** - player window y over 3 restarts [10ak.5]; zero-gap
+  doubled keys over X11 injection [10ak.6]; Stop app and the hostile-folder export on Android 11
+  [10ak.2, 10ak.3]. (The VNC display after Rotate [10ak.4] is fixed and verified on the laptop,
+  10al: gfxstream's async readback never delivered the last frame of a burst.)
 - **Host CPU: first boot panic** - the very first boot of a new Tiramisu64 5.22.296 instance with
   `cpu_model=host` (Fedora 45, KVM) panicked ("Cannot mount system directory") and was fine on every
   later boot. Not reproducible, not chased. Looked at: a re-patch replaces `initramfs.bin` by an atomic

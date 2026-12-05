@@ -3169,7 +3169,7 @@ Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for t
 
 - **A still screen dropped the connection every 15 s.** `RfbClient.connect` left the 15 s socket timeout on for good, and QEMU
   answers an incremental update request only when the picture changed, so on a quiet launcher `read_message` raised
-  `TimeoutError`, the thread went to "reconnecting" and reconnected (`work/idle.py`: error at 15.1 s; `work/evidence/laptop-fixes/
+  `TimeoutError`, the thread went to "reconnecting" and reconnected (a 70 s idle RfbClient loop: error at 15.1 s; `work/evidence/laptop-fixes/
   b1_idle_thread.txt`: 45 s with the fix, one connection, no reconnect). This is the status the laptop showed and, with a slow GUI,
   the window in which a rotation's frames were late. `read_message(wait=)` now returns None when there is nothing to read.
 - **A slow GUI queued stale frames.** The thread emitted every update as a queued signal with a 5.7 MB copy; on a HiDPI Xwayland
@@ -3179,7 +3179,7 @@ Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for t
 - **A rectangle outside the frame stretched it.** A raw rectangle beyond the frame we hold (a missed DesktopSize) was written with a
   slice assignment that silently grows a `bytearray`; the picture then no longer matched its width. It now raises `RfbError`
   (reconnect from a clean ServerInit).
-- Raw RFB against QEMU (own parser, `work/rawgrab.py`): portrait ServerInit says 912x1600 (QEMU rounds the width to 16) and is
+- Raw RFB against QEMU (own parser, `tools/vnc_rawgrab.py`): portrait ServerInit says 912x1600 (QEMU rounds the width to 16) and is
   followed by DesktopSize 900x1600, which the client handles; landscape is 1600x900 throughout. `RfbClient` and the raw parser
   agree to the byte on 7 rotations (`work/cmpgrab.py`: mean diff 0.00). The transition from portrait to landscape is a stream of thin
   diagonal rectangles (the guest's rotation animation) that ends in a full frame.
@@ -3189,7 +3189,7 @@ Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for t
   showed a sheared picture, which says QEMU's VNC server image (not the front-end) held garbage there. Suspects on the QEMU side:
   `pga_con_tick`'s surface swap racing the VNC worker threads, or `gx_frame` dropping a frame whose size differs
   (`gfxstream frame WxH != fb`, logged once as `gr_once 0xd0`) while the renderer's own display rotation is on. Check
-  `logs/<name>.qemu.log` on the laptop for that line, grab with `work/rawgrab.py` (prints every DesktopSize and rectangle) right after
+  `logs/<name>.qemu.log` on the laptop for that line, grab with `tools/vnc_rawgrab.py` (prints every DesktopSize and rectangle) right after
   a Rotate back, and compare with a fresh connection.
 
 ### 10ak.5 Player window: no creep per restart on KDE/Xwayland, and a much lower minimum height
@@ -3223,6 +3223,14 @@ state only feeds the focus-loss release (checked by reading, and on Windows belo
 Windows: zero-gap `keybd_event` doubles (10x "i", 2x each of a b c d, gap 0 and 5 ms) all arrive in the guest's `getevent`
 (`work/evidence/laptop-fixes/b5_typing_windows.txt`), as expected, since the X11 code is not on that path. The Linux QEMU builds in
 OpenStacksDev with the change; running it needs the laptop (zero-gap injection on X11 through Xwayland).
+
+### 10ak.7 Host CPU first-boot panic (not chased)
+
+Laptop: the first boot of a new Tiramisu64 5.22.296 instance with `cpu_model=host` panicked ("Cannot mount system directory"), never again.
+Quick look at whether the first boot after patching can race: `ensure_patched` -> `repatch` runs before QEMU is started, holds the per-image
+re-patch lock (10ak.1: token, stale takeover), builds the ramdisk in a work dir and replaces `initramfs.bin` with `os.replace`, so QEMU never
+reads a half-written file; a second instance of the same image started during a re-patch fails soft on the lock and boots the previous ramdisk
+(a different failure from a mount panic). Nothing found; recorded in BACKLOG with what to keep if it returns.
 
 ## 11. Next
 

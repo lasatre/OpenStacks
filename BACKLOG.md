@@ -25,9 +25,23 @@ brackets). Move an item to NOTES when it lands.
   pointer buttons 4/5 could carry it).
 - **Keymap editor** (game controls overlay, BlueStacks' signature feature) - the button is a
   stub.
-- **Player window minimum height** - the side bar's buttons keep the player's screen area at
-  least 582 px high (16:9: 1035 px wide); a scrollable or two-column bar would allow smaller
-  windows [10ag.3].
+- **Player window minimum height** - the tools in the side bar now scroll (only the three Android
+  buttons stay fixed), minimum window 394x360 px at 100% scale instead of 394x702 [10ak.5]. Open:
+  confirm on the laptop (1.45x Xwayland) that the aspect snap now works below ~1560 px wide; the
+  hidden tools have no scroll hint.
+- **Linux (laptop) re-test list for 10ak** - VNC display after Rotate in both directions (sheared
+  landscape: the laptop's raw grab was black, so QEMU's VNC server image is suspect, grab with
+  `tools/vnc_rawgrab.py`, look for `gfxstream frame ... != fb` in the qemu log) [10ak.4]; player window
+  y over 3 restarts [10ak.5]; zero-gap doubled keys over X11 injection [10ak.6]; Stop app and the
+  hostile-folder export on Android 11 [10ak.2, 10ak.3].
+- **Host CPU: first boot panic** - the very first boot of a new Tiramisu64 5.22.296 instance with
+  `cpu_model=host` (Fedora 45, KVM) panicked ("Cannot mount system directory") and was fine on every
+  later boot. Not reproducible, not chased. Looked at: a re-patch replaces `initramfs.bin` by an atomic
+  rename and runs before QEMU starts, under a lock (10ak.1), so a half-written ramdisk is not how; a
+  second instance of the same image starting during a re-patch gets "another re-patch is running" and
+  boots the old ramdisk (soft fail), also not a panic. Unexplored: first-boot disk creation (Root/Data
+  vhd) racing the guest's mount, and `-cpu host` on that KVM host. If it returns, keep `serial.log`
+  and the QEMU argv of the failed boot.
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].
 

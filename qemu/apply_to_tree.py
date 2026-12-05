@@ -16,7 +16,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TREE = os.path.normpath(os.path.join(HERE, "..", "deps", "qemu-11.1.0"))
 
-SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h", "ost_chan_auth.h",
+SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h", "ost_chan_auth.h", "ost_gcal_typed.h",
            "hvmem.c", "vmmdev.c",
            "vmmdev_shfl.c.inc", "vmmdev_shfl_host.c.inc",
            "gr_render.c", "gr_render.h", "gr_display_x11.c.inc"]

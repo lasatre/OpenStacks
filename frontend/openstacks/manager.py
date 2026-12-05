@@ -244,6 +244,19 @@ class InstanceEditDialog(QDialog):
             "are working in. Needs the native display.")
         form.addRow("Clipboard", self.cb_clip)
 
+        # links an Android app asks to open in the host's browser (hcall 26, NOTES 10ah.5)
+        self.cb_links = QComboBox()
+        self.cb_links.addItem("Ask me each time", "ask")
+        self.cb_links.addItem("Never", "never")
+        self.cb_links.setCurrentIndex(max(0, self.cb_links.findData(
+            getattr(i, "guest_links", "ask"))))
+        self.cb_links.setToolTip(
+            "What happens when an Android app asks to open a web address in your browser. "
+            "Ask shows the site and the address first (http and https only, never a local or "
+            "private network address); Never ignores the request. Links you open yourself from "
+            "the player (Ctrl+L, dropping a link) are not affected.")
+        form.addRow("Links from Android", self.cb_links)
+
         # shared folder (NOTES 10ab): a host folder (removable drives too) that Android
         # mounts at /mnt/windows/BstSharedFolder; also speeds up Import / Files transfers
         self.ed_share = QLineEdit(getattr(i, "shared_folder", "") or "")
@@ -305,6 +318,7 @@ class InstanceEditDialog(QDialog):
             inst.camera_device = cam
         inst.gamepad = self.cb_gamepad.currentData() or "auto"
         inst.clipboard = self.cb_clip.currentData() or "both"
+        inst.guest_links = self.cb_links.currentData() or "ask"
         share = self.ed_share.text().strip()
         inst.shared_folder = os.path.normpath(share) if share else ""
         inst.shared_folder_ro = self.ck_share_ro.isChecked()

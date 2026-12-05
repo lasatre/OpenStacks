@@ -166,16 +166,23 @@ Keep `g <op> <int>...` for integer-only calls. Add
 gm <op> <tok>...     tok = i<decimal u32> | q<decimal u64> | s<base64 bytes without NUL>
 ```
 QEMU builds `{op, total, fields...}`: `i` -> 4 bytes, `q` -> 8 bytes, `s` -> `u32 len+1`, bytes, NUL.
-Validation: op in the image's range (front-end passes the range at connect, e.g. `gmax 1043` for
-Tiramisu, default 0x412), op != 0x3f9 (clipboard has its own line), op != 0x402, no NUL inside a string,
-total <= 0x1000, line <= 8 KiB (existing limit). Then `bst_vmsg_gcal_queue_msg(s, m, total)` +
-`bst_vmsg_gcal_kick(s)`. Coalescing: add 0x3ed and 0x3fe to the "latest replaces queued" set (like
-0x3fc/0x3f9). Log op and total only (never strings: URLs/text can be private).
+Validation (as implemented, `qemu/hw/misc/ost_gcal_typed.h`, tested by `qemu/tests/gcal_typed_test.c`):
+the op must be on an **allow list** (0x3ea, 0x3ef, 0x3f3, 0x3f4, 0x409, 0x419, 0x41a: what the
+front-end sends) and within the image's range (`gmax <n>` from the front-end, default 0x412, Tiramisu
+0x41b); tokens are strict (no trailing or double space, numbers in range, strict base64 with padding,
+no NUL inside a string); total <= 0x1000; line <= 8 KiB. The integer-only `g` line has its own allow
+list (0x3ed, 0x3f8, 0x3fc/`a`, 0x3fd, 0x3fe, 0x40a; the ones the controls engine and rotation code send).
+Then `bst_vmsg_gcal_queue_msg` + `bst_vmsg_gcal_kick`. Coalescing: 0x3ed and 0x3fe join the "latest
+replaces queued" set. When the 32-entry queue is full only a state/stream call (the `g` list) is
+dropped; a request that has a completion (install, launch, locale, agent, ...) is never dropped: the
+new one is refused instead. A refused or dropped `gm` makes QEMU send `E <op>` so the front-end fails
+what waits for that op's completion. Log op and total only (never strings: URLs/text can be private).
 
 ### 4.2 Completion hcalls back to the front-end
 Answer 35, 38, 39, 40, 42, 49, 54, 62 (code 10), 69, 70, 71 with u32 0 at out+0 (hcalls spec 4.1) and
-forward `R <id> <status> <base64 payload>` so the front-end can match requests (attemptId/requestId) and
-show failures.
+forward `H <id> <base64 of the message after its 8-byte header>` (as implemented; up to 4 KiB, a
+longer one is sent as `H <id> -` so the front-end fails fast) so the front-end can match requests
+(attemptId/requestId) and show failures.
 
 ### 4.3 Readiness
 Only send after BCP's `gcal` connection parked its first method-0 request (QEMU already logs "gcal cid=N:

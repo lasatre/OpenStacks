@@ -244,8 +244,8 @@ hcall 18" rule to these ids.
 |---|---|---|
 | 9 | `T <0/1>` | pause keyboard game controls while Android edits text (HD-Player behaviour) |
 | 10 | `A <pkg> <activity>` (both validated `[A-Za-z0-9._/$]`) | orientation fix, app tab title |
-| 26 | `U <base64 url>` | open in host browser after confirmation, http/https only |
-| 38/39/40/49/70 | `R <id> <status> [base64 json]` | results of front-end-issued gcalls |
+| 26 | `H 26 <base64>` (as implemented, NOTES 10ah.2/10ah.5) | open in host browser after a confirmation box (host in punycode on its own line); http/https only, never local/private hosts; per-instance setting Ask / Never |
+| 38/39/40/49/70 | `H <id> <base64>` (as implemented; `H <id> -` = longer than 4 KiB) | results of front-end-issued gcalls |
 | 62 | `X <code> <base64 name>` (codes 6, 7, 10 only) | password-field hint, results of Tiramisu input gcalls |
 
 Payloads are guest-controlled: copy once out of the window, bound every length by msglen and the

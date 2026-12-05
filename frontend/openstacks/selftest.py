@@ -1068,6 +1068,7 @@ def check_agent_transfer() -> None:
             return b""
 
         def exec_out_stream(self, *cmd):
+            self.streams = getattr(self, "streams", 0) + 1
             return _FakeProc(b"OST_NO_TAR")
 
     with tempfile.TemporaryDirectory(prefix="ostag_") as d:
@@ -1127,9 +1128,15 @@ def check_agent_transfer() -> None:
         e2 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/" + evil],
                                    str(dest), agent=guest)
         hostile = e2.startswith("exported 0 of 1") and not seen
-        e3 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/x.bin"], str(dest),
-                                   agent=lambda op, req: None)
-        noans = e3.startswith("exported 0 of 1") or "adb" in e3     # falls back; the fake pull has no file
+        fa = FakeAdb()
+        asked = []
+        e3 = transfer.export_files(fa, str(share), ["/sdcard/Download/x.bin"], str(dest),
+                                   agent=lambda op, req: asked.append(op) or None)
+        # no answer: the agent was asked once (0x41a), the adb route was then really tried (the
+        # fake guest has no tar, so its find/pull ran), the share holds nothing, dest is unchanged
+        noans = (e3.startswith("exported 0 of 1") and asked == [0x41a]
+                 and getattr(fa, "streams", 0) >= 1 and not any(share.iterdir())
+                 and sorted(x.name for x in dest.iterdir()) == ["report (2).txt", "report.txt"])
         big = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 7,
                                          "/sdcard/" + "x" * 3500, "n")
         rel = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 8,
@@ -1735,7 +1742,7 @@ def check_guestlink_helpers() -> None:
          and G.read_strings(b"\x02\0\0\0\xff\0", 0, 1) is None)               # not UTF-8
     i = G.read_strings(blob(b"pkg", ints=(0,)), 1, 1)
     e = i is not None and i[0] == [0] and i[1] == ["pkg"]
-    ok_urls = ["https://example.com", "http://127.0.0.1:8080/x", "https://a.b/c?d=e#f"]
+    ok_urls = ["https://example.com", "http://example.org:8080/x", "https://a.b/c?d=e#f"]
     bad_urls = ["", "javascript:alert(1)", "intent://x#Intent;end", "file:///c:/x", "ftp://a.b/",
                 "https://", "https://a.b/ c", "https://a.b/\x00", "https://u:p@a.b/",
                 "http://a.b:99999/", "market://details?id=x", "https://a.b/" + "x" * 3000,
@@ -1803,6 +1810,181 @@ def check_guestlink_commands() -> None:
     ok = a and b and c and d and e and f and g and bool(ok_pkg) and h
     _record(PASS if ok else FAIL, "guestlink: gm encoding, locale, launcher activity, completions",
             f"gm={a}{b}{c}{d}{e} locale={f} activity={g} pkg={bool(ok_pkg)} blob={h}")
+
+
+def check_guestlink_urls() -> None:
+    """URL display and refusal (NOTES 10ah.5): the host on its own line in punycode, only the
+    path cut; refused: spoofing characters (U+202E, U+200B, U+00A0), backslashes, credentials,
+    escapes in the host, over-long hosts, loopback/private/link-local names and addresses
+    (decimal and hex forms too); the user's own links may go to localhost."""
+    from . import guestlink as G
+    ok_hosts = {"https://example.com/a?b=1": "example.com",
+                "https://\u0430pple.com/login": "xn--pple-43d.com",
+                "https://EXAMPLE.org:8443/x": "example.org:8443",
+                "http://[2606:4700::1111]/": "[2606:4700::1111]"}
+    got = {}
+    for u in ok_hosts:
+        info, _w = G.url_check(u)
+        got[u] = info["hostport"] if info else None
+    a = got == ok_hosts
+    bs = chr(92)
+    bad = ["https://evil.example/\u202emoc", "https://exa\u200bmple.com/", "https://a.b/\u00a0x",
+           "https://a.b" + bs + ".c/", "https://a.com" + bs + "@evil.example/", "https://a.b/x" + bs + "y",
+           "https://%65vil.example/", "https://u:p@a.b/", "https://" + "a" * 64 + ".com/",
+           "https://" + ".".join(["a" * 60] * 5) + ".com/", "https:evil.example", "http://a.b:0/",
+           "https://", "javascript:alert(1)", "https://a.b/\x00", "https://a.b/\x7f",
+           "http://127.0.0.1/", "http://127.1.2.3:8080/x", "http://[::1]/", "http://10.1.2.3/",
+           "http://172.16.0.1/", "http://172.31.255.255/", "http://192.168.0.10/",
+           "http://169.254.169.254/", "http://[fc00::1]/", "http://[fe80::1]/",
+           "http://[::ffff:10.0.0.1]/", "http://localhost/", "http://localhost./", "http://a.localhost/",
+           "http://intranet/", "http://printer.local/", "http://0x7f.1/", "http://2130706433/",
+           "http://0177.0.0.1/", "http://0.0.0.0/"]
+    b_all = [u for u in bad if G.url_check(u)[0] is not None]
+    c = not b_all
+    d = (G.url_check("http://localhost:3000/x", allow_private=True)[0] or {}).get("hostport") == "localhost:3000" \
+        and G.url_check("http://192.168.1.1/", allow_private=True)[0] is not None \
+        and G.url_check("https://a.b/" + bs + "x", allow_private=True)[0] is None
+    info, _w = G.url_check("https://\u0430pple.com/" + "p" * 400 + "?q=1")
+    host_line, addr = G.url_display(info)
+    e = host_line == "xn--pple-43d.com" and addr.startswith("https://xn--pple-43d.com/ppp") \
+        and addr.endswith("...") and len(addr) < 200
+    f = G.decode_h("H 38 -") == (38, None) and G.decode_h("H 38 -x") is None
+    ok = a and b_all == [] and d and e and f
+    _record(PASS if ok else FAIL, "guestlink: URL display, punycode, spoofing/private refusals",
+            f"hosts={a} accepted-but-bad={b_all} user-local={d} display={e} truncated-marker={f}")
+
+
+def check_guestlink_ratelimit() -> None:
+    """hcall 26 and completions (NOTES 10ah.5): a flood of refused or valid requests produces one
+    box / one message per gap, "Never" ignores them, a box that is open drops further requests,
+    QEMU's "E <op>" and "H <id> -" fail waiting requests at once, activity.append is capped."""
+    import base64 as b64
+    import struct
+    from PySide6.QtCore import QCoreApplication, QObject, Signal
+    from . import activity
+    from . import guestlink as G
+    app = QCoreApplication.instance() or QCoreApplication([])
+
+    class Ch(QObject):
+        connected = Signal()
+        line = Signal(str)
+        is_open = True
+
+        def __init__(self):
+            super().__init__()
+            self.out = []
+
+        def send(self, t):
+            self.out.append(t)
+
+        def flush(self):
+            pass
+
+    class Inst:
+        name = "T"
+        image = "Pie64"
+        guest_links = "ask"
+
+    def req(url):
+        raw = url.encode()
+        return struct.pack("<I", len(raw) + 1) + raw + b"\0"
+
+    clock = [100.0]
+    real = G.time.monotonic
+    G.time.monotonic = lambda: clock[0]
+    try:
+        flashes, asks = [], []
+        ch, inst = Ch(), Inst()
+        gl = G.GuestLink(inst, ch, flash=flashes.append)
+        gl._ask_open = lambda info: asks.append(info["host"])
+        for _ in range(200):                                  # refused flood in one instant
+            gl._on_open_url(req("http://127.0.0.1/x"))
+        clock[0] += 6
+        for _ in range(200):                                  # more, after the gap
+            gl._on_open_url(req("javascript:alert(1)"))
+        refused_ok = len(flashes) == 1                        # one per 30 s, not per request
+        clock[0] += 31
+        gl._on_open_url(req("http://10.0.0.1/"))
+        refused_ok = refused_ok and len(flashes) == 2
+        clock[0] += 6
+        for _ in range(50):
+            gl._on_open_url(req("https://example.com/a"))
+        valid_ok = asks == ["example.com"]                    # one per gap
+        clock[0] += 6
+        gl._on_open_url(req("https://example.org/"))
+        valid_ok = valid_ok and asks == ["example.com", "example.org"]
+        gl._asking = True
+        clock[0] += 60
+        gl._on_open_url(req("https://example.net/"))
+        open_ok = asks == ["example.com", "example.org"]      # a box is open: dropped
+        gl._asking = False
+        inst.guest_links = "never"
+        clock[0] += 60
+        gl._on_open_url(req("https://example.net/"))
+        never_ok = len(asks) == 2
+        inst.guest_links = "ask"
+        got = []
+        gl._expect(G.HC_LAUNCH_DONE, lambda st, s: got.append(st), 30)
+        gl._on_line("E 1011")                                 # QEMU refused / dropped 0x3f3
+        res = []
+        gl._installs["a" * 32] = lambda st, e, p: res.append(st)
+        gl._on_line("H 38 -")                                 # reply too long to forward
+        agent = []
+        gl._agent["b" * 32] = lambda d: agent.append(d)
+        gl._on_line("E 1049")
+        fail_ok = got == [None] and res == [None] and agent == [None]
+        gl.stop()
+    finally:
+        G.time.monotonic = real
+    # activity.append: a flood is capped per instance, then reported once
+    written = []
+    old = activity.append_raw
+    activity.append_raw = lambda n, t: written.append(t)
+    try:
+        for i in range(500):
+            activity.append("flood", f"line {i}")
+        capped = len(written) == activity.LIMIT
+        activity._win["flood"][0] -= activity.WINDOW_S + 1
+        activity.append("flood", "later")
+        capped = capped and written[-2].startswith("(440 more") and written[-1] == "later"
+    finally:
+        activity.append_raw = old
+        activity._win.pop("flood", None)
+    ok = refused_ok and valid_ok and open_ok and never_ok and fail_ok and capped
+    _record(PASS if ok else FAIL, "guestlink: rate limits, one box at a time, Never, fail-fast",
+            f"refused={refused_ok} valid={valid_ok} open={open_ok} never={never_ok} "
+            f"failfast={fail_ok} activity-cap={capped}")
+
+
+def check_gcal_typed_c_test() -> None:
+    """Build and run qemu/tests/gcal_typed_test.c (the `gm` builder and the allow lists of
+    qemu/hw/misc/ost_gcal_typed.h) when a C compiler is around."""
+    import os
+    import shutil
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / "qemu" / "tests" / "gcal_typed_test.c"
+    if not src.exists():
+        _record(SKIP, "gcal typed C test", "not a source checkout")
+        return
+    msys_gcc = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
+    gcc = shutil.which("gcc") or (str(msys_gcc) if msys_gcc.exists() else None)
+    if not gcc:
+        _record(SKIP, "gcal typed C test", "no gcc")
+        return
+    env = dict(os.environ)
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="ostgcal_") as d:
+        exe = Path(d) / ("gcal_typed_test" + (".exe" if sys.platform == "win32" else ""))
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            _record(FAIL, "gcal typed C test", "compile failed: " + cc.stderr[-300:])
+            return
+        r = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace",
+                           env=env, timeout=120)
+        tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
+        _record(PASS if r.returncode == 0 else FAIL,
+                "gcal typed C test (gm grammar, allow lists, size limits)", "; ".join(tail[-6:]))
 
 
 def check_window_state() -> None:
@@ -2437,6 +2619,9 @@ def main() -> int:
     check_home_rotation()
     check_guestlink_helpers()
     check_guestlink_commands()
+    check_guestlink_urls()
+    check_guestlink_ratelimit()
+    check_gcal_typed_c_test()
     check_window_state()
     check_wheel_gestures()
     check_camera_rotation()

@@ -17,6 +17,17 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 _DEBUG = bool(os.environ.get("OST_CONTROLS_DEBUG"))
 
 
+def _redact(t: str) -> str:
+    """Debug output must not carry what the user copied or typed: clipboard text and the
+    strings of typed gcalls (URLs, paths, package names)."""
+    if t.startswith("clip "):
+        return f"clip <{len(t) - 5} base64 chars>"
+    if t.startswith("gm "):
+        p = t.split(" ")
+        return f"gm {p[1] if len(p) > 1 else ''} <{max(0, len(p) - 2)} tokens, {len(t)} chars>"
+    return t
+
+
 class InputChannel(QObject):
     connected = Signal()
     disconnected = Signal()
@@ -91,9 +102,8 @@ class InputChannel(QObject):
             self._out.append("s")
         if self.is_open:
             if _DEBUG:
-                print("[controls] -> " + " | ".join(
-                    f"clip <{len(t) - 5} base64 chars>" if t.startswith("clip ") else t
-                    for t in self._out), file=sys.stderr, flush=True)
+                print("[controls] -> " + " | ".join(_redact(t) for t in self._out),
+                      file=sys.stderr, flush=True)
             self._sock.write(("\n".join(self._out) + "\n").encode("ascii"))
             self._sock.flush()
         self._out.clear()

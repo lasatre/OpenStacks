@@ -13,12 +13,14 @@ selftest covers.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import re
 import struct
 import json
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Callable, Optional
 from urllib.parse import urlsplit
@@ -56,11 +58,14 @@ def gcal_max(image: str) -> int:
     return TIRAMISU_MAX if str(image).startswith("Tiramisu") else DEFAULT_MAX
 
 
-def decode_h(line: str) -> Optional[tuple[int, bytes]]:
-    """`H <id> <base64>` from QEMU -> (hcall id, payload after the 8-byte header), else None."""
+def decode_h(line: str) -> Optional[tuple[int, Optional[bytes]]]:
+    """`H <id> <base64>` from QEMU -> (hcall id, payload after the 8-byte header); `H <id> -`
+    means the payload was too long to forward (payload None); else None."""
     p = line.split(" ")
     if len(p) not in (2, 3) or p[0] != "H" or not p[1].isdigit():
         return None
+    if len(p) == 3 and p[2] == "-":
+        return int(p[1]), None
     try:
         raw = base64.b64decode(p[2] if len(p) == 3 else "", validate=True)
     except ValueError:
@@ -91,20 +96,117 @@ def read_strings(raw: bytes, ints: int = 0, count: int = 1) -> Optional[tuple[li
     return vals, out
 
 
-def safe_url(url: str) -> Optional[str]:
-    """An http/https URL the guest asked the host to open, or None. No whitespace or control
-    characters, a host name, bounded length."""
-    if not url or len(url) > URL_MAX or any(ord(c) <= 32 or ord(c) == 127 for c in url):
-        return None
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet")
+HOST_MAX = 253
+
+
+def _bad_char(ch: str) -> bool:
+    """Controls, format characters (U+202E, U+200B...), any kind of space (U+00A0...),
+    unassigned / private-use / surrogate code points and the backslash."""
+    if ch == "\\":
+        return True
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp", "Cn", "Co", "Cs")
+
+
+def _private_ip(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+                or ip.is_multicast or ip.is_reserved or getattr(ip, "is_site_local", False))
+
+
+def url_check(url: str, allow_private: bool = False) -> tuple[Optional[dict], str]:
+    """Judge an address a guest app (or the user) wants opened on the host. Returns
+    (info, "") or (None, reason). info: `url` (the encoded address to open), `scheme`, `host`
+    (the host as the browser will resolve it: lower case, punycode, with [] for IPv6),
+    `hostport`, `rest` (path, query, fragment as the browser gets them).
+
+    Refused: not http/https; no host; userinfo; a '%' or backslash in the authority (the browser
+    and this parser must agree on the host); a host over 253 characters; format/control/space
+    characters and backslashes anywhere; a non-ASCII host that is not IDNA-encodable; a bad port;
+    unless `allow_private`: loopback / private / link-local / multicast hosts, `localhost` and
+    local-network name suffixes, single-label names, numeric hosts that are not plain IPs."""
+    from PySide6.QtCore import QUrl
+    if not url or len(url) > URL_MAX:
+        return None, "empty or too long"
+    for ch in url:
+        if _bad_char(ch):
+            return None, "contains a control, space, format or backslash character"
     try:
         u = urlsplit(url)
-        host = u.hostname
-        u.port  # raises ValueError for a bad port
+        host_raw = u.hostname
+        port = u.port
     except ValueError:
-        return None
-    if u.scheme not in ("http", "https") or not host or u.username or u.password:
-        return None
-    return url
+        return None, "not a valid address"
+    if u.scheme not in ("http", "https"):
+        return None, "not an http or https address"
+    if not host_raw or "@" in u.netloc or "%" in u.netloc:
+        return None, "no host, or credentials / escapes in the host"
+    if port == 0:
+        return None, "port 0"
+    q = QUrl(url, QUrl.ParsingMode.StrictMode)
+    if not q.isValid():
+        return None, "not a valid address"
+    host = q.host(QUrl.ComponentFormattingOption.FullyEncoded).lower()
+    if q.host() == "" or not host or not host.isascii() or len(host) > HOST_MAX:
+        return None, "host is empty, too long or not encodable"
+    if host_raw.isascii() and host != host_raw.lower():
+        return None, "the host is read differently by the parser and the browser"
+    v6 = ":" in host
+    if v6:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return None, "bad IPv6 address"
+        host = f"[{host}]"
+    else:
+        if any(not lab or len(lab) > 63 for lab in host.rstrip(".").split(".")):
+            return None, "bad host name"
+        if not re.match(r"^[a-z0-9_.-]+$", host):
+            return None, "bad character in the host"
+    if not allow_private:
+        bare = host.rstrip(".")
+        if _private_ip(host):
+            return None, "a local or private network address"
+        if not v6:
+            numericish = re.match(r"^[0-9a-fx.]+$", bare) and re.search(r"[0-9]", bare) and \
+                not re.match(r"^[a-f]+(\.[a-f]+)*$", bare)
+            try:
+                ipaddress.ip_address(bare)
+                is_ip = True
+            except ValueError:
+                is_ip = False
+            if numericish and not is_ip and re.match(r"^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+))*$", bare):
+                return None, "a numeric host that is not a plain IP address"
+            if not is_ip and ("." not in bare or bare == "localhost"
+                              or bare.endswith(_LOCAL_SUFFIXES)):
+                return None, "a local network name"
+    enc = bytes(q.toEncoded()).decode("ascii", "replace")
+    if not enc.isascii() or not enc.lower().startswith(("http://", "https://")):
+        return None, "not encodable"
+    hostport = host + (f":{port}" if port else "")
+    rest = enc.split("://", 1)[1]
+    rest = rest[rest.index("/"):] if "/" in rest else ""
+    return {"url": enc, "scheme": u.scheme, "host": host, "hostport": hostport, "rest": rest}, ""
+
+
+def safe_url(url: str, allow_private: bool = False) -> Optional[str]:
+    """The address to open, or None (see url_check)."""
+    info, _why = url_check(url, allow_private)
+    return info["url"] if info else None
+
+
+def url_display(info: dict, rest_max: int = 160) -> tuple[str, str]:
+    """(host line, address line) for the confirmation box: the host in full, punycode, on its
+    own line; only the path is cut."""
+    rest = info["rest"]
+    if len(rest) > rest_max:
+        rest = rest[:rest_max - 3] + "..."
+    return info["hostport"], f"{info['scheme']}://{info['hostport']}{rest}"
 
 
 PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -179,13 +281,14 @@ def read_status_blob(raw: bytes, count: int) -> Optional[tuple[int, list[str]]]:
 class GuestLink(QObject):
     """One per player pane, on its controls channel."""
 
-    ASK_GAP_S = 5.0           # at most one "open this URL?" box per this long
+    ASK_GAP_S = 5.0           # at most one hcall 26 is looked at per this long
+    REFUSE_FLASH_GAP_S = 30.0  # and a refusal is mentioned at most this often
     AGENT_TIMEOUT_S = 900.0   # one agent copy (a big file through the share)
 
     _agentRequest = Signal(int, str, object, float)        # worker thread -> GUI thread
 
     def __init__(self, inst, ch, parent=None, flash: Callable[[str], None] = None,
-                 widget: Callable[[], object] = None):
+                 widget: Callable[[], object] = None, on_block: Callable[[], None] = None):
         super().__init__(parent)
         self.inst = inst
         self.ch = ch
@@ -193,7 +296,10 @@ class GuestLink(QObject):
         self._widget = widget or (lambda: None)
         self._tz_sent = ""
         self._asking = False
-        self._last_ask = 0.0
+        self._box = None
+        self._on_block = on_block
+        self._last_req = 0.0
+        self._last_refuse_flash = 0.0
         self._waiting: dict[int, list] = {}            # completion hcall -> callbacks, in order
         self._installs: dict[str, Callable] = {}       # attempt id -> callback (hcall 38)
         self._agent: dict[str, Callable] = {}          # request id -> callback (hcall 70)
@@ -216,6 +322,8 @@ class GuestLink(QObject):
 
     def stop(self) -> None:
         self._timer.stop()
+        if self._box is not None:
+            self._box.close()
         for sig, slot in ((self.ch.connected, self._on_connected), (self.ch.line, self._on_line)):
             try:
                 sig.disconnect(slot)
@@ -242,11 +350,26 @@ class GuestLink(QObject):
             self.ch.flush()
 
     # -- guest -> host -------------------------------------------------------------------
+    # gcall opcode -> the completion hcall it waits for (QEMU's "E <op>": refused / dropped)
+    _OP_REPLY = {OP_SET_LOCALE: HC_LOCALE_DONE, OP_INSTALL_APK: HC_INSTALL_DONE,
+                 OP_LAUNCH_ACTIVITY: HC_LAUNCH_DONE, OP_STOP_APP: HC_STOP_DONE,
+                 OP_AGENT_IMPORT: HC_AGENT_DONE, OP_AGENT_EXPORT: HC_AGENT_DONE}
+
     def _on_line(self, line: str) -> None:
+        if line.startswith("E ") and line[2:].isdigit():
+            hid = self._OP_REPLY.get(int(line[2:]))
+            if hid is not None:
+                self._fail_pending(hid)
+            return
         if not line.startswith("H "):
             return
         d = decode_h(line)
         if d is None:
+            return
+        if d[1] is None:                 # too long to forward: nobody can use it, fail fast
+            if d[0] in (HC_INSTALL_DONE, HC_AGENT_DONE, HC_LOCALE_DONE, HC_LAUNCH_DONE,
+                        HC_STOP_DONE):
+                self._fail_pending(d[0])
             return
         fn = self._handlers.get(d[0])
         if fn is not None:
@@ -256,42 +379,80 @@ class GuestLink(QObject):
                 print(f"[guestlink] hcall {d[0]} handler failed: {type(e).__name__}",
                       file=sys.stderr, flush=True)
 
-    def _on_open_url(self, raw: bytes) -> None:
-        r = read_strings(raw, 0, 1)
-        url = safe_url(r[1][0]) if r else None
-        if url is None:
-            self._flash("an app asked to open an address on the host; refused (not a plain http/https URL)")
-            return
+    def _on_open_url(self, raw: Optional[bytes]) -> None:
+        """hcall 26: an app asked for an address on the host. Never blocks the channel: the box
+        is shown with open(), one at a time, with a gap, and refusals are rate-limited too."""
+        mode = getattr(self.inst, "guest_links", "ask")
         now = time.monotonic()
-        if self._asking or now - self._last_ask < self.ASK_GAP_S:
-            return                       # one box at a time; an app cannot flood the user
-        self._last_ask = now
-        self._asking = True
-        try:
-            self._ask_open(url)
-        finally:
-            self._asking = False
-            self._last_ask = time.monotonic()
+        if raw is None or mode == "never" or self._asking or now - self._last_req < self.ASK_GAP_S:
+            return                       # one request per gap, whatever it is: no flood
+        self._last_req = now
+        r = read_strings(raw, 0, 1)
+        info, why = url_check(r[1][0]) if r else (None, "malformed request")
+        if info is None:
+            if now - self._last_refuse_flash >= self.REFUSE_FLASH_GAP_S:
+                self._last_refuse_flash = now
+                self._flash(f"an app asked to open an address on the host; refused ({why})")
+            return
+        self._ask_open(info)
 
-    def _ask_open(self, url: str) -> None:
-        from PySide6.QtCore import Qt, QUrl
-        from PySide6.QtGui import QDesktopServices
+    def _ask_open(self, info: dict) -> None:
+        from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QMessageBox
-        shown = url if len(url) <= 200 else url[:197] + "..."
+        nl = chr(10)
+        host, shown = url_display(info)
         box = QMessageBox(self._widget())
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("Open in your browser?")
-        box.setText(f"An app in {self.inst.name} wants to open this address in your web browser:")
-        box.setInformativeText(shown)
+        box.setText(f"An app in {self.inst.name} wants to open a web address in your browser.")
+        box.setInformativeText(f"Site (as the browser will see it):{nl}{host}{nl}{nl}"
+                               f"Address:{nl}{shown}")
         box.setTextFormat(Qt.TextFormat.PlainText)
         opn = box.addButton("Open", QMessageBox.ButtonRole.AcceptRole)
         cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        never = box.addButton("Never for this instance", QMessageBox.ButtonRole.DestructiveRole)
         box.setDefaultButton(cancel)
         box.setEscapeButton(cancel)
-        box.exec()
-        if box.clickedButton() is opn:
-            QDesktopServices.openUrl(QUrl(url))
-            self._flash("opened a link from Android in your browser")
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._asking = True
+        self._box = box
+        box.finished.connect(lambda _r, b=box: self._asked(b, opn, never, info))
+        box.open()
+
+    def _asked(self, box, opn, never, info: dict) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        clicked = box.clickedButton()
+        self._asking = False
+        self._box = None
+        self._last_req = time.monotonic()
+        if clicked is opn:
+            if QDesktopServices.openUrl(QUrl.fromEncoded(info["url"].encode("ascii"))):
+                self._flash("opened a link from Android in your browser")
+            else:
+                self._flash("could not open the link in your browser")
+        elif clicked is never:
+            self._block_links()
+
+    def _block_links(self) -> None:
+        self.inst.guest_links = "never"
+        if self._on_block is not None:
+            self._on_block()
+        self._flash("links from Android are blocked for this instance "
+                    "(Settings > Links from Android)")
+
+    def _fail_pending(self, hid: int) -> None:
+        """A request that cannot be answered (QEMU refused or dropped it, or the answer was too
+        long to forward): fail what waits for hcall `hid` now instead of at its timeout."""
+        for entry in list(self._waiting.get(hid, [])):
+            self._waiting[hid].remove(entry)
+            entry[0](None, [])
+        if hid == HC_INSTALL_DONE:
+            for k in list(self._installs):
+                self._installs.pop(k)(None, "no answer from the guest", "")
+        if hid == HC_AGENT_DONE:
+            for k in list(self._agent):
+                self._agent.pop(k)(None)
 
     # -- host -> guest commands (gcal spec 3) --------------------------------------------
     def send_gm(self, op: int, *toks: str) -> bool:
@@ -333,7 +494,7 @@ class GuestLink(QObject):
     def open_url(self, url: str) -> bool:
         """Open an http(s) URL in the guest's browser (gcall 0x3f4 LaunchUrl: ACTION_VIEW, no
         reply). False when it is not a plain http/https URL or the channel is closed."""
-        u = safe_url(url.strip())
+        u = safe_url(url.strip(), allow_private=True)    # the user's own choice: localhost is fine
         return bool(u) and self.send_gm(OP_LAUNCH_URL, s_tok(u))
 
     def launch(self, pkg: str, activity: str, cb: Optional[Callable] = None) -> bool:

@@ -364,7 +364,8 @@ class PlayerPane(QWidget):
         if ch is not None:
             from .guestlink import GuestLink
             self.guestlink = GuestLink(inst, ch, parent=self, flash=self.flash,
-                                       widget=lambda: self.window())
+                                       widget=lambda: self.window(),
+                                       on_block=self._save_guest_links)
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
@@ -907,6 +908,16 @@ class PlayerPane(QWidget):
         self._adb_threads.append(th)
 
     # -- host -> guest commands through the guest's own agent (NOTES 10ah.3) ---------------
+    def _save_guest_links(self) -> None:
+        """The box's "Never for this instance": remember it in instances.conf."""
+        for i in self.store.instances():
+            if i.name == self.inst.name:
+                i.guest_links = "never"
+        try:
+            self.store.save()
+        except OSError:
+            pass
+
     def _agent(self):
         """The guest's own file agent (Android 13's BstCommandProcessor, gcall 0x419/0x41a) as a
         blocking callable for transfer.py, or None (other images, no channel yet)."""
@@ -924,6 +935,8 @@ class PlayerPane(QWidget):
         is the guest's own (hcall 38)."""
         share = self._shared_folder()
         if not (share and self._guest_ready() and apk.lower().endswith(".apk")):
+            return False
+        if self.inst.shared_folder_ro:      # the guest's agent writes an icon into the share
             return False
         from . import activity, transfer
         name, inst = Path(apk).name, self.inst.name
@@ -973,9 +986,10 @@ class PlayerPane(QWidget):
             if not ok:
                 return
         url = url.strip()
-        from .guestlink import safe_url
-        if safe_url(url) is None:
-            self.flash("open in Android: only plain http/https addresses are sent")
+        from .guestlink import url_check
+        info, why = url_check(url, allow_private=True)
+        if info is None:
+            self.flash(f"open in Android: not sent ({why})")
         elif not self._guest_ready() or not self.guestlink.open_url(url):
             self.flash("open in Android: the game-controls channel is not connected yet")
         else:
@@ -1321,10 +1335,10 @@ class PlayerWindow(QMainWindow):
         """An http(s) address dragged from a browser (a link or the address bar), "" if none."""
         from .guestlink import safe_url
         for u in md.urls():
-            if not u.isLocalFile() and safe_url(u.toString()):
+            if not u.isLocalFile() and safe_url(u.toString(), allow_private=True):
                 return u.toString()
         t = md.text().strip() if md.hasText() else ""
-        return t if "\n" not in t and safe_url(t) else ""
+        return t if "\n" not in t and safe_url(t, allow_private=True) else ""
 
     def dragEnterEvent(self, ev) -> None:
         md = ev.mimeData()
@@ -1926,6 +1940,7 @@ class PlayerWindow(QMainWindow):
         for p in self._panes():
             if p.inst.name == inst.name:
                 p.inst.clipboard = inst.clipboard
+                p.inst.guest_links = getattr(inst, "guest_links", "ask")
                 p.apply_clipboard()
 
     def apply_gamepad(self, inst: Instance) -> None:

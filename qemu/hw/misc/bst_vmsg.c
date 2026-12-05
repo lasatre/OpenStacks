@@ -58,6 +58,7 @@
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "ost_chan_auth.h"
+#include "ost_gcal_typed.h"
 
 #define TYPE_BST_VMSG "bstvmsg"
 OBJECT_DECLARE_SIMPLE_TYPE(BstVmsgState, BST_VMSG)
@@ -284,6 +285,12 @@ static bool bst_hcall_debug_payloads(void)
     return on;
 }
 
+/* hcalls whose payload is never printed, debug switch or not: clipboard, ad id, account e-mails */
+static bool bst_hcall_secret(uint32_t m)
+{
+    return m == 18 || m == 20 || m == 23 || m == 28 || m == 32 || m == 33;
+}
+
 static const char *bst_hcall_name(uint32_t m)
 {
     return (m < ARRAY_SIZE(bst_hcall_names) && bst_hcall_names[m]) ? bst_hcall_names[m] : "?";
@@ -320,10 +327,10 @@ static bool gcal_is_move(const uint8_t *m, uint32_t len)
 
 /* queue a host call message; the latest accelerometer value, the latest clipboard text and
  * consecutive mouse moves replace the queued ones */
-static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t len)
+static bool bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t len)
 {
     if (len < 8 || len > VMSG_GCAL_MAX) {
-        return;
+        return false;
     }
     uint32_t op = ldl_le_p(m);
     for (unsigned i = s->gq_h; i != s->gq_t; i++) {
@@ -335,15 +342,20 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
              i + 1 == s->gq_t)) {
             memcpy(s->gq[k], m, len);
             s->gq_len[k] = len;
-            return;
+            return true;
         }
     }
     if (s->gq_t - s->gq_h >= VMSG_GCAL_SLOTS) {
-        /* full: drop the oldest call, but never the clipboard text (the front-end believes
-         * the guest has it); the 0x3f9 is at most one entry, so the next one goes then */
+        /* full: drop the oldest call of a kind that is a state or a stream (mouse, accelerometer,
+         * rotation, time sync, pointer flags). Never the clipboard text (the front-end believes
+         * the guest has it) and never a request with a completion (install, launch, locale,
+         * agent...): when only those are queued the new one is refused instead. */
         unsigned d = s->gq_h;
-        if (ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
+        while (d != s->gq_t && !ost_g_op_allowed(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]))) {
             d++;
+        }
+        if (d == s->gq_t || ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
+            return false;
         }
         for (unsigned k = d - s->gq_h; k > 0; k--, d--) {   /* wrap-safe count */
             /* keep order: move the kept head up one */
@@ -356,6 +368,7 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
     unsigned k = s->gq_t++ % VMSG_GCAL_SLOTS;
     memcpy(s->gq[k], m, len);
     s->gq_len[k] = len;
+    return true;
 }
 
 /* queue a call made of integers: {opcode, 4 * (n + 1), args...} */
@@ -437,7 +450,7 @@ static void bst_vmsg_sync_time(BstVmsgState *s)
 }
 
 /* Guest calls whose result or request the front-end wants, forwarded as "H <id> <base64 of
- * the message after its 8-byte header>" (cut at 2 KiB). The front-end parses them; they are
+ * the message after its 8-byte header>" (a longer one goes as "H <id> -", 4 KiB cap). The front-end parses them; they are
  * never logged here. 26 OpenUrl (the front-end asks the user first), the completions of the
  * gcalls it sends: 35 locale, 38 install, 39 uninstall, 40 launch, 42 clear data, 49 stop,
  * 54 custom orientation, 62 CommonCommand (code 10 only), 69 UI dump, 70 agent file
@@ -454,7 +467,7 @@ static bool bst_hcall_forwarded(uint32_t method)
 
 static void bst_hcall_forward(BstVmsgState *s, uint32_t method, const uint8_t *in)
 {
-    uint8_t m[2048];
+    uint8_t m[4096];
     uint32_t ml = ldl_le_p(in + 4);                 /* the window is guest memory: read once */
     uint32_t n;
     gchar *b64, *head;
@@ -464,6 +477,12 @@ static void bst_hcall_forward(BstVmsgState *s, uint32_t method, const uint8_t *i
     }
     n = MIN(ml - 8, (uint32_t)sizeof(m));
     memcpy(m, in + 8, n);
+    if (ml - 8 > n) {                   /* too long to forward whole: the front-end fails fast */
+        gchar *h = g_strdup_printf("H %u -", method);
+        ost_out_line(s, h, NULL);
+        g_free(h);
+        return;
+    }
     if (method == 62 && (n < 4 || ldl_le_p(m) != 10)) {
         return;
     }
@@ -518,14 +537,14 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
     /* Privacy: only the method id, its name and the lengths are logged. The payload words
      * (the generic line used to print in+0x0c / in+0x10) can carry an e-mail address, an ad
      * id or the first bytes of the clipboard; they are printed only with
-     * OST_HCALL_DEBUG_PAYLOADS=1, and never for 18 (clipboard) and 28 (ad id). */
+     * OST_HCALL_DEBUG_PAYLOADS=1, and never for 18, 20, 23, 28, 32, 33 (clipboard, ad id, account e-mails). */
     if (method != 18 && (method != 0 || s->reqlog < 20)) {
         s->reqlog += (method == 0);
         fprintf(stderr, "[bstvmsg] processRequest cid=%u goff=0x%x hoff=0x%x "
             "method=%u (%s) msglen=%u bufLen=%u", c - s->conn,
             c->guest_off, c->host_off, method, bst_hcall_name(method),
             ldl_le_p(in + 0x04), buf_len);
-        if (bst_hcall_debug_payloads() && method != 28) {
+        if (bst_hcall_debug_payloads() && !bst_hcall_secret(method)) {
             fprintf(stderr, " d3=%u tail=%u", ldl_le_p(in + 0x0c), ldl_le_p(in + 0x10));
         }
         fputc(0x0a, stderr);
@@ -741,7 +760,7 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             fprintf(stderr, "[bstvmsg] hcal %u (%s) answered 0%s\n", method,
                     bst_hcall_name(method), bst_hcall_forwarded(method) ? ", forwarded" : "");
         }
-        if (bst_hcall_debug_payloads() && method != 18 && method != 28) {
+        if (bst_hcall_debug_payloads() && !bst_hcall_secret(method)) {
             /* OST_HCALL_DEBUG_PAYLOADS: printable payload dump (sensitive) */
             char txt[161];
             uint32_t ml = ldl_le_p(in + 0x04), i, n = 0;
@@ -1402,90 +1421,28 @@ static void ost_input_reset(BstVmsgState *s)
     }
 }
 
-/* gm <op> <tok>...: a host call with strings and 64-bit values (docs/re/gcal_commands_spec.md
- * 4.1). tok = i<u32 decimal> | q<u64 decimal> | s<base64 of the bytes, no NUL>; a string goes
- * out as {u32 len + 1, bytes, NUL}. The whole message is refused if anything is off, and it
- * stays within the guest's 4 KiB copy. Strings are never logged (URLs, paths, text). */
+/* gm <op> <tok>...: see ost_gcal_typed.h (allow list, size limits, strict tokens). Strings are
+ * never logged (URLs, paths, text). A refused or dropped request tells the front-end ("E <op>")
+ * so that it does not wait for a completion that cannot come. */
 static void ost_gcal_typed(BstVmsgState *s, char *a)
 {
-    uint8_t m[VMSG_GCAL_MAX];
-    uint32_t len = 8;
-    char *end;
-    unsigned long op = strtoul(a, &end, 10);
-    const char *why = NULL;
+    uint8_t m[OST_GCAL_MAX];
+    uint32_t len = 0;
+    const char *why = ost_gcal_build(a, s->gcal_max, m, &len);
+    uint32_t op = (uint32_t)strtoul(a, NULL, 10);
 
-    if (end == a || (*end && *end != ' ')) {
-        why = "bad opcode";
-    } else if (op < 0x3e8 || op > s->gcal_max || op == 0x3f9 || op == 0x402 ||
-               op == 0x3e8 || op == 0x3e9) {   /* clipboard has "clip"; the profile ones wipe Play */
-        why = "opcode not allowed";
-    }
-    a = end;
-    while (!why && *a) {
-        char *t = a + 1, *te;
-        char kind = a[0];
-        if (kind != ' ') {
-            why = "bad separator";
-            break;
-        }
-        kind = *t++;
-        te = t;
-        while (*te && *te != ' ') {
-            te++;
-        }
-        if (kind == 'i' || kind == 'q') {
-            char tmp[24];
-            char *e2;
-            unsigned long long v;
-            if (te == t || te - t >= (ptrdiff_t)sizeof(tmp)) {
-                why = "bad number";
-                break;
-            }
-            memcpy(tmp, t, te - t);
-            tmp[te - t] = 0;
-            v = strtoull(tmp, &e2, 10);
-            if (*e2 || (kind == 'i' && v > 0xffffffffull) || tmp[0] == '-') {
-                why = "bad number";
-            } else if (len + (kind == 'i' ? 4 : 8) > VMSG_GCAL_MAX) {
-                why = "too long";
-            } else if (kind == 'i') {
-                stl_le_p(m + len, (uint32_t)v);
-                len += 4;
-            } else {
-                stq_le_p(m + len, (uint64_t)v);
-                len += 8;
-            }
-        } else if (kind == 's') {
-            gsize n = 0;
-            guchar *raw;
-            gchar *b = g_strndup(t, te - t);
-            raw = g_base64_decode(b, &n);
-            g_free(b);
-            if (n >= VMSG_GCAL_MAX || len + 4 + n + 1 > VMSG_GCAL_MAX) {
-                why = "too long";
-            } else if (n && memchr(raw, 0, n)) {
-                why = "NUL in a string";
-            } else {
-                stl_le_p(m + len, (uint32_t)(n + 1));
-                memcpy(m + len + 4, raw, n);
-                m[len + 4 + n] = 0;
-                len += 4 + (uint32_t)n + 1;
-            }
-            g_free(raw);
-        } else {
-            why = "bad token";
-        }
-        a = te;
-    }
     if (why) {
         fprintf(stderr, "[bstvmsg] gm refused: %s\n", why);
+        ost_input_printf("E %u", op);
         return;
     }
-    stl_le_p(m, (uint32_t)op);
-    stl_le_p(m + 4, len);
-    bst_vmsg_gcal_queue_msg(s, m, len);
+    if (!bst_vmsg_gcal_queue_msg(s, m, len)) {
+        fprintf(stderr, "[bstvmsg] gm op=0x%x dropped: the call queue is full\n", op);
+        ost_input_printf("E %u", op);
+        return;
+    }
     bst_vmsg_gcal_kick(s);
-    fprintf(stderr, "[bstvmsg] gm op=0x%lx total=%u\n", op, len);
+    fprintf(stderr, "[bstvmsg] gm op=0x%x total=%u\n", op, len);
 }
 
 static void ost_input_line(BstVmsgState *s, char *l)
@@ -1552,8 +1509,7 @@ static void ost_input_line(BstVmsgState *s, char *l)
         }
         if (n >= 1 && w[0] == 0x3fe) {          /* SynchronizeTime: per-image form */
             bst_vmsg_sync_time(s);
-        } else if (n >= 1 && w[0] >= 0x3e8 && w[0] <= s->gcal_max &&   /* gcallDecode's range */
-            w[0] != 0x3f9) {                    /* the clipboard text goes through "clip" only */
+        } else if (n >= 1 && w[0] <= s->gcal_max && ost_g_op_allowed(w[0])) {   /* what the front-end sends */
             bst_vmsg_gcal_queue(s, w, n);
             bst_vmsg_gcal_kick(s);
         }

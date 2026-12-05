@@ -373,8 +373,9 @@ def _agent_import_one(adb: Adb, agent: AgentCall, stage_name: str, idx: int, p: 
         return None
     res = agent(AGENT_IMPORT, req)
     if not (isinstance(res, dict) and res.get("status") == "success"):
-        log(f"{p.name}: the guest's agent did not copy it "
-            f"({res.get('status') if isinstance(res, dict) else 'no answer'}); using adb")
+        st = res.get("status") if isinstance(res, dict) else None
+        st = repr(st)[:40] if st is not None else "no answer"      # guest text: escaped, short
+        log(f"{p.name}: the guest's agent did not copy it ({st}); using adb")
         if not p.is_dir():
             try:     # a half-written copy under the name this call reserved (files only)
                 adb.shell("sh", "-c", f"[ -f {_q(target)} ] && rm -f {_q(target)}", timeout=30)

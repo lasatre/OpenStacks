@@ -2354,12 +2354,12 @@ IsAppLaunchAllowed and Android 13's su broke). Only 5 and 68 could change guest 
   front-end; QEMU's `g` line used a fixed 0x412. `g 1022` (0x3fe) now always goes through the
   per-image time sync.
 * **Forwarded**: 26 OpenUrl, 35, 38, 39, 40, 42, 49, 54, 62 (code 10 only), 69, 70, 71 go to the
-  front-end as `H <id> <base64 of the message after its header>` (copied once, 2 KiB cap, never
+  front-end as `H <id> <base64 of the message after its header>` (copied once, 4 KiB cap, never
   logged); `GuestLink` decodes them (`decode_h`, `read_strings`: every length checked against what
   is there). The completions are for 10ah.3/10ah.4. **26** is used: it opens a URL in the user's
   default browser only for an http/https URL without credentials or whitespace, after a confirmation
-  box that names the instance and the address (Cancel is the default; one box at a time, at most
-  one per 5 s, so an app cannot flood the user). 9 (text-edit mode) and 10 (top activity) are not
+  box that names the instance and the address (Cancel is the default; see 10ah.5 for the rules
+  that keep an app from flooding the user, the log or the status bar). 9 (text-edit mode) and 10 (top activity) are not
   forwarded: nothing in the player consumes them (10 would help a launcher; the activity is looked
   up over adb instead).
 
@@ -2459,6 +2459,59 @@ with byte-identical content and an empty share afterwards. The adb route was unt
 Selftest `check_agent_transfer` (fake adb and agent: request contents, fallbacks, hostile names,
 size limits, no overwrite). Not checked: a failing agent on a live guest (covered by the fake),
 very large files (agent timeout 15 min per item), the Files window's buttons by hand.
+
+### 10ah.5 Review round (links, rate limits, `gm`/`g` allow lists)
+
+Opus review of 10ah.1-4, nothing above Low; all fixed here.
+
+* **Links from Android (hcall 26)** (`guestlink.py`). Judged by `url_check`: http/https only; no
+  credentials; no `%` or backslash in the authority and none anywhere in the address; no control,
+  format (U+202E, U+200B), space (U+00A0) or unassigned characters anywhere; the host must agree
+  between Python's parser and Qt's (so `%65vil`, `a.com\@evil` are refused), be at most 253
+  characters with labels of at most 63, and non-ASCII hosts must be IDNA-encodable (shown and opened
+  as punycode); a port of 0 is refused. A guest request is also refused when the host is loopback,
+  private, link-local, multicast, `localhost`, a local-network name (`.local`, `.lan`,
+  `.internal`...), a single-label name or a numeric form that is not a plain IP (`0x7f.1`,
+  `2130706433`, `0177.0.0.1`); the user's own links (Ctrl+L, dropping a link) may go to localhost. The
+  box shows the site (punycode, port) on its own line and the address below it with only the path
+  cut, and has Open / Cancel (default) / "Never for this instance". It is opened with `open()`
+  (non-blocking; before, `exec()` inside the socket's read handler stopped the whole controls channel)
+  and the result of `QDesktopServices.openUrl` is checked before "opened" is said. New per-instance
+  setting **Links from Android: Ask me each time / Never** (`guest_links` in instances.conf, Settings
+  dialog); "Never" in the box sets it and saves. While a box is open further requests are dropped.
+* **Rate limits.** Of all hcall 26 requests at most one is looked at per 5 s (a refused one counts
+  too); a refusal is mentioned in the status bar at most every 30 s; `activity.append` allows 60
+  lines per 10 s per instance and then writes one "N more lines were not logged" line.
+* **Completion replies over 2 KiB** were dropped, leaving 600/900 s waits. QEMU forwards up to 4 KiB
+  and sends `H <id> -` for a longer one; QEMU's refusals and queue drops of a `gm` request send
+  `E <op>`. The front-end fails what waits for that op's completion at once (install, launch, stop,
+  locale, agent). The gcal queue never drops a request with a completion any more: when full it
+  evicts the oldest state/stream call (mouse, accelerometer, rotation, time sync, pointer flags), and
+  refuses the new request if only requests are queued.
+* **Allow lists.** `gm` takes 0x3ea, 0x3ef, 0x3f3, 0x3f4, 0x409, 0x419, 0x41a (what the front-end
+  sends) instead of a deny list; the integer `g`/`a` line takes 0x3ed (rotation, `g 1005`), 0x3f8
+  (native mouse, `g 1016`), 0x3fc (accelerometer), 0x3fd (mouse data, `g 1021`), 0x3fe (time sync) and
+  0x40a (pointer, `g 1034`), the ones the controls engine and the rotation code send. The grammar moved
+  to `qemu/hw/misc/ost_gcal_typed.h` (strict base64, no empty token: trailing and double spaces are
+  refused, which also closes a read past the end of the line) and is tested by
+  `qemu/tests/gcal_typed_test.c` (43 checks: examples from the spec, allow/range, grammar, exact
+  4096-byte limit, number limits), run by the selftest.
+* **Smaller**: a read-only share no longer takes the install-through-the-share route (the guest's
+  agent writes an icon there); `OST_CONTROLS_DEBUG` prints `gm` lines redacted (op and size);
+  `OST_HCALL_DEBUG_PAYLOADS` also excludes 20, 23, 32, 33 (account e-mails); the agent's `status`
+  text is shown escaped and cut in the activity log.
+
+**Verified** (selftest `check_guestlink_urls`, `check_guestlink_ratelimit`, `check_gcal_typed_c_test`,
+the strengthened no-answer case of `check_agent_transfer`) and live on Android13 and Pie64
+(`work/evidence/backlog-c/`): a link from a guest (an IDN address with a long path) opens the box
+without stopping the controls channel (the harness kept answering while it was open), host as
+`xn--pple-43d.com` on its own line (`open_url_prompt_v2.png`); "Never for this instance" sets
+`guest_links=never` (the save was stubbed in the test, `instances.conf` untouched) and the next
+request shows nothing; rotation through `g 1005 1` / `g 1005 0` still turns Android13 (mRotation
+ROTATION_90, 900x1600, and back) with the allow list in place and disallowed `g` opcodes ignored;
+install through the share, launch and agent import (`imported 1 of 1 ... via guest agent`) still
+work. Not checked live: the `E <op>` / `H <id> -` paths against a real guest (selftest only), the
+Settings dialog by eye.
 
 ## 11. Next
 

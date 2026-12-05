@@ -29,6 +29,7 @@ What is covered:
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -2428,6 +2429,134 @@ def check_gamepad_rumble() -> None:
         g.close()
 
 
+def check_hotfix_refresh() -> None:
+    """Hotfix rule/lib refresh (patches/_hpp.py, NOTES 10aj.2) on fake server answers: the
+    config db is reduced to hotfix rules, used only when newer than the snapshot, a bad file is
+    refused, the daily gate and the off switch hold, the lib answer is validated."""
+    import io
+    import os
+    import tempfile
+    import zipfile
+    from . import images
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    old_env = {k: os.environ.get(k) for k in ("OST_DEPS_DIR", "OST_HPP_OFFLINE")}
+    hpp = None
+    orig = None
+    try:
+        hpp = images._hpp_module()
+        orig = hpp._get
+        snap = hpp.snapshot()
+        ok(len(snap["packages"]) > 200 and snap["source"]["stamp"] > 0, "snapshot has rules + stamp")
+        db = {"packages": [
+            {"pkgname": "a.b", "rules": [{"hotfix": "true", "prodversion_gte": "5.0.0.0"},
+                                         {"hotfix": "false"}, {"GLMBRH": "true"}]},
+            {"pkgname": "c.d", "rules": [{"GLMBRH": "true"}]}, {"rules": []}, "junk"]}
+        sub = hpp.hotfix_subset(db)
+        ok(sub == [{"pkgname": "a.b", "rules": [{"hotfix": "true", "prodversion_gte": "5.0.0.0"}]}],
+           f"hotfix subset {sub}")
+        ok(hpp.diff_rules([{"pkgname": "x", "rules": [1]}, {"pkgname": "y", "rules": [1]}],
+                          [{"pkgname": "y", "rules": [2]}, {"pkgname": "z", "rules": [1]}])
+           == {"added": ["z"], "removed": ["x"], "changed": ["y"]}, "diff")
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["OST_DEPS_DIR"] = d
+            os.environ.pop("OST_HPP_OFFLINE", None)
+            ok(hpp.effective_rules()[1].startswith("committed snapshot"), "snapshot when no cache")
+            big = {"packages": [{"pkgname": f"p{i}", "rules": [{"hotfix": "true"}]}
+                                for i in range(300)]}
+            st = snap["source"]["stamp"]
+            calls: list[str] = []
+
+            def fake_get(url, timeout, follow=True, limit=0):
+                calls.append(url)
+                if url == hpp.CONFIG_INFO:
+                    return 302, {"Location": "https://ak-build.bluestacks.com/public/appsettings/"
+                                 f"config_db_files/.config.db_{fake_get.stamp}"}, b""
+                return 200, {}, json.dumps(fake_get.body).encode()
+            fake_get.stamp, fake_get.body = st + 100, big
+            hpp._get = fake_get
+            msg = hpp.refresh_rules(force=True)
+            ok("fetched 300" in msg, msg)
+            pk, origin, stamp = hpp.effective_rules()
+            ok(len(pk) == 300 and stamp == st + 100 and "fetched" in origin, "newer fetch wins")
+            n = len(calls)
+            ok("checked within" in hpp.refresh_rules() and len(calls) == n, "daily gate, no request")
+            msg = hpp.refresh_rules(force=True)
+            ok("up to date" in msg and all(c == hpp.CONFIG_INFO for c in calls[n:]),
+               "same stamp: only the redirect is read, no download")
+            fake_get.stamp = st - 5           # a server db older than the snapshot
+            os.remove(os.path.join(d, "hpp", "rules.json"))
+            hpp.refresh_rules(force=True)
+            ok(hpp.effective_rules()[1].startswith("committed snapshot"), "older fetch ignored")
+            fake_get.stamp, fake_get.body = st + 200, {"packages": big["packages"][:3]}
+            msg = hpp.refresh_rules(force=True)
+            ok("failed" in msg and hpp.effective_rules()[1].startswith("committed"),
+               "truncated db refused: " + msg)
+            os.environ["OST_HPP_OFFLINE"] = "1"
+            n = len(calls)
+            ok("off" in hpp.refresh_rules(force=True) and "off" in hpp.refresh_lib("Pie64", force=True)
+               and len(calls) == n, "off switch: no request")
+            os.environ.pop("OST_HPP_OFFLINE")
+            from . import hotfix
+            g = GlobalSettings()
+            ok(g.online_refresh is True, "setting defaults on")
+            g.online_refresh = False
+            n = len(calls)
+            ok(hotfix.refresh_if_due("Pie64", g) == [] and len(calls) == n and not images.ONLINE_REFRESH,
+               "setting off: front-end makes no request")
+            g.online_refresh = True
+            hotfix.configure(g)
+            ok(images.ONLINE_REFRESH, "setting on again")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("libhpp64.so", b"\x7fELF" + b"\0" * 60)
+            zbytes = buf.getvalue()
+
+            def fake_lib(url, timeout, follow=True, limit=0):
+                if url.startswith(hpp.LIB_API):
+                    if "player_version=5.21" in url and "Tiramisu" in url:
+                        return 200, {}, b'{"so_file_cdn_url":"","so_version":""}'
+                    return 200, {}, (b'{"so_file_cdn_url":"https://ak-build.bluestacks.com/x/'
+                                     b'libhpp64.zip","so_version":"v9.9.9"}')
+                return 200, {}, zbytes
+            hpp._get = fake_lib
+            ok("updated to v9.9.9" in hpp.refresh_lib("Pie64", force=True), "lib fetched")
+            have = hpp.lib_cached("Pie64")
+            ok(bool(have) and have[2]["so_version"] == "v9.9.9" and have[1][:4] == b"\x7fELF",
+               "lib cached")
+            ok("current" in hpp.refresh_lib("Pie64", force=True), "same version: no download")
+            ok("updated" in hpp.refresh_lib("Tiramisu64", force=True)
+               and hpp.lib_cached("Tiramisu64")[2]["player_version"]
+               == hpp.FALLBACK_PLAYER_VERSIONS[0],
+               "empty answer for the reported build: asked again as the 5.22 build")
+            f1 = hpp.state_token("Pie64")
+            (hpp.lib_dir("Pie64") / "version.txt").write_text(
+                "v9.9.8\n" + "ab" * 32 + "\n\nlibhpp64.so\n")
+            ok(hpp.state_token("Pie64") != f1, "state token follows the lib (re-patch trigger)")
+
+            def odd(url, timeout, follow=True, limit=0):
+                return 200, {}, b'{"so_file_cdn_url":"https://evil.example/a.zip","so_version":"v1"}'
+            hpp._get = odd
+            ok("failed" in hpp.refresh_lib("Rvc64", force=True), "foreign lib host refused")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    finally:
+        if hpp is not None and orig is not None:
+            hpp._get = orig
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    _record(FAIL if bad else PASS, "hotfix rule/lib refresh (fake BlueStacks answers)",
+            "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -2976,6 +3105,7 @@ def main() -> int:
     check_gamepad_virtual_sdl()
     check_gamepad_rumble()
     check_qemucopy()
+    check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()
     check_guestlink_commands()

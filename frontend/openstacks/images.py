@@ -310,7 +310,11 @@ def extract(exe: Path, staging: Path, progress: Optional[ProgressFn] = None,
 
 
 # -- 3. patch hook ----------------------------------------------------------------------
-def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = None) -> list[str]:
+ONLINE_REFRESH = True     # the global setting online_refresh (hotfix.configure); False: no fetches
+
+
+def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = None,
+                  refresh: bool = False) -> list[str]:
     """Run patches/all/*.py then patches/<Image>/*.py (name order) against the extracted
     files. Each patch module defines `apply(image_dir: Path, image: str) -> None`.
     Returns the names of the patches applied (recorded in the manifest)."""
@@ -321,6 +325,14 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
         if d.is_dir():
             scripts += sorted(p for p in d.glob("*.py") if not p.name.startswith("_"))
     os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)     # patch download cache
+    # the app-hotfix patch's network use (patches/_hpp.py): refresh = --repatch asked for the
+    # current rules and lib; the setting online_refresh = off turns it all off
+    os.environ["OST_HPP_REFRESH"] = "1" if refresh and ONLINE_REFRESH else "0"
+    if not ONLINE_REFRESH:
+        os.environ["OST_HPP_OFFLINE"] = "1"
+        os.environ["OST_HPP_OFFLINE_SET_BY"] = "images"
+    elif os.environ.get("OST_HPP_OFFLINE_SET_BY") == "images":
+        os.environ.pop("OST_HPP_OFFLINE", None)
     for i, script in enumerate(scripts):
         if progress:
             progress(f"patch {script.name}", i, len(scripts))
@@ -345,7 +357,23 @@ def patch_fingerprint(image: str) -> str:
     for p in files:
         h.update(f"{p.parent.name}/{p.name}|{p.stat().st_size}|".encode())
         h.update(p.read_bytes())
+    h.update(_hpp_state(image).encode())      # fetched rules / lib: a refresh re-patches
     return h.hexdigest()
+
+
+def _hpp_module():
+    os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)
+    if str(PATCH_DIR) not in sys.path:
+        sys.path.insert(0, str(PATCH_DIR))
+    import _hpp
+    return _hpp
+
+
+def _hpp_state(image: str) -> str:
+    try:
+        return _hpp_module().state_token(image)
+    except Exception:       # noqa: BLE001 - a fingerprint must never break a start
+        return ""
 
 
 def ensure_patched(image: str, out_root: Path = ASSETS_ROOT) -> Optional[list[str]]:
@@ -451,6 +479,23 @@ def kernel_version(kernel: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def uses_mt_touch(kernel: Path) -> bool:
+    """Does this image's bstinput.ko take the multi-touch frame (type 5, bstvmsg touch-mt=on)
+    instead of the 16-slot type 2? Read from the module itself (it carries the
+    `inpMtTouchDispatch` symbol): the kernel's version is no guide, 5.22.296's Pie64 has a
+    4.19 kernel and type 5 only (NOTES 10aj.1). Without a readable ramdisk: kernel >= 5."""
+    for name in ("initramfs.orig.bin", "initramfs.bin"):
+        rd = kernel.parent / name
+        try:
+            data = __import__("gzip").decompress(rd.read_bytes())
+        except (OSError, EOFError, zlib.error):
+            continue
+        i = data.find(b"bstinput")
+        if i >= 0:
+            return b"inpMtTouchDispatch" in data
+    return kernel_version(kernel)[0] >= 5
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -479,23 +524,6 @@ def build_assets(src: Path, image: str, out_root: Path = ASSETS_ROOT, move: bool
     if progress:
         progress("assets", 0, 3)
     if (src / "initramfs.bin").exists() and (src / "kernel.bin").exists():
-def uses_mt_touch(kernel: Path) -> bool:
-    """Does this image's bstinput.ko take the multi-touch frame (type 5, bstvmsg touch-mt=on)
-    instead of the 16-slot type 2? Read from the module itself (it carries the
-    `inpMtTouchDispatch` symbol): the kernel's version is no guide, 5.22.296's Pie64 has a
-    4.19 kernel and type 5 only (NOTES 10aj.1). Without a readable ramdisk: kernel >= 5."""
-    for name in ("initramfs.orig.bin", "initramfs.bin"):
-        rd = kernel.parent / name
-        try:
-            data = __import__("gzip").decompress(rd.read_bytes())
-        except (OSError, EOFError, zlib.error):
-            continue
-        i = data.find(b"bstinput")
-        if i >= 0:
-            return b"inpMtTouchDispatch" in data
-    return kernel_version(kernel)[0] >= 5
-
-
         # already cut (and possibly patched) by install_image
         for name in ("kernel.bin", "initramfs.bin", "initramfs.orig.bin"):
             if (src / name).exists():
@@ -567,7 +595,7 @@ def cut_boot_files(d: Path) -> None:
 
 
 def repatch(image: str, out_root: Path = ASSETS_ROOT,
-            progress: Optional[ProgressFn] = None) -> list[str]:
+            progress: Optional[ProgressFn] = None, refresh: bool = False) -> list[str]:
     """Re-run the patches on an installed image from its pristine ramdisk (no download).
     Patches that edit Root.vhd are not re-applied here (only ramdisk-level patches)."""
     out = out_root / image
@@ -586,7 +614,7 @@ def repatch(image: str, out_root: Path = ASSETS_ROOT,
         if (out / name).exists():
             shutil.copy2(out / name, work / name)
     shutil.copy2(orig, work / "initramfs.bin")
-    patches = apply_patches(work, image, progress=progress)
+    patches = apply_patches(work, image, progress=progress, refresh=refresh)
     shutil.copy2(work / "initramfs.bin", out / "initramfs.bin")
     shutil.rmtree(work, ignore_errors=True)
     man_path = out / "manifest.json"

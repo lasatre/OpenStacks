@@ -794,12 +794,14 @@ class QemuEngine:
         asset_dir = Path(g.resolved_assets_dir(inst.image))
         if asset_dir.name != inst.image:
             return []
+        notes = []
         try:
-            from . import images
+            from . import hotfix, images
+            notes = hotfix.refresh_if_due(inst.image, g)   # at most once a day, off by setting
             done = images.ensure_patched(inst.image, out_root=asset_dir.parent)
         except Exception as e:      # noqa: BLE001 - the old ramdisk still boots
-            return [f"{inst.image}: could not apply updated image patches ({e})"]
-        return [f"{inst.image}: image patches updated"] if done is not None else []
+            return notes + [f"{inst.image}: could not apply updated image patches ({e})"]
+        return notes + ([f"{inst.image}: image patches updated"] if done is not None else [])
 
     def get(self, name: str) -> "QemuInstance | None":
         return self.instances.get(name)

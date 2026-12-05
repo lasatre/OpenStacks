@@ -17,9 +17,10 @@ OpenStacks strips com.bluestacks.home, which is the component that downloads the
    inside the boot ramdisk (boot/ost/hpp/). The API needs no auth (verified 2026-11-28);
    set OST_HPP_PIN=<sha256> to hard-pin the .so instead of following BlueStacks' updates,
    OST_HPP_PLAYER_VERSION to override the queried client version, OST_HPP_OFFLINE=1 to
-   skip the network and use the cache only.
-2. Adds the 225 "hotfix": "true" package rules (BlueStacks' own .config.db entries, shipped
-   as patches/assets/hpp_hotfix_rules.json) to /data/downloads/.config_user.db - the same
+   skip the network and use the cache only. patches/_hpp.py owns all of it (what the requests
+   contain, the daily refresh, the switch; NOTES 10aj.2).
+2. Adds the "hotfix": "true" package rules (BlueStacks' own .config.db entries: the committed
+   snapshot patches/assets/hpp_hotfix_rules.json, or a newer copy fetched from BlueStacks) to /data/downloads/.config_user.db - the same
    file 25_gl_map_host.py writes, merged by pkgname so both patches coexist.
 3. The boot script copies the lib into /data/downloads/.hpp/ every boot with the same
    chown/chmod com.bluestacks.home uses. The in-image loader does the rest on app start.
@@ -29,19 +30,14 @@ If the download fails and the cache is empty the patch is a no-op (the games sta
 """
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import sys
-import urllib.request
-import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _lib import Ramdisk, deps_dir  # noqa: E402
-
-API = "https://cloud.bluestacks.com/app_player/get_patch_so_file"
-PLAYER_VERSION = "5.21.550.1031"  # must match what bstprops reports as bst.version
-RULES_ASSET = Path(__file__).resolve().parent.parent / "assets" / "hpp_hotfix_rules.json"
+from _lib import Ramdisk  # noqa: E402
+import _hpp  # noqa: E402
 
 BOOT_SCRIPT = r'''#!/boot/bin/sh
 # OpenStacks image patch (patches/all/30_hpp_hotfix.py) - runs every boot from stage2.sh
@@ -74,51 +70,14 @@ HOOK = '[ -f /boot/ost/ost_hpp.sh ] && . /boot/ost/ost_hpp.sh   # OpenStacks pat
 ANCHOR = 'log_echo "Starting Android"'
 
 
-def _fetch_lib(image: str) -> list[tuple[str, bytes]] | None:
-    """Ask the cloud for the per-image hook lib; return [(name, bytes), ...] or None."""
-    version = __import__("os").environ.get("OST_HPP_PLAYER_VERSION", PLAYER_VERSION)
-    pin = __import__("os").environ.get("OST_HPP_PIN", "")
-    offline = __import__("os").environ.get("OST_HPP_OFFLINE") == "1"
-    cache = deps_dir("hpp", image)
-    so_cache = cache / "lib.so"
-    info_cache = cache / "version.txt"
-    if not offline:
-        url = f"{API}?oem=nxt&player_version={version}&android_image={image}"
-        req = urllib.request.Request(url, headers={"User-Agent": "OpenStacks-patch/1.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                meta = json.loads(r.read().decode())
-            cdn = (meta or {}).get("so_file_cdn_url") or ""
-            so_version = (meta or {}).get("so_version") or ""
-        except Exception as e:  # noqa: BLE001 - fall back to the cache below
-            print(f"30_hpp_hotfix: API unreachable ({e}); trying the cache")
-            cdn = so_version = ""
-        if cdn and so_version:
-            zip_path = cache / f"{so_version}.zip"
-            if not zip_path.exists():
-                cache.mkdir(parents=True, exist_ok=True)
-                req = urllib.request.Request(cdn, headers={"User-Agent": "OpenStacks-patch/1.0"})
-                with urllib.request.urlopen(req, timeout=300) as r:
-                    zip_path.write_bytes(r.read())
-            with zipfile.ZipFile(zip_path) as z:
-                files = [(n, z.read(n)) for n in z.namelist() if n.endswith(".so")]
-            if not files:
-                raise ValueError(f"{cdn}: no .so in the zip")
-            data = files[0][1]
-            got = hashlib.sha256(data).hexdigest()
-            if pin and got != pin:
-                raise IOError(f"hotfix lib sha256 {got} != pinned {pin}")
-            so_cache.write_bytes(data)
-            info_cache.write_text(f"{so_version}\n{got}\n{zip_path.name}\n{files[0][0]}\n")
-            return files
-    if so_cache.exists():
-        name = "libhpp64.so"
-        if info_cache.exists():
-            lines = info_cache.read_text().splitlines()
-            if len(lines) > 3 and lines[3]:
-                name = lines[3]
-        return [(name, so_cache.read_bytes())]
-    return None
+def _lib_files(image: str) -> list[tuple[str, bytes]] | None:
+    """The hook lib for `image` from the cache; fetched first when the cache is empty or a
+    refresh was asked for (--repatch sets OST_HPP_REFRESH=1)."""
+    force = os.environ.get("OST_HPP_REFRESH") == "1"
+    if force or _hpp.lib_cached(image) is None:
+        print("30_hpp_hotfix:", _hpp.refresh_lib(image, force=True))
+    have = _hpp.lib_cached(image)
+    return [(have[0], have[1])] if have else None
 
 
 def apply(image_dir: Path, image: str) -> None:
@@ -127,7 +86,7 @@ def apply(image_dir: Path, image: str) -> None:
         raise FileNotFoundError(f"{rd_path} (patch needs the boot ramdisk)")
     rd = Ramdisk.load(rd_path)
 
-    files = _fetch_lib(image)
+    files = _lib_files(image)
     if files is None:
         print("30_hpp_hotfix: no hotfix lib available (download failed and cache empty);"
               " affected games stay unsupported")
@@ -155,9 +114,11 @@ def apply(image_dir: Path, image: str) -> None:
     for pkg in existing["packages"]:
         if isinstance(pkg, dict) and isinstance(pkg.get("rules"), list):
             by_pkg[pkg.get("pkgname", "")] = pkg
-    ours = json.loads(RULES_ASSET.read_text(encoding="utf-8"))
+    print("30_hpp_hotfix:", _hpp.refresh_rules(force=os.environ.get("OST_HPP_REFRESH") == "1"))
+    packages, origin, _stamp = _hpp.effective_rules()
+    print(f"30_hpp_hotfix: rules from the {origin}")
     added = 0
-    for pkg in ours.get("packages", []):
+    for pkg in packages:
         name = pkg.get("pkgname")
         if not name or not isinstance(pkg.get("rules"), list):
             continue

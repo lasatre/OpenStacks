@@ -226,11 +226,10 @@ features and stay inert, as today). If a game still misbehaves, revisit `.tmp/.b
 (Build ABI override) and `.xp/` lib replacement.
 
 ## 6. Open items
-- Source URL of the stock `.config.db` itself: fetched/refreshed by
-  `com.bluestacks.svc.services.ConfigDbManagerService` (`configDbUrl`, `subscribeConfigDb`),
-  base path string `/public/appsettings/profiles/`; the exact file URL is not pinned yet.
-  Until then the extracted hotfix subset is committed as data
-  (patches/assets/hpp_hotfix_rules.json).
+- ~~Source URL of the stock `.config.db`~~ found (NOTES 10aj.2): `GET https://cloud.bluestacks.com/get_config_file_info`
+  (no parameters) -> 302 to `https://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_<unix time>`.
+  OpenStacks refreshes the hotfix subset from it (patches/_hpp.py); the committed
+  patches/assets/hpp_hotfix_rules.json is the offline fallback.
 - `hook_x86App` vs `hppa`/`hppb` call argument details inside libhpp64 (only string-level
   RE so far); not needed for integration.
 - Whether `.bak` renaming is done by home or by libhpp itself.

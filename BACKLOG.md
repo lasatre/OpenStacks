@@ -148,16 +148,10 @@ brackets). Move an item to NOTES when it lands.
   and we report 5.21.550 [10i].
 - **Magisk extras** - Zygisk is off and modules are untested. Magisk's db read fails early in
   boot, which the per-boot adb-shell grant works around [10t].
-- **Hotfix rule-db / lib upkeep** - the HPP app patching itself is done (NOTES 10x,
-  spec docs/re/hotfix_hpp_spec.md): `patches/all/30_hpp_hotfix.py` fetches the per-image
-  libhpp64.so and ships the 225 `hotfix` rules extracted from BlueStacks' .config.db.
-  Left open: the stock rule DB's own refresh source - com.bluestacks.home's
-  `ConfigDbManagerService` (`configDbUrl`, `subscribeConfigDb`, base path
-  `/public/appsettings/profiles/`) re-downloads /data/downloads/.config.db with fresh
-  per-package rules (the image's factory config.db is older: 59 hotfix packages, missing
-  e.g. Standoff 2). Our copy is a static snapshot committed as data, so newly listed
-  games need a re-extraction (or pinning that URL). Same for the lib: a newer served
-  so_version is only picked up on `--repatch` (BlueStacks checks hourly).
+- **Hotfix data: untested corners** - the rules and the lib are refreshed from BlueStacks daily
+  and on `--repatch` [10aj.2]. Open: Android 13 now ships libhpp v2.0.229, which no HPP game has
+  exercised there; there is no UI to force a refresh (`tools/hotfix_refresh.py --update`); rules
+  gated on `prodversion_gte` 5.22+ stay off while we report 5.21.550 [10aj.5].
 - **houdini crashes loading a Minecraft world from an ARM-only APK** (#26) - a modded APK
   with only `lib/arm64-v8a` runs all of Minecraft through houdini (the official APK has
   x86_64 and runs natively). Loading a world, houdini dereferences a bad guest pointer

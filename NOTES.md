@@ -2945,6 +2945,56 @@ Linux with ASan 139).
 - Cleanup: the test instances, their assets and the downloaded packages were deleted afterwards
   (see the report for what was kept).
 
+### 10aj.2 Hotfix rule db and lib: refreshed from BlueStacks
+
+- Where the stock rule db comes from (RE of com.bluestacks.home, `hpp_work/home_dex`):
+  `Utils` builds `bst.bluestacks_cloud_url` (default `https://cloud.bluestacks.com`) +
+  `/get_config_file_info`; `ConfigDbFileDownloaderApiServiceGenerator.extractLinks` takes the URL
+  from the answer into the pref `configDbUrl`, and `ConfigDbManagerService` (action
+  `DOWNLOAD_CONFIG_DB`) downloads it to `/data/downloads/.config.db`. Live: **a bare
+  `GET https://cloud.bluestacks.com/get_config_file_info` (no query, no body) answers 302 to
+  `https://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_<unix time>`**; the file is
+  the 2.2 MB JSON `{"packages": [...]}` (5240 packages on 2026-12-04, stamp 1796404528). The same answer
+  with or without `oem/player_version/android_image` parameters. `prodversion_gte` gating is evaluated
+  in the guest against `bst.version` (10aj.5). The `/public/appsettings/profiles/` base string is
+  another consumer (per-profile files), not the rule db.
+- `patches/_hpp.py` (stdlib only; used by the patch and by `openstacks/hotfix.py`) keeps the data:
+  rules = the `hotfix: true` rules of every package (same reduction as the old snapshot; 226 packages,
+  +`com.HoYoverse.Planet` and a changed `teamfighttactics` rule against the old 225). The committed
+  snapshot `patches/assets/hpp_hotfix_rules.json` now carries `source.stamp`; a copy fetched into
+  `deps/hpp/rules.json` is used when its stamp is newer, else the snapshot (offline, off, older, or a
+  suspicious file: fewer than half the snapshot's hotfix packages, or not JSON, is refused).
+  The lib: `get_patch_so_file` per image as before, cached in `deps/hpp/<Image>/`; a lib is only
+  accepted from an https `*.bluestacks.com` URL, a sane version, and an ELF inside the zip.
+- When: at most once a day per item (rules; lib per image), on instance start
+  (`QemuEngine._refresh_patches` -> `hotfix.refresh_if_due`, blocking, 15 s timeouts, an hour of
+  back-off after a failure), and always on `prepare_assets.py --repatch` (`refresh=True`). A refresh
+  changes the image's `patch_fingerprint` (the cache's rules stamp and lib sha are part of it), so the
+  existing `ensure_patched` re-patches the ramdisk before QEMU starts. The check for "newer" costs one
+  redirect read; the 2.2 MB db is only downloaded when the stamp moved.
+- What a request contains (written in `_hpp.py`'s docstring too): `get_config_file_info`: nothing (no
+  query, no body, no cookies; header User-Agent `OpenStacks-patch/1.0`); the db download: a plain
+  GET; `get_patch_so_file?oem=nxt&player_version=<build>&android_image=<Image>`: the build and image
+  names only; the zip: a plain GET. BlueStacks' own client sends guid, install_id, machine_id,
+  account id, installed apps...; none of it is needed (spec 2.1) and none is sent.
+- Switch: global setting `online_refresh` (Settings > Online checks, default on) or
+  `OST_HPP_OFFLINE=1`; `prepare_assets.py --offline`. Off = snapshot + whatever is cached.
+- Tiramisu64: `get_patch_so_file` answers empty for client 5.21.550 and **v2.0.229 for 5.22.296**
+  (the Android 13 image never got a hotfix lib; its `deps/hpp` was empty). The refresh asks again as
+  5.22.296 when the reported build gets nothing (`FALLBACK_PLAYER_VERSIONS`). So Android 13
+  instances now ship the lib. Unverified on an HPP game (needs one installed); the loader only
+  touches apps on the rule list.
+- Pie64's served lib moved on to v2.0.228 (the cache had 226); picked up by the first refresh.
+- `tools/hotfix_refresh.py --dry-run` fetches and prints the diff without touching anything
+  (`work/evidence/backlog-d/item2_dry_run.txt`: 226 hotfix packages of 5240, +0 -0 changed 0 against the new
+  snapshot; against the old committed one +1 -0 ~1; libs: Pie64 v2.0.228, Rvc64 v2.0.185, Nougat32/64
+  v2.0.140, Tiramisu64 v2.0.229). `--update` forces a refresh, `--write-snapshot` rewrites the committed file.
+- Verified: selftest `hotfix rule/lib refresh` (fake answers: reduction, newer wins, older ignored, daily gate,
+  same stamp = no download, truncated refused, off switch, lib parse/fallback/foreign host); live: a
+  snapshot made older (stamp 2023, minus Standoff 2) is replaced by the fetched 226 packages
+  (`item2_live_newer_than_snapshot.txt`); `--repatch Tiramisu64` in the test home fetched v2.0.229; starting
+  the source Pie64 re-patched it automatically after the patch files changed (`image patches updated`).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

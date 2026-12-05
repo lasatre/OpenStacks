@@ -71,6 +71,19 @@ class SettingsDialog(QDialog):
         form.addRow(self.ck_download)
         outer.addWidget(box)
 
+        # -- online checks
+        box = QGroupBox("Online checks", self)
+        form = QFormLayout(box)
+        self.ck_refresh = QCheckBox("Keep the app-compatibility data up to date", box)
+        self.ck_refresh.setChecked(g.online_refresh)
+        self.ck_refresh.setToolTip(
+            "About once a day, fetch BlueStacks' current list of games that need its app hotfix "
+            "and the hook library for them. The requests carry no account, device or install "
+            "id (only the BlueStacks build and image name). Off: the list shipped with "
+            "OpenStacks and what was fetched before is used.")
+        form.addRow(self.ck_refresh)
+        outer.addWidget(box)
+
         # -- emulator
         box = QGroupBox("Emulator", self)
         form = QFormLayout(box)
@@ -117,6 +130,7 @@ class SettingsDialog(QDialog):
         g = self.store.global_settings
         g.theme = self.cb_theme.currentData()
         g.controls_download = self.ck_download.isChecked()
+        g.online_refresh = self.ck_refresh.isChecked()
         g.acceleration = self.cb_accel.currentData()
         g.priority = self.cb_prio.currentData()
         g.qemu_path = self.ed_qemu.text().strip()

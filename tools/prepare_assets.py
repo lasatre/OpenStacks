@@ -34,11 +34,14 @@ def main() -> int:
                     "newer only for images it lacks)")
     ap.add_argument("--repatch", metavar="IMAGE", help="re-apply patches/ to an installed "
                     "image (or 'all'), from its pristine ramdisk")
+    ap.add_argument("--offline", action="store_true", help="no refresh of the app-hotfix rules and "
+                    "lib from BlueStacks (same as the setting online_refresh = off)")
     ap.add_argument("--image", default="Pie64", help="image name for install mode")
     ap.add_argument("--engine", default=str(ENGINE), help="BlueStacks Engine dir (install mode)")
     ap.add_argument("--out", default=str(images.ASSETS_ROOT))
     a = ap.parse_args()
     out_root = Path(a.out)
+    images.ONLINE_REFRESH = not a.offline
 
     if a.list:
         have = set(images.installed_images(out_root))
@@ -50,7 +53,7 @@ def main() -> int:
     if a.repatch:
         names = images.installed_images(out_root) if a.repatch == "all" else [a.repatch]
         for n in names:
-            print(f"{n}: patches applied: {', '.join(images.repatch(n, out_root)) or 'none'}")
+            print(f"{n}: patches applied: {', '.join(images.repatch(n, out_root, refresh=True)) or 'none'}")
         return 0
 
     if a.download:

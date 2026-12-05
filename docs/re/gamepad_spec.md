@@ -277,8 +277,12 @@ deadzoned (the float copies with deadzone at +0xc.. are for the controls).
 - An 800 ms single-shot QTimer (0x140443f7e) debounces detection/hotplug.
 - There is no `gamepad.db` in the 5.21.550 install and no string referencing one. The mapping
   is the fixed XInput layout above. DirectInput pads get one from their device properties [?].
-- Vibration (`bst.enable_gamepad_vibration`, `XInputSetState`) is host-driven by the controls
-  engine. The guest device has no EV_FF, so Android apps cannot rumble.
+- Vibration (`bst.enable_gamepad_vibration`, `XInputSetState`) is not driven by the controls
+  engine (keymaps have no vibration points) but by the guest's Vibrator: hcall 30 `OnVibrate`
+  `[i ms][s pkg]` -> while the duration lasts every pad's two motors are at 0xFFFF (a 16 ms loop at
+  0x14043ec60, handler 0x1402dc3e0, which also needs `bst.enable_gamepad_detection`). [built,
+  NOTES 10ai.2] The guest device has no EV_FF, so apps using the input framework's force feedback
+  cannot rumble; only `Vibrator.vibrate()` reaches the pad (Android 9/11 images).
 
 ## 4. Per-app native flag: hcall 22 `SetAppConfigDbParams` [C]
 
@@ -465,8 +469,8 @@ last events; no permissions).
    real hardware comes from SDL's database).
 2. [?] A flagged game (hcall 22 with 1) was not available; the QEMU side parses the flag as in
    section 4.1 but only `0` was seen from the guest.
-3. [?] Rumble: the guest device has no EV_FF, so Android apps cannot rumble. HD-Player's
-   `bst.enable_gamepad_vibration` is driven by its controls engine. Not done.
+3. [C] Rumble: done through the guest's Vibrator (hcall 30, section 3.6); the guest device
+   still has no EV_FF (a kernel-module limit). A physical pad is untested.
 4. [?] The Guide button (no BTN_MODE on the device) is not sent.
 5. [?] DirectInput pads in HD-Player (`UiGamepadDinput`): irrelevant here (SDL's database).
 6. [I] The moc slot names for 0x14003ae70/0x14003afb0 are inferred from behaviour and adjacent

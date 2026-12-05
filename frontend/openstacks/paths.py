@@ -10,7 +10,8 @@ Source checkout (python frontend/run_player.py):
 
 Packaged build (Windows: OpenStacks.exe in a portable folder; Linux: the AppImage; see
 packaging/):
-    <app>/qemu/qemu-system-x86_64[.exe]     QEMU + runtime libraries + pc-bios
+    <app>/qemu/qemu-system-x86_64[.exe]     QEMU + runtime libraries + pc-bios (the Linux build
+                                            runs it from a copy in ~/.cache/OpenStacks, qemucopy.py)
     <app>/patches, <app>/tools/7zr.exe|7zz  image patches, 7-Zip
     <app>/_internal/brand                   branding (PyInstaller bundle)
     <data>/assets, instances, deps, logs, screenshots, instances.conf

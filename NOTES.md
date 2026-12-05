@@ -1673,6 +1673,1614 @@ which the text comparison covers, and password-manager hints are matched by name
 mode has no clipboard. The slow-reader short-write path of the output queue and the overlong-line
 drop were reviewed, not driven with a stalled front-end.
 
+## 10af. Backlog batch A (shutdown, thumbnails, export names, controls token, Guide, fd limit, camera worker)
+
+Small BACKLOG items, one commit each on `backlog-a`. Evidence in `work/evidence/backlog-a/`.
+
+### 10af.0 Owner-confirmed peripherals
+
+The owner tested and confirmed, outside the agent runs: physical gamepads on Windows and Linux,
+hot-plug included (10ac had only SDL's virtual pad); the Linux build live on Fedora 45 with the
+microphone through PipeWire (`-audiodev pa`, 10aa), the clipboard (10ae), the shared folder (10ab),
+a gamepad and the camera after the GLX fix (10ad); the clipboard on Android 11 (Rvc64) and Android 7
+(Nougat64); removing a USB drive while it is shared (the guest mount disappears cleanly, 10ab);
+Stardew Valley's own controller support with the pad routed to Android (which routing setting was
+used was not reported; Auto sends the pad to Android when the scheme has no gamepad binding, 10ac). BACKLOG entries reworded accordingly; still
+open there: several pads at once, which pad models/connections were covered, a share on Android 11.
+
+### 10af.1 Shutdown: guest sync, then a `quit` that arrives
+
+**Why it took 10 s.** `QemuInstance.stop()` (the path of every stop of an instance this front-end
+launched) sent `quit` right after the telnet negotiation, before QEMU's banner and prompt, and
+closed the socket; QEMU never ran it, and the stop fell through to `terminate()` after the full
+timeout (10.76 s on Android13, 10.39 s on Pie64). `QemuEngine.monitor()` (adopted QEMUs) waited for
+the prompt and stopped QEMU in about 0.3 s, and showed the real problem: **`quit` alone loses guest
+data.** A file written a second before `quit` was gone after the next boot on both images, with a
+journal replay (`recovering journal` on Android13, `recovery complete` on Pie64). The slow path only
+kept data because the guest ran ten more seconds and wrote back in the meantime.
+
+**Now** (`QemuEngine.shutdown`): (1) `adb connect` + `adb shell sync` in the guest, 4 s at most in
+total (`Adb.sync_guest`; adb missing, guest not booted or hung: skipped); (2) `quit` through one HMP
+helper (`hmp_many`, waits for the prompt; `monitor_command` and `monitor_many` both use it); QEMU then
+flushes and closes its block devices; (3) kill only if QEMU is still there 5 s after `quit` (was
+6-12 s, per caller; callers now use the default). One line goes into the qemu log after the exit,
+e.g. `[openstacks] shutdown: guest sync done in 0.07s, QEMU gone 0.31s after quit`. It is written
+only after QEMU is gone: QEMU's inherited stdout handle writes at its own offset, so a line the
+front-end appends while QEMU runs is overwritten by QEMU's next output. The guest sync uses the
+configured adb (`ENGINE.adb_path`, set by the manager).
+
+**Measured** (evidence `work/evidence/backlog-a/shutdown.txt`): Android13 0.74 s in-process / 0.38-0.58 s
+adopted, Pie64 0.42 s both ways, 0.19 s for an instance stopped before adbd is up (sync skipped). The
+marker file survived every time. The journal replay on the next boot stays (the data filesystem is
+never unmounted, since there is no powerdown); it is ext4's normal recovery, no fsck errors.
+Selftest `check_shutdown_quit`: a fake monitor that drops input sent before its prompt exits on
+`quit` (0.37 s), one that ignores it is killed after the wait; the sync on a dead adb port returns
+False within its bound.
+
+### 10af.2 Manager thumbnails
+
+The BACKLOG guess (a QEMU readback the native path skips) was wrong: the manager already used
+`adb screencap`, which works with the native display (surfaceflinger composes in the guest), but
+fetched **once**, as soon as the instance counted as running, i.e. during boot, and kept that black
+frame (or nothing, adbd not up yet) for good. It also built a QPixmap in a worker thread and wrote
+the PNG to `/sdcard` and pulled it.
+
+Now (`manager.py`): a fetch per running instance every 5 s (`THUMB_INTERVAL`), at most one in flight,
+only while the manager window is visible and not minimized; `adb exec-out screencap` **raw**
+(`Adb.screencap_raw`: header w/h/format plus Android 9+'s dataspace word, told apart by size; formats
+RGBA/RGBX/BGRA_8888), scaled to 256x144 in the worker as a QImage (`thumb_from_raw`), turned into a
+QPixmap on the GUI thread (device pixel ratio 2 in the 128x72 icon box). An all-dark frame (max luma
+< 16: boot screen, screen off) or an unknown format keeps the previous thumbnail. A stopped instance
+drops its thumbnail and shows the placeholder again. Raw instead of `-p`: the guest spends 0.07 s
+CPU instead of 0.44 s on the PNG encode (Pie64 1600x900, `time screencap`), 0.25 s wall per fetch
+(5.7 MB over local adb) against 0.53 s.
+
+**Verified:** manager with Pie64 (adopted) and Android13 (native display, player open) showing real
+thumbnails; opening Settings in Android13 changed its thumbnail within the interval
+(`work/evidence/backlog-a/manager_thumb_*.png`). Selftest `check_manager_thumbs` (channel order per
+format, portrait fit, dark and RGB_565 frames refused). Not checked: Android 7's 12-byte header live.
+
+### 10af.3 Export over adb: every name inside a folder is checked
+
+The adb fallback of Export used `adb pull <guest folder> <temp>`: adb itself joins the guest's child
+names onto the host path, so a child named `..\..\x` could leave the temp folder on a Windows host
+before any check of ours ran. With the platform-tools adb 35.0.2 such a folder is refused whole
+(`pull` exits 1, nothing copied: a guest file named `..\..\pwned.txt` in `/data/local/tmp/evil` made
+the good files next to it unexportable too); older adbs (BlueStacks' HD-Adb is in the adb candidate
+list) were not tried, since running HD-Adb kills the platform-tools adb server.
+
+Now (`transfer.pull_tree`): list the tree with `find -H <path> -type d | -type f | ! -type d ! -type f
+-print0` through `adb exec-out sh -c` (NUL-separated; find's own errors go to /dev/null, they used to
+glue onto the next path), check every path component with `host_name_ok`, create the folders on the
+host, and pull each file with `adb pull <file> <host file>` onto a host file created first with
+O_EXCL. adb never gets a guest name to join: if the guest turns that file into a folder between the
+listing and the pull, adb refuses ("target ... is not a directory"). Skipped: hostile or non-UTF-8
+names (and everything under a skipped folder), links inside the folder (`-H` follows only the
+exported path itself, as `adb pull` did), special files, and two guest names that are one host name
+(`A`/`a`). Skips are logged (first 20) and counted in the summary. `Adb.exec_out` is new (raw bytes).
+
+**Verified** on Pie64 over adb (no share): a folder with `..\..\pwned.txt`, `a\b.txt`, `CON`,
+`bad:dir/inner.txt`, a symlink, a 3 MB random file (md5 equal after export) and `it's $x/z.txt`: the
+good entries arrived, 6 skipped, nothing outside the destination. A single file, a top-level symlink
+and a missing path behave as before. Selftest `check_export_adb_tree`: a fake adb with a naive pull
+(guest names joined onto the host path), hostile children, a link and a file that becomes a folder
+during the pull; the old code fails it (`escaped.txt` lands two levels up), the new one passes. Cost:
+one `adb pull` per file (about 30 ms each), on the fallback route only. The file browser's two
+other `adb pull` sites go through `pull_tree` too: drag-out of folders, and double-click download
+(now also name-checked and never overwriting an existing file in Downloads, via `place`). An unreadable folder exports
+as an empty folder (find lists only the folder itself), as before.
+
+### 10af.4 Controls and camera channels: per-launch token
+
+Both front-end channels (controls/clipboard on monitor port + 2000, camera on + 3000) were plain
+localhost TCP servers: any local process could inject touches, keys and clipboard text, read the
+guest's copies (`C` lines), claim camera frames, or just hold the socket (one client at a time). That
+includes another user's processes and a web page: a cross-origin `fetch` to `http://127.0.0.1:6449`
+delivers its request body as lines.
+
+**Scheme.** Per launch the front-end writes 16 random bytes as hex to `logs/<name>.token`, next to the
+pidfile, and QEMU's `bstvmsg` and `bstcamera` get `tokenfile=<path>` (only the path is in argv). On
+every connection QEMU reads nothing else and sends nothing (no `F`, `N`, `hello`) until the first line
+is exactly `auth <token>` (`qemu/hw/misc/ost_chan_auth.h`: constant-time compare, 32..64 lowercase
+hex). A wrong or overlong first line drops the connection at once, no line within 3 s drops it too
+(so a silent client cannot hold the single slot). A malformed or unreadable tokenfile fails realize:
+QEMU does not start rather than run open. Without `tokenfile` (manual launches, tests) the channels
+stay open as before, with a log line saying so; a QEMU build without the property gets a launch
+warning from the front-end. The front-end (`InputChannel`, `CameraBridge`) reads the token at each
+connect, so a restarted front-end adopting a running QEMU authenticates with the file; the file goes
+away with the pidfile on stop (and on a stranded-QEMU reap).
+
+**Why a file, and its protection.** Decision: a file, not argv and not an environment variable. On
+Linux argv is world-readable (`/proc/<pid>/cmdline`); the environment is same-user only, but
+adoption needs the token on disk anyway, so one mechanism serves both. POSIX: created 0600 with
+O_EXCL after removing any old file. Windows: argv and environment are readable by same-user processes
+only, but the logs folder inherits whatever ACL the app folder has (an app unpacked to e.g. D:\Games
+gives Authenticated Users read), so the file is created by `CreateFileW` with a protected DACL, OWNER
+RIGHTS + SYSTEM full access and nothing inherited (`qemu_engine.write_private`), no window with a
+wider ACL. Processes of the same user can still read it; they can equally drive adb, read the
+instance files or debug QEMU, so that is out of scope.
+
+**Windows QEMU quirk found on the way.** A disconnect QEMU starts itself (`qemu_chr_fe_disconnect`)
+left the TCP connection open on Windows: `closesocket()` returned 0 but no FIN went out, the client
+saw nothing and QEMU's side stayed in CLOSE_WAIT, one leaked socket per refused client (Linux closed
+it properly). A `shutdown()` before the close ends it, so `apply_to_tree.py` now patches
+`tcp_chr_free_connection` in `chardev/char-socket.c` with `qio_channel_shutdown(BOTH)` before
+`qio_channel_close` (`bst-patch: shutdown before close`). Found with a qtest QEMU, netstat and debug
+prints in `qemu_close_wrap` (reverted).
+
+**Verified.** `qemu/tests/chan_auth_qtest.py` (new, run by selftest `check_chan_auth_qtest`) on the
+Windows build and the Linux build in OpenStacksDev, 19/19 each: malformed tokenfile refuses to start;
+per channel: silent client dropped after 3.0 s with 0 bytes, commands without auth / wrong token /
+token minus or plus one character / 4000-byte line: 0 bytes and dropped at once, right token gets
+`F 0` / `hello 1` (CRLF accepted), the token never in QEMU's output. Live on Android13 (front-end
+closed, raw sockets, `work/evidence/backlog-a/rawauth_android13*.txt`): same results, no `clipboard to
+guest` line from the injected `clip`, no CLOSE_WAIT left (netstat). The front-end connected
+"(authenticated)" on both channels after a launch and again after being killed and restarted
+(adoption). Token file ACL checked with icacls (OWNER RIGHTS, SYSTEM only), 0600 on Linux (WSL).
+Selftest `check_channel_token`: private file, new token per launch, strict parsing, argv carries the
+path. Not checked: a Linux desktop session live (WSL only), the packaged app.
+
+### 10af.5 Gamepad Guide button -> Android Home
+
+The guest's `BlueStacks Virtual Gamepad` declares no BTN_MODE, so SDL's Guide button (5) had no
+target. While the pads go to Android (routing Android, or Auto deciding Android), the engine now
+watches each pad's Guide in its 16 ms tick and emits `home` once per press (`padnative.guide_edge`:
+the previous tick's state must be "up"; a Guide already held when the pad is first seen, after a
+hot-plug or a routing switch, does not fire). `ControlsSession.home_requested` goes to
+`PlayerPane.nav_home`, the side bar's path (`sendkey ac_home` on the monitor). Guide is still not
+sent to the guest device. In game-controls mode Guide stays unbound: `gamepad.py` has no name for
+button 5, so no scheme can bind it and nothing happens. Like the rest of native routing it works
+whatever window has focus, for the tab that owns the pads. On Windows the Guide button may also open
+the Xbox Game Bar (system setting), which OpenStacks cannot suppress.
+
+**Verified** on Android13 with the SDL virtual pad (`OST_VIRTUAL_PAD`, `tools/gamepad_vpad.py`,
+`work/evidence/backlog-a/guide_android13.txt`): Settings in front, Guide press/release -> Lawnchair
+in front with routing Android and with Auto (Settings has no gamepad binding); routing Controls ->
+Settings stays. Selftest `check_gamepad_guide` (edge table, no key sent for Guide). Not checked: a
+physical pad's Guide (the owner's pads; Windows may route it to the Game Bar first), Pie64.
+
+### 10af.6 Shared folder on Linux: open-file limit
+
+The BACKLOG worry (a soft `ulimit -n` of 1024 makes the Linux host layer's opens fail with EMFILE
+before the 1536-handle cap) does not happen: QEMU itself raises its soft RLIMIT_NOFILE to the hard
+limit at start (`os_setup_limits()` in os-posix.c, called early in qemu_init). Checked in
+OpenStacksDev (`work/evidence/backlog-a/nofile_qtest_linux.txt`): started with soft 1024 or 256 and
+hard 1048576, `/proc/<pid>/limits` shows 1048576/1048576; with hard 2048, 2048/2048. So no preexec
+in qemu_engine (it would duplicate QEMU's own code; decision).
+
+What was left is a low *hard* limit, where QEMU's other users of fds (sockets, gfxstream, eventfds,
+disk images) would meet EMFILE at a random point once the guest holds many files. `vbox-vmmdev` now
+reads the limit at realize when a share is attached and, below 1536 + 512, caps the shared folder's
+handles at limit - 512 (at least 64), logging `[vmmdev] open-file limit 1024: shared folder handles
+capped at 512`; the guest gets "too many open files" (VERR_TOO_MANY_OPEN_FILES) from our cap, as it
+did at 1536. Windows is unchanged (no such per-process limit).
+
+**Test:** `qemu/tests/nofile_qtest.py` (Linux, run by selftest `check_nofile_qtest`; SKIP on
+Windows): soft 256 at launch -> soft = hard in /proc; no cap line with a high hard limit; hard
+1024 -> cap 512. Passed on the Linux build in WSL; the Windows build compiles the guarded code out
+(shfl host C test still 88/88). Not checked: a guest actually opening 500+ files against the cap
+(needs a Linux host instance; the cap check itself is the existing one with a variable bound).
+
+### 10af.7 Camera frames converted in a worker thread
+
+`CameraBridge` converted every camera frame on the GUI thread (`toImage()`, centre crop, smooth
+scale, RGB32, memcpy into the shared mapping): about 4 ms per 720p frame with the C920 (10ad), a
+problem with several instances streaming. Now each bridge has its own `QThread` with a
+`_FrameWorker` (made when a camera first opens, stopped in `stop()` and at `aboutToQuit`). Per frame
+the GUI thread only picks a free half, reserves it and queues the frame (`_job`, explicit
+QueuedConnection); the worker runs `convert_frame` + `_FrameMap.write` and reports back
+(`done`, queued to the GUI thread), which then sends `f <k> <w> <h>` (the write always precedes the
+line, as before; QTcpSocket stays on its own thread). One frame in flight: a frame arriving while
+the worker is busy is dropped (`busy_drops`), never queued; a conversion stuck for 2 s no longer
+blocks new ones (its result is ignored). A generation number drops results for a camera or mapping
+that was closed meanwhile, and `_FrameMap` takes a lock in `write`/`close`, so a write never touches
+an unmapped view when QEMU restarts mid-frame. `toImage()` runs in the worker too (Qt makes a
+per-thread QRhi for it; with AA_ForceRasterWidgets on Linux that stays the CPU path, 10ad). The
+close message now reads "... ms per frame in the converter thread, ... ms on the GUI thread".
+
+**Measured (synthetic, Windows):** the C920 was not connected to the box during this session
+(Qt and PnP list no camera; the device shows as not present), so the before/after comparison uses
+`work/evidence/backlog-a/cambench.py`: 1280x720 NV12 QVideoFrames (the C920's format) offered at
+~21 fps to a bridge against a fake QEMU that acknowledges each frame, GUI-thread time of every
+bridge handler. Before: 1.11 ms (720p out), 1.39 ms (640x480, crop + smooth scale), 0.80 ms
+(320x240) per frame on the GUI thread; after: 0.06-0.07 ms, same frame rate, nothing dropped
+(`camera_gui_thread.txt`). Real webcam frames cost more (Media Foundation hands over GPU frames:
+3.8-4.7 ms per frame in 10ad), which now lands in the worker. Selftest `check_camera_worker`: write
+in the worker thread, `f` line on the GUI thread after it, a burst of 4 frames during a slow
+conversion gives 1 converted + 3 dropped, a result for a closed mapping sends nothing; the existing
+fake-QEMU bridge check passes with the worker. Not verified: the C920 live on Android13 (re-measure
+when it is plugged in), Linux.
+
+### 10af.8 Review round: channel token and open-file cap
+
+- **Fail closed on a failed probe.** `_tokenfile_opt` read a failed or timed-out `-device
+  bstvmsg,help` probe (`""`, e.g. a busy disk or an antivirus scan) as "this build has no
+  tokenfile" and launched with open channels. Now only a real answer that lists the device's
+  properties without `tokenfile` omits it; a failed probe keeps it (a build that truly lacks it
+  then refuses to start, visibly). Selftest `check_channel_token` covers the three cases.
+- **No control characters before auth.** The first line is compared as a C string, so
+  `auth <token>\0junk` passed as the token (bstvmsg; bstcamera the same). Bytes below 0x20 (other
+  than CR) and DEL in the first line now drop the connection (`ost_auth_byte_ok`).
+  `chan_auth_qtest.py` gained "token then NUL + junk" and "NUL inside the token": 23/23 on the
+  Windows and the Linux build.
+- **Open-file cap for every share slot.** `shfl_limits_init` ran only when slot 0 had a share; it
+  now runs at every realize (it only logs when it lowers the cap). `nofile_qtest.py` passes.
+
+### 10af.9 Review round: shutdown, thumbnails, export over adb
+
+**Shutdown.** (1) The sync had one 4 s bound for everything, so a guest still flushing had its adb
+client killed and then got `quit`. Now two bounds (`Adb.sync_guest`): reaching the guest (`adb
+connect` + `get-state` = device, 4 s) is skipped fast when adb is missing or the guest is not up; a
+reachable guest gets 20 s for the `sync` itself. The qemu log says which case happened (`guest sync
+done|unreachable|timeout|failed`). (2) `quit` goes through `_send_quit`: it holds the per-instance
+monitor lock that the microphone/camera setters and pollers take (QEMU's monitor serves one client),
+and tries up to three times, 1 s apart, before waiting for the exit and killing. (3) The public
+`QemuEngine.stop()` had no sync; it is now the internal `_stop_launched()` and every caller (the CLI
+`__main__` too) uses `shutdown()`. (4) Closing the manager stops all running instances in parallel
+threads (each joined for at most 40 s). Measured on Android13 with a thread calling
+`poll_microphone` in a loop (266518 polls, 85 answered) during the shutdown: 0.48 s, `guest sync
+done in 0.21s, QEMU gone 0.26s after quit`, the marker written just before survived the next boot.
+An unlocked `quit` also got through in that test (QEMU's listener queues the connection until the
+poller's short exchange ends), so the lock mainly covers the 5 s setter exchanges. Through the app
+(player window closed with Shut down while the webcam streamed): `guest sync done in 0.09s`, marker
+survived. Selftest `check_shutdown_quit`: a fake monitor while another thread holds the monitor lock
+for 1.5 s still gets `quit` (1.87 s); one that ignores `quit` is killed after the retries (5.9 s); the
+sync on a dead adb port returns "unreachable" in 2 s.
+
+**Thumbnails.** `screencap_raw` never connected: after `adb kill-server` the new server did not know
+the instances and every fetch failed silently. On a "not found"/"offline"/"no devices" failure it now
+runs `adb connect` once and retries (a working device never pays for it). Checked: manager running
+with Android13, Android7 and Pie64, `adb kill-server`, then Settings opened in Android13: its
+thumbnail showed Settings 15 s later (`manager_thumb_after_killserver.png`). Each fetch's QThread is
+deleted when it finishes (it used to stay a child of the window). Raw header sizes measured: Pie64
+(Android 9) and Android13 16 bytes (dataspace word present), Android 7 12 bytes; both handled.
+
+**Export over adb.** Per-file pulls cost about 30 ms each: a folder of 500 small files (5 x 100) took
+**17.9 s** from Android13. Now the folder is copied as one `tar -c` stream over `adb exec-out`
+(`_pull_tree_tar`; tar is in all four images: toybox 0.8.6 on 13, 0.7.6 on 9, toolbox tar on 7.1),
+written out here member by member with Python's tarfile in stream mode, never with tar's or adb's
+own extraction: every path component through `host_name_ok`, no `.`/`..`/empty components, one top
+folder only, only folders and regular files created (O_EXCL, inside the private temp folder), links,
+hard links and devices skipped. Same 500 files: **0.3 s**, identical content (`diff -r`). The guest's
+`readlink -f` resolves a symlink given as the exported path (Android 7's readlink has no `-f`: the
+stream then starts with a symlink and that item falls back to the find route). Without tar the find
+route stays, now one adb call (three finds in one `sh`). Unreadable entries are no longer silent:
+tar's and find's complaints go to a guest temp file and are counted into the skipped total ("N
+unreadable entries (permission denied)"). Rejected top-level names say why (`host_name_problem`: a
+reserved device name, a character Windows does not allow, a trailing dot...). The file browser's
+drag-out fetch runs in a worker thread (the window keeps painting; the drag still waits for the
+files) and its status line shows the skipped count. Checked on Android13 and Android 7, tar route and
+forced find route: a folder with `..\..\pwned.txt`, `a\b.txt`, `CON`, `bad:dir/inner.txt`, a
+symlink, a `chmod 000` folder, a 300 KB random file and a 120+120-character path: good entries
+arrived, 7 skipped (8 on the find route, where adb itself cannot write the over-260-character path),
+nothing outside the destination; a 3 MB random file from Android 7 has the same md5 on both sides
+(`export_evil_tar.txt`, `export_evil_find.txt`, `export500_*.txt`). New selftest
+`check_export_tar_stream`: a crafted tar with `..` members, a backslash name, an absolute path, a
+second top folder, symlink/hard link out, a device and a member under a skipped folder creates
+nothing outside and passes the good files and the unreadable count.
+
+### 10af.10 Review round: camera worker with the real webcam
+
+**Fixes.** (1) A null picture from `toImage()` (feared for GPU-backed Media Foundation frames off
+the GUI thread) was skipped silently. The worker now reports it as "null"; after `NULL_FALLBACK` (10)
+in a row the bridge converts on the GUI thread instead and says so once ("converting on the GUI
+thread"), and if those are null too it gives the camera up with a message. (2) The stuck-conversion
+recovery could not recover: the worker is serial, so after the 2 s timeout every later frame queued
+behind the stuck one. Now a conversion running past `WORKER_STUCK_S` gives the camera up (QEMU sends
+black, the user gets a message, a device or setting change reopens it) and its thread is orphaned
+without waiting (`quit()` requested, kept referenced in `_ORPHANED_THREADS` and unparented, since
+destroying a running QThread aborts the process); the next open makes a new thread. The same applies
+when `_stop_worker()`'s 3 s wait fails.
+
+**Real webcam (C920 plugged in again), Windows, Android13, Camera app:**
+
+| | GUI thread per frame | converter thread per frame | fps |
+|---|---|---|---|
+| before (65faf31 camera.py) | 4.4 ms (22.9 fps run), 4.4 ms (14.4 fps run) | - | 22.9 / 14.4 |
+| after | 0.06 ms (21.1 fps run), 0.06 ms (14.5 fps run) | 4.5 / 4.4 ms | 21.1 / 14.5 |
+
+(the C920 picks its frame rate from the light, hence the two pairs). No null pictures and no fallback
+in any run, the preview shows the picture (screenshot kept in `work/evidence/backlog-a/`), at most 3
+frames dropped for "converter busy" per 25 s. A 251 s stream ended by closing the player with Shut
+down: camera closed, worker stopped, no QThread abort, `guest sync done`. In-process with the real
+camera and a fake QEMU (`camera_real_worker.txt`): 0.050 ms GUI / 4.3 ms converter per frame, no
+nulls; one conversion made to hang 3 s -> "could not be converted (stuck for 2 s)", camera closed,
+the thread orphaned and finished afterwards, `stop()` returned at once. Selftest
+`check_camera_worker` covers the null fallback and the stuck path with fake frames.
+
+### 10af.11 Review round: bounds of the tar stream, worker cut-off, exit
+
+The extractor kept every path inside its folder; what the guest could still do was size and time:
+- **Sparse members** passed `isreg()` and `extractfile()` wrote their claimed size (a 2.5 KB
+  stream made a 300 MB file). Only REGTYPE/AREGTYPE/CONTTYPE that are not sparse are written now;
+  the rest is skipped.
+- **Completeness.** A stream cut at a header boundary looked like a finished archive and reported
+  success with files missing. The guest's shell now ends the stream with `OST_TAR_END <tar exit
+  status> <unreadable count>`; without that line the item fails ("the copy was cut short"); a
+  non-zero status is accepted only with unreadable entries counted (tar exits 1 after "Permission
+  denied"; checked live on Android13 and Android 7: `1 unreadable entry`).
+- **Bounds** (`_TarStream`): bytes up to the free space of the temp folder's volume minus 256 MiB;
+  the temp folder now sits on the destination's volume (`.openstacks-export-*` inside it, removed
+  after each item, place() is a rename); a watchdog kills the adb process after 60 s without a byte
+  or when `cancel` is set (the read then ends); at most 64 KiB read after the archive while looking
+  for the end marker; `tf.members` cleared per entry and at most 500000 entries; GNU long-name and
+  pax headers above 1 MiB are refused before tarfile reads them (TarInfo subclass); the OST_NO_TAR
+  check reads until 10 bytes or EOF. The drag-out fetch can be cancelled (Esc on Windows) and stops
+  after 120 s.
+- **Per-entry errors** (a case collision is PermissionError on Windows, a path Windows cannot hold
+  is EINVAL/ENOENT) skip that entry and delete a partial file; a full disk or a cut stream fails the
+  item.
+
+Also: before a stuck camera worker is orphaned, `_job` and its `done` are disconnected, so a
+reopened camera never queues frames to it and its late result cannot touch the new worker's count
+(the selftest fails without this). Closing the manager joins its parallel shutdowns for
+`SHUTDOWN_ALL_WAIT` (47 s, from the sync/quit/exit constants), then kills any QEMU it launched that
+is still there. `qemu_device_props` returns "" when the probe exits non-zero (an error text is not
+an answer).
+
+**Tests.** New selftest `check_export_tar_bounds` (from the reviewers' PoCs): sparse bomb skipped
+(2 bytes written), boundary cut and missing marker fail, junk after the archive fails after < 1 MiB
+read, status 1 fails without and succeeds with unreadable entries, an endless stream stops at the
+entry cap, a silent one at the watchdog (1 s in the test), the free-space bound, a 2 GB long-name
+header refused, a 300-case mutation fuzz with end markers (198 ok, 102 OSError, nothing else, nothing
+outside). The PoC scripts with the new marker: traversal, links, case collision, duplicate root,
+long paths all contained; truncations and the sparse bomb as above. Live: 500 files from Android13
+in 0.3 s, identical; hostile folder on Android13 and Android 7 as in 10af.9.
+
+## 10ag. Backlog batch B (home rotation, camera rotation, window size, wheel, VNC rotation, VNC clipboard)
+
+Display/UX BACKLOG items, one commit each on `backlog-b` (stacked on `backlog-a`). Evidence in
+`work/evidence/backlog-b/`.
+
+### 10ag.1 Home screen back to its rotation after a portrait app
+
+**Cause, measured** (spec `docs/re/home_rotation_spec.md` section 3, on Android13 and Pie64). BlueStacks'
+WindowManager hook turns the launcher's unspecified orientation into the *locked user rotation*,
+so the home screen only snaps back while the rotation mode is locked (case (a) of the spec).
+Apps switch it to free: launching CPU-Z on Android13 or the Dinosaur Unity game on Pie64 set
+`accelerometer_rotation=1` (`USER_ROTATION_FREE`; which component writes it was not traced). In free
+mode BlueStacks' rotation code keeps the last rotation, so after a portrait app (Settings forced
+portrait through `/data/downloads/.app.settings` `com.android.settings;small` on Android13, the
+portrait Dinosaur game on Pie64) Lawnchair stayed at `mRotation=1` with `mLastOrientation=-1`.
+With the mode locked at 0 the same sequence came back landscape by itself (Android13), so case
+(c) (a launcher orientation the hook does not normalize) does not apply to Lawnchair.
+HD-Player does nothing when the launcher returns; its Rotate button sends gcall 0x3ed.
+
+**Fix** (`openstacks/rotation.py`, `HomeRotation`): the controls session's 1.5 s adb poll now also
+emits package + rotation of the same poll (`PackageWatch.polled`) and the guest's HOME package
+(`cmd package resolve-activity`, once). When the launcher comes back to the front and the display
+is not at the home rotation, the front-end sends `g 1005 <home>` = gcall 0x3ed
+SetPreferredOrientation: the guest locks the mode at that rotation and re-evaluates
+(`setBstProposedRotation`). Once per launcher activation, within 6 s of it; if the rotation is
+still wrong 1.5 s after the send (the lock already held that rotation, so nothing was
+re-evaluated), one flip away and back. The Rotate button sends the same gcall instead of two adb
+`settings put` (adb stays the fallback when the controls channel is closed); pressed while the
+launcher is in front it also sets the home rotation, so a deliberately portrait home screen stays
+portrait. The home rotation starts at 0 (the panel's natural orientation, also for 720x1280
+instances) and is not saved. Skipped on Nougat images (Lawnchair 1.2 is portrait-only, 10r).
+The VNC display runs the same poll and channel without a controls engine (10ag.6).
+
+**Verified** (`work/evidence/backlog-b/rot_*.png`): Android13 CPU-Z (mode free) -> Settings
+(portrait) -> Home: landscape 2 s later, mode locked, `g 1005 0` sent once; Rotate on the home
+screen -> portrait home, CPU-Z -> Home stays portrait (no send), Rotate again -> landscape. Pie64:
+with the fix disabled Dinosaur -> Home stays portrait (free mode, rotation 1); enabled, landscape
+within a second. A boot whose Lawnchair came up portrait (the 10o case) was put back too. Selftest
+`check_home_rotation`. Not checked: Android 11 (same hook as 13 per the spec), Linux (no
+platform code involved).
+
+### 10ag.2 Camera picture upright in portrait
+
+The guest's cameras report sensor orientation 0 (`*_camera_orient` stay 0, `dumpsys media.camera`:
+both `Orientation: 0`), so a camera app turns its preview by the display rotation, as it would on a
+tablet whose sensor turned with the screen. The host webcam does not turn: in portrait the picture
+was a quarter turn off, which the first attempt here (turning *with* the rotation) made a half turn.
+`CameraBridge` now reads the pane's display rotation for every frame and `convert_frame` turns the
+frame against it (`frame_angle`: rotation 1 -> 270 degrees clockwise) before the centre crop and
+scale, so the guest gets what a sensor fixed to the rotated screen would see (a landscape 1280x720
+frame becomes 720x1280, then a 4:3 or 16:9 crop of its middle, like HD-Player's crop-rotate). A
+rotation while an app streams applies from the next frame.
+
+**Front and back alike.** The BACKLOG expected opposite directions per facing because QEMU mirrors
+the back camera after the front-end's transform. It does, but the app's own compensation also runs
+the other way for a back camera (Camera API: back `(orientation - degrees)`, front `(orientation +
+degrees)` then mirrored), and the two reversals cancel. Measured: front camera with a clockwise turn
+was upside down, counter-clockwise upright; the back camera the same. A `mirror` line from QEMU to
+tell the facing was written and removed again as unnecessary.
+
+**Verified** with the C920 on Android13, AOSP Camera (`com.android.camera2`), front (camera 1,
+`mirror=0`) and back (camera 0, `mirror=1`), landscape and portrait via the Rotate button: the window,
+blinds and table are upright and on the same side in all four (screenshots in
+`work/evidence/backlog-b/cam_a13_*.png`, kept local: they show the room). Selftest
+`check_camera_rotation` (a frame with a marked corner, 640x480 guest at rotation 1). Not verified:
+rotations 2 and 3 (the Rotate button toggles 0/1; apps asking for reverse orientations would give
+them), other camera apps, Linux (same Python path).
+
+### 10ag.3 Player window: aspect while resizing, size and position per instance
+
+**Aspect by hand.** The player window only fitted the guest's aspect when a tab opened, rotated or
+came to the front; dragging an edge grew letterbox strips. `PlayerWindow.nativeEvent` now answers
+`WM_SIZING` like the pop-out window does (10v), with the chrome around the Android screen (instance
+tabs, the Screen/Console tab bar, side bar, status bar, measured each time, so an attached controls
+editor counts too) passed to `_keep_aspect` as extra frame. The side bar's buttons give the window a
+minimum height (screen area 582 px at 16:9); a drag that would need less is now height-driven at that
+minimum instead of being clipped by Windows (which used to break the aspect). The Console/Diagnostics/
+Activity tabs' hint label set a 662 px minimum width, which pillarboxed every portrait screen; it may
+now be cut (full text in its tooltip), minimum width 378. Linux has no `WM_SIZING`: 300 ms after a
+hand resize the side the user changed least is brought in line (`_snap_aspect`).
+
+**Memory per instance** (`openstacks/winstate.py`, `<conf dir>/windows.json`, gitignored; not
+instances.conf, which is rewritten whole on each save): per instance name the frame's top-left corner,
+the screen area's height and the maximized flag, saved 600 ms after the last move/resize and on close.
+The height, not width x height: a rotation keeps the height (`fit_to_screen`), so a portrait close
+restores the same height in landscape. Restored when the instance's tab opens (position too when it is
+the window's first tab) and when its tab comes to the front (size only); without an entry the window is
+fitted as before. Guard (`winstate.place`): the saved corner's title bar must lie on a current screen's
+available area, else the window is centred on the primary screen; the window is capped to 90 % of the
+screen it lands on and kept inside it. Coordinates are Qt's device-independent ones, so a scale change
+keeps the logical size.
+
+**Verified** (Windows, two monitors 2560x1080 + 1920x1080 at -1920, scale 100 %;
+`work/evidence/backlog-b/winsize_*.png`): right-edge, bottom-edge and top-left-corner drags keep
+16:9 (area ratios 1.7776-1.7789); shrinking below the minimum stops at 1035x582, still 16:9; Pie64
+rotated to portrait fills 338x600 without pillarbox, a bottom-edge drag there keeps 0.562. Moved to the
+second monitor, closed, reopened: back at x=-1508 (physical) on that monitor; an entry at
+(6000, -3000) with height 2000 came back centred on the primary monitor at 1450x816. Two tabs with
+different sizes (Android13 816, Pie64 600) switch sizes with the tab, the position stays. Selftest
+`check_window_state`. Not verified: Linux (the snap path), mixed-DPI monitors (none attached),
+restoring a maximized window.
+
+### 10ag.4 Mouse wheel on the native display: scroll and Ctrl+wheel zoom
+
+**What the guest offers.** bstinput takes touch frames only (type 2 on the older kernels, type 5
+multi-touch on Android 13's); there is no scroll event. The only other pointer device is BlueStacks'
+uinput "Bluestacks Mouse Device" (gcall 0x3f8 create, 0x3fd `SendMouseData(action, x, y, wheel)`,
+NativeCursor), which would give real `ACTION_SCROLL` events but turns every click into a mouse click
+and shows a pointer. BlueStacks itself scrolls with its Scroll control (a swipe at the cursor) and
+zooms with MouseZoom (two fingers, Ctrl), kmm_controls.md 3.13/3.14. Decision: the same, as touch
+gestures, for every app where the game controls scheme does not use the wheel.
+
+**QEMU.** The wheel already reached the front-end as `W <delta> <vx> <vy>` when it captured
+`OST_BTN_WHEEL`, else it was dropped. The line now has a 4th field with `OST_WHEEL_CTRL` (1),
+`_SHIFT` (2) and `_HORIZ` (4): Win32 from `GET_KEYSTATE_WPARAM`, plus `WM_MOUSEHWHEEL` (tilt,
++ = right); X11 from the button event's state, plus buttons 6/7 (horizontal). An older front-end
+reads the first three fields as before.
+
+**Front-end** (`controls/wheel.py`, `WheelGestures`, run by the controls engine's 16 ms tick): the
+engine always captures the wheel now; it goes to the scheme as before when an active control binds
+`MouseWheelUp/Down` (Scroll, MouseZoom, SmartScroll, NativeCursor, a key), else to the gestures:
+- wheel: one finger (a free engine contact, 1..15) at the cursor moves 12 % of the view per notch at
+  350 %/s (wheel down = finger up = content down), further notches extend the same swipe, and the
+  finger rests 100 ms before lifting so Android sees no fling: the content stops where the wheel
+  did (one notch up then one down came back to the identical frame). Near an edge the swipe starts
+  further in. Shift+wheel and a horizontal wheel swipe sideways.
+- Ctrl+wheel: two fingers 45 % of the view width apart around the cursor spread (wheel up = zoom in)
+  or pinch by 8 % per notch at 120 %/s, never closer than 30 %, and lift 250 ms after the last notch.
+  Android's `ScaleGestureDetector` ignores spans below `config_minScalingSpan` (27 mm, about 255 px
+  at 240 dpi): the first version (20 % apart, down to 6 %) zoomed in but never out.
+Ctrl itself still reaches the guest (no app reacted to it during the tests). Multi-touch mode
+(BlueStacks' right-button "multi-touch" tool) is not done: the side bar button stays a stub.
+
+**Verified** on Android13 with real wheel input (SendInput) on the embedded screen
+(`work/evidence/backlog-b/wheel_*.png`, `zoom_*.png`): Settings > All apps scrolled 3 notches down,
+6 down, 3 up (the list went back to the top); Gallery (`com.android.gallery3d`) on a pushed grid
+image: Ctrl+4 notches up zoomed in about 4x, Ctrl+2 and 2 more down zoomed out step by step, Ctrl+3
+up in again; Shift+wheel panned the zoomed image sideways; `getevent` shows one tracking id per
+swipe, two for a pinch. Selftest `check_wheel_gestures`. The Linux QEMU build compiles (OpenStacksDev,
+`build_linux_1.log`); X11 wheel modifiers and buttons 6/7 were not run live. Chrome was not used
+(first-run screens); a horizontal tilt wheel was not available (the code path is the Shift one with
+the sign reversed, covered by the selftest).
+
+### 10ag.5 VNC display follows the rotation
+
+With `display=vnc` the console is the renderer's readback, which is the unrotated panel: a portrait
+app showed sideways in the player and in any VNC viewer, and clicks landed where the panel, not the
+picture, had them.
+
+**QEMU.** `pga_con_tick` (bst_pgaipc) turns the frame while copying it into the console surface, by
+the guest's rotation (`gr_render_orientation()`, the value hcall 7 / the front-end's `o` line set):
+the console is h x w for rotations 1 and 3, each console pixel taken from the panel pixel that
+`gr_view_to_panel` maps pointer coordinates to, so picture and input use one map. A rotation alone
+(no new frame) redraws too. QEMU's VNC server sends the new size as DesktopSize. Pointer input from a
+console UI now arrives in turned coordinates: bstvmsg's touch handler maps an absolute event whose
+`src` is a console (VNC passes its console; the native window posts with `NULL` and already sends
+panel coordinates) through `gr_view_to_panel`.
+
+**Front-end.** `RfbClient` never handled DesktopSize: it compared the signed encoding with
+`0xFFFFFF21` and took the new size from the rectangle's x/y; the first resize dropped the connection
+(error "unexpected encoding -223"). Fixed (signed -223, size from w/h; LastRect is -224).
+`VncDisplay` derives the rotation from the frame (portrait frame of a landscape panel = 1, or 3 when
+an `O` line says so, 10ag.6) and reports changes, so the window fits the new aspect, the Rotate
+button toggles from the right state and the camera turns its frames (10ag.2) in VNC mode too. The
+adb input bridge (`input tap` takes rotated coordinates) is right now as well.
+
+**Verified** on Android13 switched to `display=vnc` for the test (in memory, never saved): Rotate ->
+the player shows the home screen upright in a portrait window, a click on the Play Store icon opened
+it; `user_rotation 3` -> upright, the same click opened it; back to landscape at 1600x900. A raw VNC
+grab (`work/vncgrab.py`) gives 900x1600 upright (`vnc_a13_*.png`). Selftest `check_vnc_rotation`
+(DesktopSize through a socket pair, the display's rotation logic). Linux: the QEMU change is
+platform-independent and compiles in OpenStacksDev; not run there.
+
+### 10ag.6 Clipboard (and gcall 0x3ed) in VNC display mode
+
+The clipboard bridge (10ae) rides the controls channel, which only the native display's controls
+session opened, so `display=vnc` had no clipboard. **Decision: open the same controls channel in VNC
+mode** rather than use VNC's ServerCutText/ClientCutText. The VNC port takes any local client without
+a password (QEMU's `-vnc` has no auth here), so a clipboard on it would hand the guest's copies to
+every local process; the controls channel needs the per-launch token (10af.4), and the bridge keeps
+every 10ae rule unchanged: host text only to the instance in front (VNC: the player window/tab is
+active), Android text applied only while in front or 2 s after, newest text only, password-manager
+flags honoured, lengths only in the logs. QEMU already listens on the channel whatever the display.
+
+`PlayerPane` in VNC mode now makes an `InputChannel` (token from the instance's tokenfile) and gives it
+to `ClipboardBridge`; no game controls engine. The same channel carries the rest that does not need
+the native window: QEMU's `O` lines tell the VNC display rotation 1 from 3 (10ag.5), the Rotate
+button sends gcall 0x3ed instead of adb, and a `PackageWatch` + `HomeRotation` bring the home screen
+back to its rotation (10ag.1) in VNC mode too.
+
+**Verified** on Android13 with `display=vnc` (in memory for the test, never saved;
+`work/evidence/backlog-b/vnc_clipboard_android13.txt`; the user's Windows clipboard text was saved
+to a file beforehand and put back afterwards, never printed): QEMU logged `game controls connected
+(authenticated)` and `clipboard mode 3`; host -> Android while the player was active (ASCII, accents,
+CJK, emoji): arrived; copied while the manager window was active: not sent, sent when the player came
+back to the front; Android -> host (`usercopy` label, accents + emoji): arrived; a copy with the
+Windows exclude flag stayed on the host. The qemu log has `clipboard to guest len=...` / `hcal 18
+SetClipboardText len=...` lines only; no test string in any log. Rotate in VNC mode: `rotate: portrait
+(gcall 0x3ed)`; home portrait by choice stayed portrait after Settings was turned landscape, landscape
+again after a second Rotate. Not verified: Linux (same Python code), Pie64 in VNC mode.
+
+### 10ag.7 Review fixes (wheel, rotation on connect, window, camera, VNC rotation)
+
+- **Wheel** (`controls/wheel.py`): the swipe distance is the raw delta (`delta/120*AMP`), no
+  per-event minimum, so a high-resolution wheel or a precision touchpad (many small deltas) scrolls
+  what it should (12 events of 10 = 11 % + the 2 % start floor, not 48 %); the 2 % floor applies only
+  when a gesture starts. A swipe that reaches the 2/98 % edge while the wheel keeps going rests,
+  lifts and the next one starts from the cursor with the leftover (`pending`), instead of stalling until
+  the wheel pauses. The engine leaves the wheel alone while the pointer is locked (aiming Pan) or a
+  Pan / exclusive touch is active, so shooter schemes without a wheel binding get no stray swipes.
+- **Launcher list** (`rotation.py`): the guest's HOME resolution `android` (the ResolverActivity when
+  several launchers exist) is not taken as a launcher, which would have rotated over a portrait
+  app's chooser dialogs.
+- **Rotation on connect** (`bst_vmsg.c`, `ost_input_opened`): QEMU sends `O <rot>` with the first
+  `F` line, so a front-end that connects while the guest is at rotation 3 (VNC mode) does not read 1
+  from the portrait frame. Verified: guest at rotation 3, a raw authenticated connection received
+  `F 0`, `O 3`, `N ...`.
+- **Rotate on Nougat** uses gcall 0x3ed like the other images: tested on Android7 in Settings, 0 -> 1
+  -> 0 -> 1 -> 0 (dumpsys display rotation after each press), so no adb fallback is needed there.
+- **Player window**: `_keep_aspect` sets the top (top-edge drags) or bottom for the minimum-height
+  case, and the window's minimum width counts as a minimum height at the guest's aspect (portrait
+  is not pillarboxed by it); the geometry saved is the one of the instance that was resized, not the
+  tab in front when the timer fires; a maximized entry sets the normal geometry before
+  `showMaximized()`; restore retries stop when the pane or window is gone.
+- **Camera** `convert_frame` crops in source coordinates, then turns the kept part (selftest: equal
+  to turn-then-crop for 0/90/180/270). **VNC console** (`pga_con_tick`): the rotation switch is
+  outside the pixel loops, rotations 1 and 3 copy in 32x32 tiles.
+- Selftest: clamp inside the screen, fine deltas, edge continuation, crop equivalence; `--smoke`
+  imports `rotation`, `winstate`, `controls.wheel`.
+- **Live** (Android13, native, real wheel input): Settings > All apps 3 notches down scrolled the
+  list as before, 3 up came back to the top; Gallery on a grid image: Ctrl+4 notches up zoomed in,
+  Ctrl+4 down back to the fitted size (`work/evidence/backlog-b/fix_*.png`).
+
+### 10ag.8 Review round 2 (wheel edge, input order, window)
+
+- **Wheel edge continuation**: a notch that does not move the clamped target no longer restarts the
+  rest timer, so a fast spin (notches under 100 ms apart) lifts at the edge and goes on from the
+  cursor; the swipe after it carries the remainder instead of dropping it (`pending`, capped at 300 %).
+  40 notches at 50 ms: asked 480 %, moved 480 % in 8 swipes (selftest, before 144 %). The engine
+  resets the wheel gestures when the pointer lock, a Pan or an exclusive touch engages.
+- **Window**: a tab change saves the pending geometry for the tab that was in front first;
+  `_keep_aspect`'s minimum height is capped to the desktop.
+- **Input order (QEMU)**: `gr_input_post` used one `aio_bh_schedule_oneshot` per event. In QEMU 11.1
+  `util/async.c` bottom halves run newest first (`aio_bh_enqueue` inserts at the list head,
+  `aio_bh_poll` takes the whole list and dequeues from the head), so events posted from the UI
+  thread between two main-loop polls ran reversed (key up before down, `F 0`/`F 1` and `O` lines
+  swapped). Now a mutex-protected FIFO is drained by one BH (scheduled while the queue is not
+  empty); the X11 code posts through the same function. No automated test: the producer is the
+  Win32/X11 UI thread. Live on Android13 (Settings search field, 45 keys down+up back to back with
+  `keybd_event`): the text came out right and in order 4 of 5 times (the first run, right after
+  the window was clicked, lost the last 5 characters; 4 runs later, including three of the same
+  sentence, were complete), `dumpsys input` showed no keys down after the bursts, and 30 rapid
+  clicks left no touch down.
+
+### 10ag.9 Keys lost in a fast burst: the PS/2 queue (pre-existing)
+
+**Cause.** The guest's PS/2 keyboard has a 16 byte output queue (`hw/input/ps2.c`
+`PS2_QUEUE_SIZE`); `ps2_queue()` drops silently when it is full. One pass of `gr_input_drain` ran
+every queued event under the BQL, so the vCPU could not read port 0x60 meanwhile: a burst of more
+than 16 key bytes lost its tail (the first run of 10ag.8: "...a laz"), and a lost key-up left the key
+auto-repeating (`g_heldQnum` already thought it released).
+**Measured** (HMP `trace-event ps2_put_keycode on` / `ps2_read_data on`, log backend; 117 characters
+typed back to back with `keybd_event`, `work/evidence/backlog-b/ps2_trace_before_qemu.log`,
+`ps2_getevent_before.txt`, `ps2_before.png`): 351 bytes offered to the queue, 138 read by the guest
+and 138 key events in `getevent`; the text stopped after "...we type mo".
+**Fix** (`gr_render.c`): a key event waits at the head of the FIFO while the keyboard's queue holds
+more than 8 bytes (`object_resolve_path_type("", TYPE_PS2_KBD_DEVICE)`, `queue.count`); the drain
+goes on from a 1 ms timer. Everything behind it waits too, so the order of all event kinds is kept.
+A pass handles at most the events queued when it began, then continues from a new bottom half.
+The image-detection `T` / `I r` lines (they also used one newest-first BH each) go through the same
+FIFO (kind 8). Not covered: `gr_release_all_keys` (focus loss) can still send more than 16 bytes at
+once when many keys are held.
+**Verified** (Android13, Settings search field, a mixed-case 117 character sentence, 450 key bytes
+offered, Shift-heavy): three runs, each after a fresh click on the window: 450 put, 300 read (set 2
+break = 2 bytes put, 1 translated byte read: 150 key presses x 2), all text typed and in order
+(`ps2_after_strip.png`), `dumpsys input`: no key down.
+
+## 10ah. Backlog batch C (host-call privacy and answers, gcal commands, guest-agent import)
+
+Guest-integration BACKLOG items, one commit each on `backlog-c` (stacked on `backlog-b`). Specs
+from the static analysis behind this batch are `docs/re/hcalls_spec.md` and
+`docs/re/gcal_commands_spec.md`. Evidence in `work/evidence/backlog-c/`.
+
+### 10ah.1 Host-call payloads are no longer logged
+
+`bst_vmsg.c` printed, for every hcall, the first two payload words (`d3=`, `tail=`) and, for the
+methods it rejected, a printable dump of the payload. On Android 13 hcall 20
+(`OnGoogleLoginCompleted`) and 23 (`GoogleAccountListUpdated`) carry the signed-in Google
+account's e-mail, hcall 28 the advertising id, hcall 6 the installed-app list, hcall 10 the app in
+front, so `logs/<name>.qemu.log` held them in clear. Now the log has the method id, its name
+(`bst_hcall_names`, from `docs/re/hcalls_spec.md`) and the lengths (`msglen`, `bufLen`), nothing
+else. `OST_HCALL_DEBUG_PAYLOADS=1` in QEMU's environment (not the front-end's) brings the old
+words and dump back for RE work; it is documented in the source as sensitive, and hcall 18
+(clipboard) and 28 (ad id) stay out of it. Not changed: the `notification` line of hcall 44, which
+the player reads from the log on purpose (`notify.py`) and which holds notification text.
+Existing logs were not scrubbed; the ones with account lines are listed in the batch report.
+
+### 10ah.2 Unanswered host calls: default answer, GetTimeInfo, GetDeveloperMode
+
+Spec: `docs/re/hcalls_spec.md` (every method per image, how the guest reads the reply, what
+HD-Player answers). The finding behind BACKLOG's list (3, 5, 6, 8, 10, 62): nearly every method
+reads one u32 status at out+0, but the generic reject wrote at `out + in[8]`, which for most
+methods is the first *argument*, so out+0 stayed whatever the connection's last reply left (how
+IsAppLaunchAllowed and Android 13's su broke). Only 5 and 68 could change guest state.
+
+* **Default answer**: u32 0 at out+0 and out+4 for every method without its own handler
+  (HD-Player's handlers all return 0, `hcallDecode` 0x1402ddf20), guarded by `out_size >= 8`. The
+  poll word is never set to 2 (the guest ioctl would fail and `xdbgBreak()` kills
+  system_server). The first call of each id logs `hcal <id> (<name>) answered 0`, nothing more.
+* **68** GetDeveloperMode: value at out+0 *and* status 0 at out+4 (the guest wants both).
+* **5** GetTimeInfo. Nougat/Pie/Rvc (`[5][0x14][8][tzlen][tzlen]`): UTC msecs at out+0, the host's
+  IANA zone at out+8, status at out+8+tzlen; with no zone known (or one that does not fit
+  `tzlen`) time 0 and status 1, so the guest keeps its clock and zone instead of deciding by a stale
+  word. The request is copied once and bounds-checked without wraparound
+  (`tzlen <= out_size - 16`). Tiramisu (`[5][8]`) only wants status 0; the time reaches it as gcall
+  0x3fe `{q msecs, s zone}`. The zone comes from the front-end: new controls line
+  `zone <IANA id>`, from `QTimeZone.systemTimeZoneId()`, which is already IANA on Windows (no
+  mapping table; `tzlocal` not needed). `GuestLink` (new `guestlink.py`) sends it at connect and
+  re-reads it every 60 s; QEMU pushes 0x3fe (no-argument form on Nougat/Pie/Rvc, where the guest
+  asks back with hcall 5) when the zone changes or when a hcall 5 had to be answered without one.
+  The guest applies the zone only while `auto_time_zone` is 1 (the SettingsProvider default on
+  all four images). The old wording `tz` for the line does not work: QEMU's `switch` takes `t`
+  lines first (touch down).
+* **`gmax <n>`**: the highest gcall opcode of the image (0x412, Tiramisu 0x41b), sent by the
+  front-end; QEMU's `g` line used a fixed 0x412. `g 1022` (0x3fe) now always goes through the
+  per-image time sync.
+* **Forwarded**: 26 OpenUrl, 35, 38, 39, 40, 42, 49, 54, 62 (code 10 only), 69, 70, 71 go to the
+  front-end as `H <id> <base64 of the message after its header>` (copied once, 4 KiB cap, never
+  logged); `GuestLink` decodes them (`decode_h`, `read_strings`: every length checked against what
+  is there). The completions are for 10ah.3/10ah.4. **26** is used: it opens a URL in the user's
+  default browser only for an http/https URL without credentials or whitespace, after a confirmation
+  box that names the instance and the address (Cancel is the default; see 10ah.5 for the rules
+  that keep an app from flooding the user, the log or the status bar). 9 (text-edit mode) and 10 (top activity) are not
+  forwarded: nothing in the player consumes them (10 would help a launcher; the activity is looked
+  up over adb instead).
+
+**Verified** (Android13 and Pie64, `work/evidence/backlog-c/`): the guest's zone was GMT before, with
+the host at America/New_York: after boot Pie64 `persist.sys.timezone` = `bst.host_timezone` =
+America/New_York and `date` shows EST; Android13 `persist.sys.timezone` America/New_York, `date`
+EST (the Tiramisu path through gcall 0x3fe); `su -c id` on Android13 still gives uid 0; boot, adb
+and the launcher unchanged; hcall 20 on Android13 is answered 0 and no longer printed. The
+confirmation box: `open_url_prompt.png` (a synthetic `H 26` line into a running pane; Cancel
+leaves the browser alone). Selftest `check_guestlink_helpers`. Not checked: an end-to-end
+hcall 26 from a guest app (it needs an app that sets `openOnHostBrowser`), Android 11 and 7.
+
+### 10ah.3 Host -> guest commands (`gm`): open URL, install without adb, launch/stop, language
+
+Spec: `docs/re/gcal_commands_spec.md`. QEMU gets a typed gcall line, `gm <op> <tok>...` with
+`i<u32>`, `q<u64>` and `s<base64>` tokens, which `ost_gcal_typed` turns into the exact message
+HD-Player's encoder writes (`{op, total, fields}`, a string as `u32 len+1, bytes, NUL`). It refuses
+the whole line on a bad token or number, a NUL inside a string, a message over the guest's 4 KiB
+copy, an opcode outside the image's range (`gmax <n>`, sent by the front-end: 0x412, Tiramisu
+0x41b) and the three opcodes nobody should send (0x3e8/0x3e9 wipe Play/GMS data, 0x3f9 has its own
+line, 0x402 is internal). The log says `gm op=0x.. total=N`, never the strings (URLs, paths). 0x3ed
+and 0x3fe join the "latest replaces the queued one" set.
+
+Front-end (`GuestLink` in `guestlink.py`, one per pane; no new rail button, the rail is at its
+height limit [10ag.3]):
+
+* **Open a URL in Android**: Ctrl+L or right-click the tab, a URL dropped on the player window
+  (a link dragged from a browser). http/https only (the guest would open any scheme, `intent:`
+  included); gcall 0x3f4. A drop does not ask, the user just did it.
+* **Install an APK without adb**: `PlayerPane.install_apk` with one `.apk`, a share configured
+  and mounted and the controls channel open copies it (a real copy) into a staging folder of the
+  share (`transfer.stage_apk`, the existing `SharedFolder.stage()`: mount check, sweep of stale
+  staging folders, heartbeat) and sends gcall 0x3ef with a fresh attempt id; the guest's answer
+  (hcall 38: status, error, package) is matched by that id and shown in the status bar and the
+  Activity log; the staging folder is removed in every case. The guest's agent also drops the app
+  icon as `<package>.png` in the share root; that exact file is deleted (a plain file written since
+  the install started, three tries up to 6 s, the package name comes from the guest and is
+  checked). Several files (base + splits), no share, a share the guest has not mounted or a closed
+  channel use adb as before; so does a share failure (the reason is logged).
+* **Launch / force-stop by package**: Ctrl+Shift+L or the tab menu; the launcher activity comes
+  from `cmd package resolve-activity` over adb and is sent fully qualified (the short `.Main`
+  form fails with status -1 in the guest); stop is gcall 0x409. Completions (hcall 40, 49) show
+  the status. Package names are checked (`PKG_RE`) before anything is sent.
+* **Language from the global `locale` setting**: after each boot, `apply_locale` compares it with
+  a marker (`logs/<name>.locale`: the language last applied + the creation time of the instance's
+  /data disk) and sends gcall 0x3ea when they differ; the guest answers hcall 35. A setting that
+  has always been the default (en-US, no marker) is only recorded, so a language the user chose
+  inside Android is not undone on every boot; a re-created /data disk is treated as new. The
+  tag must be `ll-CC` or `ll-Ssss-CC` (`normalize_locale`; the guest throws without the dash). The
+  Settings dialog has no field for `locale` (it is an `instances.conf` key), so this is the only
+  way it takes effect.
+
+**Verified** on Android13 and Pie64 (shared folder pointed in memory at a scratch folder, instance
+settings untouched; `work/evidence/backlog-c/`): `padtest.apk` installed by the guest through the
+share on both ("installed as org.openstacks.padtest (by the guest, ...)", the share root empty
+afterwards), the adb fallback used by Android13 while its channel was still connecting, the
+page `https://example.com` in Chrome (`open_url_Pie64.png`), launch (status 0 on both) and force-stop
+of an app, `de-DE` then back to `en-US` in `persist.sys.locale` on both with hcall 35 status 0.
+Selftest `check_guestlink_commands` (the `gm` encoding against the spec's example, locale and
+activity parsing, completion blobs). Not checked: Android 11 and 7, the drag-and-drop of a URL
+and the tab menu by hand (the code paths they call are the ones above).
+
+### 10ah.4 Import/Export through Android 13's own agent
+
+Android 13's BstCommandProcessor has `agentImportFilesClbk` / `agentExportFilesClbk`
+(gcall 0x419 / 0x41a, JSON, `docs/re/storage_spec.md` 5.2); the answer is hcall 70
+`[s requestId][s resultJson]`, which `GuestLink` matches by request id (`agent_transfer`;
+`agent_blocking` lets the transfer worker threads wait for it, the channel itself is only touched on
+the GUI thread). `transfer.py` takes an optional `agent` callable (Tiramisu pane, controls channel
+open, share staged; `PlayerPane._agent()`), used by Import (rail, drop), the Files window upload
+and download:
+
+* **Import**: the item is staged as before (a real copy in `Bst-<ms>-<hex>/<n>/`). The agent
+  *overwrites* (`copyFile` opens the target for writing), so the free guest name ("x (1).jpg") is
+  chosen first with the existing adb helper and the agent is told that exact name:
+  `{"sharedDir": <staging>, "guestDest": <dir>, "files": [{"src": "<n>/<name>", "dst": <free name>}]}`.
+  One item per request (two items with the same name would otherwise both pick the same free
+  name). After "success" the file's existence is checked; the media scan is still ours (the agent
+  does none). A failure, no answer or a request over 3000 bytes of JSON falls back to the old
+  `adb cp` from the share for that item (a half-written file under the reserved name is removed,
+  files only), and from there to adb push.
+* **Export**: the host creates `<staging>/<n>/`, the agent copies `{"sharedDir": <staging>,
+  "hostDest": "", "files": [{"src": <absolute guest path>, "dst": "<n>/<name>"}]}`, the host then
+  moves it out with `place()` (O_EXCL names, never overwriting) exactly as before. Names are
+  checked with `host_name_ok` *before* anything is sent (a hostile name never reaches the agent);
+  an agent failure goes to the adb pull.
+* The existing rules hold: copies not links, staging folders removed in every case and swept
+  when stale, names validated, every guest answer treated as data (`read_strings`, JSON that is
+  not an object counts as no answer). Other images keep the share + adb route unchanged.
+
+**Verified** on Android13 (`work/evidence/backlog-c/`): importing a PNG, a text file and a folder
+reports "imported 3 of 3 item(s) via guest agent", the PNG is in MediaStore under
+`Pictures/OpenStacks/` and shows in the Gallery album OpenStacks (`import_agent_gallery_Android13.png`);
+importing the same PNG again gave `ost_agent_test (1).png` next to the first (nothing overwritten);
+exporting the PNG and the folder twice gave `x.png`, `x (2).png`, `folder_a`, `folder_a (2)`
+with byte-identical content and an empty share afterwards. The adb route was untouched on Pie64.
+Selftest `check_agent_transfer` (fake adb and agent: request contents, fallbacks, hostile names,
+size limits, no overwrite). Not checked: a failing agent on a live guest (covered by the fake),
+very large files (agent timeout 15 min per item), the Files window's buttons by hand.
+
+### 10ah.5 Review round (links, rate limits, `gm`/`g` allow lists)
+
+Opus review of 10ah.1-4, nothing above Low; all fixed here.
+
+* **Links from Android (hcall 26)** (`guestlink.py`). Judged by `url_check`: http/https only; no
+  credentials; no `%` or backslash in the authority and none anywhere in the address; no control,
+  format (U+202E, U+200B), space (U+00A0) or unassigned characters anywhere; the host must agree
+  between Python's parser and Qt's (so `%65vil`, `a.com\@evil` are refused), be at most 253
+  characters with labels of at most 63, and non-ASCII hosts must be IDNA-encodable (shown and opened
+  as punycode); a port of 0 is refused. A guest request is also refused when the host is loopback,
+  private, link-local, multicast, `localhost`, a local-network name (`.local`, `.lan`,
+  `.internal`...), a single-label name or a numeric form that is not a plain IP (`0x7f.1`,
+  `2130706433`, `0177.0.0.1`); the user's own links (Ctrl+L, dropping a link) may go to localhost. The
+  box shows the site (punycode, port) on its own line and the address below it with only the path
+  cut, and has Open / Cancel (default) / "Never for this instance". It is opened with `open()`
+  (non-blocking; before, `exec()` inside the socket's read handler stopped the whole controls channel)
+  and the result of `QDesktopServices.openUrl` is checked before "opened" is said. New per-instance
+  setting **Links from Android: Ask me each time / Never** (`guest_links` in instances.conf, Settings
+  dialog); "Never" in the box sets it and saves. While a box is open further requests are dropped.
+* **Rate limits.** Of all hcall 26 requests at most one is looked at per 5 s (a refused one counts
+  too); a refusal is mentioned in the status bar at most every 30 s; `activity.append` allows 60
+  lines per 10 s per instance and then writes one "N more lines were not logged" line.
+* **Completion replies over 2 KiB** were dropped, leaving 600/900 s waits. QEMU forwards up to 4 KiB
+  and sends `H <id> -` for a longer one; QEMU's refusals and queue drops of a `gm` request send
+  `E <op>`. The front-end fails what waits for that op's completion at once (install, launch, stop,
+  locale, agent). The gcal queue never drops a request with a completion any more: when full it
+  evicts the oldest state/stream call (mouse, accelerometer, rotation, time sync, pointer flags), and
+  refuses the new request if only requests are queued.
+* **Allow lists.** `gm` takes 0x3ea, 0x3ef, 0x3f3, 0x3f4, 0x409, 0x419, 0x41a (what the front-end
+  sends) instead of a deny list; the integer `g`/`a` line takes 0x3ed (rotation, `g 1005`), 0x3f8
+  (native mouse, `g 1016`), 0x3fc (accelerometer), 0x3fd (mouse data, `g 1021`), 0x3fe (time sync) and
+  0x40a (pointer, `g 1034`), the ones the controls engine and the rotation code send. The grammar moved
+  to `qemu/hw/misc/ost_gcal_typed.h` (strict base64, no empty token: trailing and double spaces are
+  refused, which also closes a read past the end of the line) and is tested by
+  `qemu/tests/gcal_typed_test.c` (43 checks: examples from the spec, allow/range, grammar, exact
+  4096-byte limit, number limits), run by the selftest.
+* **Smaller**: a read-only share no longer takes the install-through-the-share route (the guest's
+  agent writes an icon there); `OST_CONTROLS_DEBUG` prints `gm` lines redacted (op and size);
+  `OST_HCALL_DEBUG_PAYLOADS` also excludes 20, 23, 32, 33 (account e-mails); the agent's `status`
+  text is shown escaped and cut in the activity log.
+
+**Verified** (selftest `check_guestlink_urls`, `check_guestlink_ratelimit`, `check_gcal_typed_c_test`,
+the strengthened no-answer case of `check_agent_transfer`) and live on Android13 and Pie64
+(`work/evidence/backlog-c/`): a link from a guest (an IDN address with a long path) opens the box
+without stopping the controls channel (the harness kept answering while it was open), host as
+`xn--pple-43d.com` on its own line (`open_url_prompt_v2.png`); "Never for this instance" sets
+`guest_links=never` (the save was stubbed in the test, `instances.conf` untouched) and the next
+request shows nothing; rotation through `g 1005 1` / `g 1005 0` still turns Android13 (mRotation
+ROTATION_90, 900x1600, and back) with the allow list in place and disallowed `g` opcodes ignored;
+install through the share, launch and agent import (`imported 1 of 1 ... via guest agent`) still
+work. Not checked live: the `E <op>` / `H <id> -` paths against a real guest (selftest only), the
+Settings dialog by eye.
+
+### 10ah.6 Second review round (trailing dot, request tags, activity buckets)
+
+* **Hosts** (`url_check`): the address check ran on the host *with* its trailing dot, so
+  `http://127.0.0.1./`, `10.0.0.1.`, `169.254.169.254.` and `0.0.0.0.` passed. It now judges the bare
+  host, refuses a trailing dot on an IP address, and uses "not globally routable" instead of a list of
+  ranges (so 100.64/10 CGNAT, documentation, benchmarking and reserved ranges are out too); the IPv4
+  inside `::a.b.c.d`, `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16` addresses is
+  judged as well. The reviewer's PoC lists and these cases are in `check_guestlink_urls`. **Not
+  caught**: a DNS name that resolves to a local address (`localtest.me`, `127.0.0.1.nip.io`) cannot
+  be seen without resolving it (and resolving would be racy anyway); the box shows the name, in
+  punycode, and the user decides.
+* **Requests are matched by tag.** `E <op>` / `H <id> -` used to fail every waiting request of a
+  kind, which shifted the in-order answers (launch #3 got #1's reply) and removed the staged APK of
+  a sibling install the guest was still using. Now every request with a completion carries a tag
+  (`gm <op> x<hex> ...`; the tag is not part of the message, `ost_gcal_typed.h`), QEMU answers a
+  refusal or a queue drop with `E <op> <tag>` (not for an opcode that did not parse: `gm 1011x`),
+  and the front-end fails exactly that request. `H <id> -` (a reply too long to forward) fails the
+  waiter only when it is the only one of its kind; otherwise they are left to their timeouts. A
+  timeout or an unreadable answer no longer removes the install staging folder (the guest may still
+  read the APK; the stale-staging sweep takes it later); an answer, or a request QEMU never sent
+  (`NOT_SENT`), does.
+* **Queue**: `bst_vmsg_gcal_queue_clip` returns the queue's result (the "clipboard to guest" line was
+  printed even for a refused entry); the dead `== 0x3f9` check is gone. When the queue is full of
+  requests a state call (rotation, mouse button, accelerometer) can be refused; eviction now prefers
+  motion (accelerometer values, mouse moves) over anything else, and when only button calls are
+  queued the oldest goes, which can drop a mouse press or release (as before).
+* **Activity log**: a lock around the rate-limit state, the dropped-line count is written when the
+  window ends (a timer), and lines caused by the guest (`flash(..., guest=True)`: refused links,
+  notifications) have their own bucket so they cannot hide the user's installs, imports and exports.
+
+**Verified**: gcal_typed_test (52), selftest including the reviewer's PoCs (`check_guestlink_urls`,
+`check_guestlink_ratelimit` with three launches and one refused, two installs, two agent requests),
+and live on Android13: install through the share completed, and three launches sent back to back (an app, Chrome, a package that does not exist) each got their own result in order (0, 0, -1). Not checked live: the `E <op> <tag>` path against a real refusal (selftest only).
+
+## 10ai. Backlog batch D (shared-folder links and read-only mount, rumble, bstaudio IRQ, AppImage QEMU copy)
+
+Four BACKLOG items, one commit each on `backlog-c2` (stacked on `backlog-c`). Evidence in
+`work/evidence/backlog-c2/`.
+
+### 10ai.1 Shared folder: links that stay inside the share, and a read-only share mounted `ro`
+
+(The resolution model below, "the final target counts", was replaced after review: see 10ai.5.)
+
+**Links.** Host links (junctions, symlinks) were listed as symlinks (lstat) but READLINK answered
+NOT_SUPPORTED, so the guest's `ls` printed "Protocol error" for every one. Now READLINK answers
+for a link whose *final* target is inside the share, and nothing else changed: **no other call
+ever follows a link.** The guest kernel resolves a symlink itself, one hop at a time (LOOKUP of the
+link, READLINK, LOOKUP of what it said), so each hop goes through the same confined, handle-relative
+walk as before; a chain, a loop or a link into the outside is judged hop by hop, and the guest's
+own ELOOP limit handles loops. The junction-race design of 10ab is untouched: no path string is
+reopened, and neither READLINK nor anything else opens a link target for I/O.
+
+The answer is the relative path from the *link's directory* to the final target (`sub`,
+`../hello.txt`, `.` for the directory itself, `../..` for the root from two levels down), because
+that is what a guest kernel resolves against; "share-relative" would be wrong for a link in a
+subdirectory and an absolute guest path would need the mount point. It is built from two
+OS path names of opened objects (never from the link's own text), so `..` in a target, an
+absolute target that happens to lie in the share, a target in a sibling folder named like the
+share (`share2`) and a chain are all judged by where they really end up:
+* **Windows** (`shfl_host_readlink`): the verified parent handle (10ab) is used; the link is
+  opened relative to it without following (must be a link) and again *with* reparse following
+  (`NtCreateFile` without `FILE_OPEN_REPARSE_POINT`, relative to the same handle, access
+  `FILE_READ_ATTRIBUTES`); `GetFinalPathNameByHandleW` of the parent and of the followed handle
+  must both be under the root's final path (exact component-wise prefix), else ACCESS_DENIED. A
+  dangling link is FILE_NOT_FOUND, a loop ACCESS_DENIED. An answer equal to the entry's own name
+  means it stopped being a link while we looked (CreateSymbolicLink makes a plain directory
+  first) and is refused.
+* **Linux**: the parent is walked as before (`O_PATH|O_NOFOLLOW`, any link on the way refused); the
+  target is opened `openat(parent, name, O_PATH)` (links followed, no side effects on the target)
+  and `/proc/self/fd/N` of the root, the parent and the target are compared. `openat2`
+  `RESOLVE_BENEATH` was not used: it refuses every absolute link, including absolute targets that
+  lie in the share (what `ln -s $PWD/x link` makes). Needs `/proc`; without it every link stays
+  refused. The link's inode is re-checked after the open.
+  A kernel quirk found with this: `openat(O_PATH)` of a symlink that is being replaced concurrently
+  sometimes resolves to the parent directory or even `/` (a short reproduction: 28 of 546 685
+  successful opens, `linux_kernel_symlink_swap_quirk.c/.txt`). That is why the answer is only
+  ever trusted after the root-prefix check, and why the test accepts "." (inside) next to the
+  real target for the link-flip race.
+
+Answers are NUL-terminated and must fit the guest's buffer (BUFFER_OVERFLOW otherwise);
+`shfl_rel_path` is shared by both hosts and unit-tested (prefix components, `ab` vs `a`, exact
+fits).
+
+**Read-only mount.** BlueStacks' `mountsf` mounts `BstSharedFolder` rw and retries `ro` only if
+that fails; MAP_FOLDER does not carry the mount flags, so the device cannot see which one the
+guest wants. Now the first MAP_FOLDER of a read-only share that is not mapped at all answers
+`VERR_WRITE_PROTECT` (counted per share over all clients, armed again when the last mapping goes:
+UNMAP, disconnect, device reset); the retry succeeds and the guest mounts `ro`. A missing host
+folder does not use up the refusal. Side effects: a raw client (the probe) sees one refused MAP on
+a share nothing has mapped yet; a second guest mount of an already mapped share is not refused and
+can still be rw (writes fail with EROFS as before, the host decides). The retry exists on all four
+images (the `mountsf` script is identical, md5 `09bd0834`).
+
+**Tests.**
+* `qemu/tests/shfl_host_test.c`: 137 checks on Windows/NTFS, 132 on Linux (ASan + UBSan), up from
+  85/83. New: `shfl_rel_path` (12), READLINK for in-share directory/file links (junction, absolute
+  and relative symlinks), `..` inside targets, links to the root itself (absolute, from the root
+  and `../..` from two levels down), chains of 3 and 50, loops, a link to itself, dangling, outside
+  links in every form (junction, directory/file symlink, relative `..`, 10 levels of `..`, a target
+  that starts inside and climbs out, a chain ending outside, a sibling folder with the share's name
+  as prefix), an outside link that leads back inside (the final target counts), non-links, the
+  root, paths through an outside link, small buffers, and that open/opendir of an in-share link are
+  still refused. Races: a link flipped inside/outside by a thread while it is read (8 s: about 13 000
+  calls on Windows, 1.1 million on Linux, never an answer other than the inside target or a
+  refusal, plus the in-share "." quirk above on Linux), and the directory holding the link swapped
+  for a link to the outside (34 000 calls, 0 wrong answers). The selftest compiles the test with
+  `-pthread` on Linux.
+* `qemu/tests/shfl_probe.c` against a live Pie64 (raw HGCM as root, share with in-share and outside
+  links): the outside links, the loop, `..` in a target and a link inside an outside link all
+  refused; in-share answers `sub`, `hello.txt`, `../hello.txt`, `.`, `sub/inner.txt` (a 3-link
+  chain); regular file/directory/root EINVAL; `..` and a drive letter in the request INVALID_NAME; a
+  too-small buffer BUFFER_OVERFLOW; bad parameter counts and an unmapped root refused
+  (`pie_probe_links.txt`). Through the guest VFS: `cat` through the chain and through `in_dirlink`,
+  `ls in_root/in_root/sub`, `readlink -f`, a write through an in-share directory link landing in the
+  real folder, outside links still "Protocol error" (`pie_links_live.txt`). With `shared_folder_ro`:
+  the log shows the refused first MAP and the retry, `mount` says `ro`, `touch`/`>`/`rm` give
+  "Read-only file system", reads and links work (`pie_readonly_mount.txt`).
+
+**Not verified.** A Linux host live (the Windows QEMU was the live one; the Linux layer ran under
+the unit test only); the exFAT stick (D: was not plugged in; exFAT has no reparse points, so the
+new checks skip there anyway); reparse tags other than symlink/junction (OneDrive placeholders are
+not name surrogates and count as files, as before); the other images with a read-only share (the
+script is the same; Pie64 was the live image).
+
+### 10ai.2 Gamepad rumble: the guest's Vibrator drives the pad (hcall 30)
+
+**What HD-Player does** (REA on `HD-Player.exe` 5.21.550, `work/HD-Player.exe`): the earlier
+notes said vibration was "driven by the controls engine". It is not; there are no vibration points
+in a keymap (`kmm_controls.md` has none). The source is the guest's own Vibrator:
+* `hcallOnVibrateClbk` (0x1402dc3e0, hcall 30, `[i ms][s package]`): when the player is running and
+  both `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are set, it stores the
+  duration and a timestamp (0x140442a60). Otherwise it does nothing; it always answers 0.
+* A 16 ms loop (0x14043ec60) walks every pad: while `now - timestamp < duration` it sets both XInput
+  motors to 0xFFFF (`XInputSetState` goes through the pad objects' vtable), after that to 0.
+  So: **full strength, both motors, all pads, for the duration**. The package name is only logged.
+* Guest side: `VibratorService.doVibratorOn` (Android 11 and 9: `bstSendVibrationToHost`, "Sending
+  vibrate host call, Package : ... duration: ..."; sources in `work/re_backlog/svc_R`) calls it at
+  the start of every one-shot or waveform step with that step's duration (`vibrate()`, i.e. from
+  `Vibrator.vibrate()` in apps and games, also touch feedback when enabled). `cancel()` does not
+  call the host (neither in HD-Player), so a cancelled long vibration runs out.
+
+**What OpenStacks does.** QEMU forwards hcall 30 (`bst_hcall_forwarded`) as an `H 30 <base64>` line
+(the package name stays on the token-protected controls channel and is not logged). The player
+(`Player._on_vibrate`) parses the duration (`guestlink.vibrate_ms`), checks
+`bst.enable_gamepad_vibration` in the props file the guest was started with
+(`guestlink.props_flag`, default on; re-read at most every 5 s) and the instance's gamepad setting
+not being "off", then `engine.vibrate(ms)` -> `Gamepads.rumble(ms)`: `SDL_GameControllerRumble` on
+every open pad, both motors 0xFFFF, capped at 5 s (`RUMBLE_MAX_MS`; a 0 ms call stops it). Only the
+tab that owns the pads rumbles (the one in front), as the pads only feed that tab's guest; hot-
+plugged pads work like any other input. Not done: intensity (Android amplitude is ignored, as in
+HD-Player), per-pad choice, a settings switch (the prop decides; it is always 1 unless the
+user's own `bluestacks.conf` says otherwise).
+
+**EV_FF on the guest device (confirmed not possible).** The guest controller is `bstinput`'s evdev
+device made by the guest kernel module; its capability set is fixed by that module (no `EV_FF`,
+`FF_*` bits, no `ff_effects_max`, nothing handles `EVIOCSFF`/`EVIOCRMFF` upload ioctls), so an
+Android app using the input framework's force feedback (`InputDevice.getVibrator()`) finds no
+vibrator. Changing it needs a rebuilt `bstinput.ko` for each of the four kernels (`modversions`
+checked, BlueStacks' exact config unknown: 10ab, USB paragraph) and, even then, QEMU would need
+a back channel for the effect play events. The Vibrator route covers what BlueStacks itself
+supports.
+
+**Which images.** Android 11 and Android 9 have the hook in `VibratorService` and were seen
+calling the host live (`hcal 30 (OnVibrate) answered 0, forwarded`). Android 13's
+`VibratorManagerService` has no BlueStacks code and no vibrator HAL (`cmd vibrator_manager list`:
+"No vibrator found", every request `ignored_unsupported`), so Android 13 apps never rumble pads
+(the Android 13 framework sources have no hcall 30 caller either, `hcalls_spec.md`). Android 7: not
+checked (no shell command to vibrate, the service is odex-only).
+
+**Test.** SDL's virtual joystick is created with `SDL_JoystickAttachVirtualEx` now (SDL 2.0.16+),
+whose rumble callback records `(low, high)` per request; the test hook (`vpad_test.py`) adds
+`rumbles` / `rumbles clear`. SDL starts a rumble with `(0xFFFF, 0xFFFF)` and sends `(0, 0)` when
+the duration is over or it is cancelled. Selftest `check_gamepad_rumble`: payload parser
+(malformed, truncated, > 2^31), the props switch, a 150 ms rumble gives `(65535, 65535)` and after
+350 ms `(0, 0)`, `rumble(0)` stops at once, 10^9 ms is capped. Live (the real app, `OST_VIRTUAL_PAD`,
+Android 11, muted): `cmd vibrator vibrate 700 com.android.shell` ->
+`rumbles` = `65535,65535`, 1.2 s later `65535,65535 0,0` (`a11_vibrate_rumble.txt`); Pie64 forwarded
+hcall 30 as well (`pie_vibrate.txt`); a vibration from a guest whose tab does not own the pad
+produced no rumble. (A `cmd vibrator` call needs a real package as description on Android 11: the
+description becomes the op package, and a made-up one is an AppOps error.)
+
+**Not verified.** A physical pad (SDL maps XInput / DualShock / DualSense / Switch Pro rumble
+itself; Linux needs the pad's force-feedback evdev node writable, Bluetooth DualSense rumble
+depends on SDL's HIDAPI driver): needs the owner's hardware. Rumble from a real game (touch
+feedback aside, none was run). The Pie64 tab did not take part in the ownership check (no pane
+with controls was found for it in the harness), so Pie's rumble was verified only up to
+the forwarded line.
+
+### 10ai.3 bstaudio has an interrupt line to itself (the "Unknown cmd = 0" spam is gone)
+
+**The problem.** bstaudio's guest ISR (`bstaudio.ko`) prints `bstaudio_isr Unknown cmd = 0` for
+every interrupt on its line that is not its own (10m/10n): about 920 lines in 2 minutes on Android 13
+(`a13_irq_before.txt`; the kernel cmdline's `loglevel=3` only hides them from the console).
+
+**What the earlier fix got wrong.** Phase 76 pinned bstaudio to slot 0x0c and bstpgaipc to slot 5
+on the theory "slot 12 -> IRQ 11, slot 5 -> IRQ 10". The guests show otherwise: on Android 13 and
+Pie64 bstaudio sat on IRQ 10 with virtio-net and vboxguest, and IRQ 11 held bstvmsg, bstpgaipc and
+bstcamera (`/proc/interrupts`, `/sys/bus/pci/devices/*/irq`). The facts:
+* QEMU's i440FX wires INTx to PIRQ link `(slot - 1 + pin) & 3` (pin A = 0): `pci_slot_get_pirq`
+  has the `- 1`.
+* There are only two IRQ numbers for PCI devices on these guests (10 and 11, the ACPI PCI link
+  driver's choices; 5 is never taken), so four links share two lines. SeaBIOS had programmed the
+  PIIX3 routing registers (config 0x60..0x63) to `0b 0a 0b 0a`, links A, B, C, D = 11, 10, 11, 10;
+  the old layout (slots 2, 3, 5, 6, 0x0c, 0x0d) therefore gave IRQ 10 to links B (virtio-net,
+  vmmdev) and D (bstaudio), IRQ 11 to C (bstvmsg) and A (bstpgaipc, camera).
+* But the kernel's ACPI link driver gives IRQs to the links in use, and which link gets which IRQ
+  changes with the device set: a first try (bstaudio alone on D, bstvmsg on C, the rest on A) put
+  C and D on the same IRQ 11 (`bstvmsg, bstaudio`). So the only robust thing to control is which
+  devices share a *link*: with two links in use there are two IRQs.
+
+**The fix** (`qemu_engine.py`, constants `SLOT_*`): bstaudio keeps slot 0x0c (link D) and no other
+INTx device is on link D or any link but A: bstpgaipc 5, bstvmsg 9, camera 0x0d, virtio-net 0x11,
+vmmdev 0x15 (slot - 1 = 0 mod 4), hvmem 4 (no INTx). virtio-net is now `-netdev user,...` +
+`-device virtio-net-pci,...,addr=0x11` instead of `-nic` (which cannot take `addr`); same MAC and
+`hostfwd`. Every device is pinned: an unpinned one takes the first free slot, 2 (link B), which
+would be a third link (it was what bstvmsg got once virtio-net moved away). The guest drivers do
+not care about their slot. Selftest `check_irq_slots`: every device pinned, no duplicate slot, one
+link for all but bstaudio, none for bstaudio.
+
+**Results** (muted instances, `work/evidence/backlog-c2/<image>_irq_after.txt`, run by
+`irq_check.sh`):
+
+| image | kernel | bstaudio IRQ | shared with | `Unknown cmd` lines | gateway/8.8.8.8 ping | playback |
+|---|---|---|---|---|---|---|
+| Android 13 | 5.15.119 | 11 | nothing | 0 (920 before) | 0% loss, 15 ms | 275 writes, IRQ 11: 0 -> 271 |
+| Pie64 (9) | 4.19.195 | 11 | nothing | 0 | 0% loss | 134 writes, IRQ 11: 0 -> 129 |
+| Android 11 | 4.19.195 | 11 | nothing | 0 | 0% loss | 156 writes, IRQ 11: 0 -> 152 |
+| Android 7 | 4.9.95 | 11 | nothing | 0 | 0% loss | 133 writes, IRQ 11: 0 -> 129 |
+
+IRQ 10 carries bstvmsg, bstpgaipc, bstcamera and vboxguest on all four. virtio-net is on
+MSI-X (`virtio0-config/input/output`, IRQs 24-26) on all four now; before, Android 13 and Pie
+used its INTx on IRQ 10 (reason not looked into: probably the kernel only enables MSI-X for the
+device when it is not sharing a link it owns; it works the same).
+
+Playback was checked without any sound: `app_process` runs a 20-line `AudioTrack` probe
+(`work/play.dex`, stream music, 44.1 kHz stereo) that writes 3 s of digital silence; AudioFlinger's
+`Total writes` / `Frames written` and bstaudio's own IRQ counter move (the new private line
+counts exactly its period interrupts). The instances were muted too. Nougat needs a `--min-api 24`
+dex (the 28 one aborts the runtime). No sound was played on the host.
+
+**Not verified.** The 32-bit Nougat image (Nougat32, `bar2-64=off`), which was not booted (Android 7
+here is the 64-bit one); gfxstream-heavy games for the interrupt load on IRQ 10 (it carries the
+graphics interrupts together with vboxguest and the camera, all well-behaved sharers as in the
+camera tests of 10ad); user configs with their own device lists (the slots are pinned per device
+name, a custom order changes nothing); instances started by an older front-end keep their old slots
+until restarted.
+
+### 10ai.4 AppImage: QEMU runs from a copy outside the mount
+
+**The gap.** 10ad's AppRun wait kept the AppImage mounted while a QEMU from it ran, which covers a
+front-end crash, closing the app and a terminal's Ctrl+C, but not the runtime's own FUSE process
+being killed or the session's processes being ended at logout: the mount goes, and QEMU dies with
+SIGBUS on the first code page it had not touched.
+
+**What it does now** (`frontend/openstacks/qemucopy.py`; Linux, packaged build only): the first time
+the front-end needs QEMU's path (`GlobalSettings.resolved_qemu_path()`, so the engine, the checks
+and the selftests all get it), the bundled `qemu/` folder (executable, `lib/`, `pc-bios/`, the open
+renderer: 44 MB) is copied to `~/.cache/OpenStacks/qemu-<version>-<build id>/`
+(`$XDG_CACHE_HOME`; `OPENSTACKS_CACHE`, or `OPENSTACKS_HOME/cache` when that is set, move it;
+`OPENSTACKS_NO_QEMU_COPY=1` turns the whole thing off) and QEMU is started from there. Details:
+* **Build id and manifest.** `packaging/assemble.py` writes `qemu/MANIFEST` (sha256, size, exec bit,
+  path of the 115 files); the build id is the first 12 hex digits of its hash, so two builds with the
+  same `__version__` (local and CI builds) never share a folder.
+* **Atomic.** Copied into `.qemu-<name>.tmp-<pid>-<random>` next to the final folder, every source
+  file hashed while it is read (a bundle that does not match its manifest is refused, nothing is
+  left behind), the finished copy verified again, `.complete` written, then `rename()`d. Two
+  front-ends racing both end with the same folder (the loser discards its copy).
+* **Integrity.** An existing copy is verified (file list, sizes, exec bits, every sha256) the first
+  time a process uses it (about 0.3 s), and thrown away and re-made when anything differs or is
+  missing. The cache folder is `0700`; files are `0644`/`0755`.
+* **Old versions go.** After a successful `ensure()` every other `qemu-*` folder is removed unless
+  a process executes from it (`/proc/*/exe`) or it was used in the last 10 minutes (`.complete`'s
+  mtime, touched by `ensure()`), and so are dead copiers' temporary folders. A QEMU running from an
+  old copy keeps it (an updated front-end can adopt it, as before).
+* **Failure.** No room (needs 2x + 64 MiB), a read-only cache, a corrupt bundle, a copy that does not
+  start (`qemu --version` is run once per process: a `noexec` home or an SELinux denial): `ensure()` returns the
+  bundled path and says why (`qemucopy.last_note`); QEMU then runs from the mount as before.
+* The smoke test (`run_player.py --smoke`, which CI runs on the AppImage's AppDir) fails unless the
+  copy was made.
+
+**AppRun's wait stays**, unchanged in behaviour: it only waits for a QEMU whose executable is on
+the mount, so with the copy it finds none and exits at once; without a copy (the fallback above) it
+is still what keeps such a QEMU alive. Removing it would leave the fallback exposed to the old bug
+for no gain.
+
+**Checked** (WSL `OpenStacksDev`, AppImage `0.4.1-c2.test` built by `packaging/build_linux.sh` with
+the cache, the FUSE mount from `--appimage-mount`; `appimage_test.txt`, `frozen_resolve.txt`):
+* The AppImage's `--smoke` copies on the first run (whole run 1.0 s) and reuses the copy on the
+  second (verified, not copied); the cache holds `qemu-0.4.1-3d244c5909b9/` with `MANIFEST` and
+  `.complete`, 0700 parent.
+* Control: a QEMU started from the mount (`-S`, QMP socket, `-device bstaudio`), then the runtime
+  and its FUSE child SIGKILLed (mounts left: 0): the next QMP commands (`qom-list-types`,
+  `query-qmp-schema`, `device-list-properties`...) end in `Bus error (core dumped)`. The same
+  QEMU from the cache copy, killed-mount at the same moment, answers all ten commands and stays alive.
+* AppRun with a QEMU from the copy running: the front-end's exit returns in 0.38 s, no "waiting"
+  line. With a QEMU from the mount (started from `--appimage-mount`): "waiting for 1 running
+  instance(s) started from this AppImage", it exits when that QEMU does.
+* A 2-day-old extra copy is removed on the next run; the in-place source frozen-emulation
+  (`sys.frozen`, the AppDir's executable) resolves QEMU to the cache path, sees the five OpenStacks
+  devices through it (`-device help`), `checks.run()` has no problems, the opt-out env works.
+* Selftest `check_qemucopy` (synthetic bundle, Windows and Linux): copy with exec bit, reuse, a
+  damaged copy and a missing file re-made, a bundle file that no longer matches its manifest ->
+  bundle used and nothing left in the cache, old copy and dead temporary folder removed, a recent
+  copy kept, a copy a process runs from kept (Linux), two racing threads, `..` in the manifest refused.
+
+**Not verified.** The Fedora laptop (not available): its real logout / `kill` of the runtime and the
+SELinux labels of `~/.cache` and `noexec` homes: the `--version` start check falls back to the bundle
+for them, but it was only exercised for the working case. A full instance start from the AppImage (no display and no assets in WSL): the engine
+code path was exercised through `resolved_qemu_path` and `-device help`, not a boot.
+
+### 10ai.5 Review round (READLINK confinement, copy and rumble details)
+
+Two independent reviews of `backlog-c2`. The READLINK findings were security bugs; PoCs of the
+reviewers (`rl_poc.c` A-D, `rl_poc2.c`) are now cases of `shfl_host_test` (Windows 144 checks,
+Linux with ASan 139).
+
+**READLINK rewritten (supersedes the "final target counts" model of 10ai.1).**
+* *H1, existence oracle.* The old code opened the link's target with the OS following it, so a
+  missing outside target gave FILE_NOT_FOUND and an existing one ACCESS_DENIED: the guest could
+  rename a planted relative link deeper or shallower and learn what exists next to the share
+  (also visible as timing for slow outside lookups). Now every refusal of a target (outside,
+  missing, dangling, loop, device, too deep, absolute on Linux) is VERR_ACCESS_DENIED. The status
+  of the guest's own entry (`/nosuch` -> not found, a regular file -> invalid parameter) is unchanged: it is about
+  the share. `shfl_host_test` asserts eight different refusal causes give one code, and moves a
+  planted link one level (PoC A).
+* *M1, side effects.* Following made QEMU connect to `\\.\pipe\x` (PoC B: the pipe server saw a
+  client, impersonation possible), would contact `\\server\share` (NTLM) and could hang on
+  autofs / stale NFS. Now nothing outside the share is ever opened:
+  * **Linux**: `openat2(root fd, "<guest path>", O_PATH, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
+    from the fd the parent walk started from. The kernel refuses (EXDEV) at the first step that
+    would leave the root. No `openat2` (kernel < 5.6) or blocked by a sandbox: READLINK answers
+    NOT_SUPPORTED, there is no following fallback. **Absolute links are refused, also those that
+    point into the share** (RESOLVE_BENEATH rejects them); relative links, `..` that stays inside
+    and chains (the kernel's own 40-link limit) work.
+  * **Windows**: the OS does not follow the link at all. The target text is read from the link
+    (`FSCTL_GET_REPARSE_POINT` on a handle opened with FILE_OPEN_REPARSE_POINT; symlink and
+    junction formats). An absolute target must be `\??\X:\...` (or a Volume{guid} path) and lie
+    textually under the root's final path (case-insensitive, `/` and `\` normalised); UNC,
+    `\\.\`, pipes, devices, `C:x`, `\x` (drive-relative) and everything else are refused unopened.
+    The target is then walked hop by hop from the verified root handle with the same non-following
+    relative open as every other call (`..` pops the walk and never leaves the root, a link on the
+    way is expanded in place, an absolute one restarts at the root, at most 40 links, each name
+    checked with `shfl_win_name_ok`). A chain that leaves the share textually and comes back is
+    refused (before, the final target counted).
+* *M2.* On Linux the parent the walk ended in was compared with nothing: an ancestor renamed during the
+  call gave answers like `../../../t` (PoC rl_poc2, 3 of 12 tries) that climb past the guest's mount
+  point. The parent's path relative to the root (from `/proc/self/fd`) must now equal the guest's own
+  components, else the call is refused (3 s race test: 260 000 calls, 0 wrong answers on Linux, 24 000 on
+  Windows, where the base is the guest's own component list by construction).
+* *L1.* The share root is no longer opened a second time by name (PoC C swapped it for a link to `/`):
+  the walk's own root fd is used for the lookup and the path comparison (test: 480 000 calls, 0
+  answers for outside links).
+* *L2.* A client that never sent SET_UTF8 gets NOT_SUPPORTED (the reply is UTF-8; vboxsf always sends
+  it first).
+* *L3.* The refusal-code and PoC tests above. `shfl_probe` against a live Pie64: outside link (exists and
+  missing), pipe, UNC and `\\.\NUL` links all `rc=-38`, in-share answers as before (`review_pie_probe_links_probe.txt`;
+  `ls -l`, `cat` through a chain, `ls` through `in_dirlink` and `readlink -f` in the guest still work).
+
+**Rumble, IRQ and copy details.**
+* The copy's `_in_use` compares the resolved path (a symlinked `~/.cache` missed running copies);
+  `ensure()` refreshes `.complete` on every call, not only when it copies, so another version's
+  cleanup does not take a long-running front-end's copy for an unused one (the 10-minute grace still
+  applies to a copy nobody has asked for); a copy that fails verification while a process executes from
+  it is left alone and the bundle is used; leftover `.broken-*` folders are removed like `.tmp-*`
+  ones; the cache folder must not be a symlink and must belong to the user, else the bundle is used.
+* The first copy no longer runs on the GUI thread: `resolved_qemu_path(block=False)` (preflight,
+  settings dialog) starts it in a thread and answers with the bundled path meanwhile; the launch
+  (a worker thread) waits for it.
+* The network argv comment now points at the `SLOT_*` comment; `check_irq_slots` skips on a QEMU
+  without the bst devices.
+* Rumble: stopped when the tab loses the pads (`_sync_owner`) and in `Engine.stop()`; both
+  `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are required (as HD-Player); the
+  `_on_vibrate` docstring no longer claims SDL rate-limits (each call restarts the rumble, none queue); the selftest tests the 5 s cap
+  through `Gamepads.clamp_ms` and that a long request is still running after 0.35 s, and fails (not
+  raises) when no stop was recorded.
+* `check_qemucopy` restores `OPENSTACKS_CACHE`, tests the rename-collision branch (the winner's copy is used,
+  ours discarded; simulated by completing the final folder from inside the copy), `block=False`,
+  the `.complete` refresh and (Linux) a symlinked cache folder.
+
+## 10aj. Backlog batch E (5.22 builds, hotfix data refresh, update notice, host CPU, bst.version)
+
+### 10aj.1 BlueStacks 5.22.296: build, key, images, a touch protocol change
+
+- Finding the current build without installing anything: `GET https://cloud.bluestacks.com/api/
+  getdownloadnow?platform=win&win_version=&mac_version=&client_uuid=&app_pkg=&platform_cloud=`
+  (the download page's own call, no ids) answers 302 to
+  `https://ak-build.bluestacks.com/public/app-player/windows/nxt/5.22.296.1002/3de000da711e8c12d50d59d87dce73a8/
+  BlueStacksMicroInstaller_5.22.296.1002_native.exe` (a 955 KB web stub). The offline installer sits
+  next to it: `.../FullInstaller/x64/BlueStacksFullInstaller_5.22.296.1002_amd64_native.exe`
+  (2,255,187,104 B, HEAD 200). The guid in that path IS the image-download key.
+- Taken apart with 7-Zip only (nothing run): `7z x -t7z` on the full installer (a PE with a 7z behind
+  the stub) gives `BlueStacks-Installer_*.exe` (itself a 7z: `PF.zip` = program files,
+  `PD.zip`, `CommonInstallUtils.zip`, `oem.cfg`), `BSX-Setup_10.42.296.1001.exe` (BlueStacks X) and
+  three images: Nougat32, Pie64, Tiramisu64 (their md5 = the CDN files' `x-amz-meta-md5`).
+  `PF.zip/HD-MultiInstanceManager.exe`: the only 32-hex string is `3de000da...e73a8` (same as the URL
+  guid) and the only version string 5.22.296.1002. Config.txt of the installer: `-installBSX`.
+- Added to `images.CLIENT_BUILDS` (5.22.296.1002): per CDN (HEAD, md5 header, all five from
+  cdn3.bluestacks.com/downloads/windows/nxt/5.22.296.1002/<key>/Android/<Image>/<Image>.exe):
+
+  | image | bytes | md5 |
+  |---|---|---|
+  | Nougat32 | 549,072,585 | 1144825588b5a7ae616faac858f343ab |
+  | Nougat64 | 760,638,294 | ddb2ed134951d4806d9fa7f367e614c4 |
+  | Pie64 | 656,298,204 | 39175a649de129a38446569fef93ccd7 |
+  | Rvc64 | 690,103,628 | 3cce46d13a336eacedf1377a68c6da5b |
+  | Tiramisu64 | 744,978,289 | 96902e26afe60795ced96d5b5c9c0762 |
+
+  Tiramisu32 / Hirsute64 are 404. 5.22.290.1031 is still served (Tiramisu64 815,153,759 B).
+  The default build stays 5.21.550.1031 (opt-in `--build 5.22.296.1002`); Tiramisu64 exists only in
+  5.22 builds, so by the existing rule it now comes from the newest one, 296 (existing Android13
+  instances keep the 290 image they have).
+- Renderer: `libOpenglRender.dll` and `HD-Opengl-Native.dll` of 5.22.296 differ from the installed
+  5.21.550 ones (sha256 8e4d55f3... vs af2c643c..., 2ecbb056... vs febd8847...). Instances with
+  `renderer=bluestacks` use the installed DLL, so a 5.22 image would run against the older DLL there
+  (untested; gfxstream, the default, is unaffected).
+- Test (throwaway `OPENSTACKS_HOME=work/bs522/home`, instances T522 Tiramisu64 / P522 Pie64, own
+  assets and ports 5610/5611, the user's instances untouched): both images download (md5 ok),
+  patch and boot to the home screen in 47 s / 50 s (`ro.build.version.release` 13 / 9, kernels 5.15.119+ and
+  4.19.195, both built 2026-11-25), 1600x900@240, `bstaudio` card with playback and capture PCMs,
+  BlueStacks Virtual Touch present, screenshots non-black. `bst.version` still reads 5.21.550.1031
+  (what we report, 10aj.5). Evidence: `work/evidence/backlog-d/item1_*`.
+- **Found by the test: 5.22 Pie64's bstinput takes only the multi-touch frame.** Touch on the new Pie64
+  did nothing (`bstinput: Cannot handle input event type 2` in dmesg): its 4.19 kernel is the first
+  one with `inpMtTouchDispatch`. The choice `touch-mt=on` was keyed to the kernel's major version
+  (>= 5), so 4.19 + type 5 was missed. `images.uses_mt_touch(kernel)` now looks for that symbol in
+  the ramdisk's `bstinput.ko` (present: Tiramisu64 both builds, Pie64 5.22.296; absent: 5.21 Pie64,
+  Rvc64, Nougat32/64). Verified: `getevent` in the guest shows ABS_MT_SLOT/TRACKING_ID/POSITION and
+  BTN_TOUCH DOWN/UP for a tap through the controls channel on both new images, and still on the old
+  Pie64.
+- Cleanup: the test instances, their assets and the downloaded packages were deleted afterwards
+  (see the report for what was kept).
+
+### 10aj.2 Hotfix rule db and lib: refreshed from BlueStacks
+
+- Where the stock rule db comes from (RE of com.bluestacks.home, `hpp_work/home_dex`):
+  `Utils` builds `bst.bluestacks_cloud_url` (default `https://cloud.bluestacks.com`) +
+  `/get_config_file_info`; `ConfigDbFileDownloaderApiServiceGenerator.extractLinks` takes the URL
+  from the answer into the pref `configDbUrl`, and `ConfigDbManagerService` (action
+  `DOWNLOAD_CONFIG_DB`) downloads it to `/data/downloads/.config.db`. Live: **a bare
+  `GET https://cloud.bluestacks.com/get_config_file_info` (no query, no body) answers 302 to
+  `https://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_<unix time>`**; the file is
+  the 2.2 MB JSON `{"packages": [...]}` (5240 packages on 2026-12-04, stamp 1796404528). The same answer
+  with or without `oem/player_version/android_image` parameters. `prodversion_gte` gating is evaluated
+  in the guest against `bst.version` (10aj.5). The `/public/appsettings/profiles/` base string is
+  another consumer (per-profile files), not the rule db.
+- `patches/_hpp.py` (stdlib only; used by the patch and by `openstacks/hotfix.py`) keeps the data:
+  rules = the `hotfix: true` rules of every package (same reduction as the old snapshot; 226 packages,
+  +`com.HoYoverse.Planet` and a changed `teamfighttactics` rule against the old 225). The committed
+  snapshot `patches/assets/hpp_hotfix_rules.json` now carries `source.stamp`; a copy fetched into
+  `deps/hpp/rules.json` is used when its stamp is newer, else the snapshot (offline, off, older, or a
+  suspicious file: fewer than half the snapshot's hotfix packages, or not JSON, is refused).
+  The lib: `get_patch_so_file` per image as before, cached in `deps/hpp/<Image>/`; a lib is only
+  accepted from an https `*.bluestacks.com` URL, a sane version, and an ELF inside the zip (all hardened and
+  hash-pinned in 10aj.6; the first version of this claimed every hop was checked, it was only the first).
+- When: at most once a day per item (rules; lib per image), on instance start
+  (`QemuEngine._refresh_patches` -> `hotfix.refresh_if_due`, blocking, one 20 s deadline per refresh (10aj.6), an hour of
+  back-off after a failure), and always on `prepare_assets.py --repatch` (`refresh=True`). A refresh
+  changes the image's `patch_fingerprint` (the cache's rules stamp and lib sha are part of it), so the
+  existing `ensure_patched` re-patches the ramdisk before QEMU starts. The check for "newer" costs one
+  redirect read; the 2.2 MB db is only downloaded when the stamp moved.
+- What a request contains (written in `_hpp.py`'s docstring too): `get_config_file_info`: nothing (no
+  query, no body, no cookies; header User-Agent `OpenStacks-patch/1.0`); the db download: a plain
+  GET; `get_patch_so_file?oem=nxt&player_version=<build>&android_image=<Image>`: the build and image
+  names only; the zip: a plain GET. BlueStacks' own client sends guid, install_id, machine_id,
+  account id, installed apps...; none of it is needed (spec 2.1) and none is sent.
+- Switch: global setting `online_refresh` (Settings > Online checks, default on) or
+  `OST_HPP_OFFLINE=1`; `prepare_assets.py --offline`. Off = snapshot + whatever is cached.
+- Tiramisu64: `get_patch_so_file` answers empty for client 5.21.550 and **v2.0.229 for 5.22.296**
+  (the Android 13 image never got a hotfix lib; its `deps/hpp` was empty). The refresh can ask again as
+  5.22.296 when the reported build gets nothing (`FALLBACK_PLAYER_VERSIONS`), but only for images installed from
+  a client build >= 5.22.296 (10aj.6): images from 5.22.290 get none, as before. Unverified on an HPP game (needs one
+  installed); the loader only touches apps on the rule list.
+- Pie64's served lib moved on to v2.0.228 (the cache had 226); picked up by the first refresh.
+- `tools/hotfix_refresh.py --dry-run` fetches and prints the diff without touching anything
+  (`work/evidence/backlog-d/item2_dry_run.txt`: 226 hotfix packages of 5240, +0 -0 changed 0 against the new
+  snapshot; against the old committed one +1 -0 ~1; libs: Pie64 v2.0.228, Rvc64 v2.0.185, Nougat32/64
+  v2.0.140, Tiramisu64 v2.0.229). `--update` forces a refresh, `--write-snapshot` rewrites the committed file.
+- Verified: selftest `hotfix rule/lib refresh` (fake answers: reduction, newer wins, older ignored, daily gate,
+  same stamp = no download, truncated refused, off switch, lib parse/fallback/foreign host); live: a
+  snapshot made older (stamp 2023, minus Standoff 2) is replaced by the fetched 226 packages
+  (`item2_live_newer_than_snapshot.txt`); `--repatch Tiramisu64` in the test home fetched v2.0.229; starting
+  the source Pie64 re-patched it automatically after the patch files changed (`image patches updated`).
+
+### 10aj.3 Update notice
+
+- `openstacks/updatecheck.py`: asks `https://api.github.com/repos/lasatre/OpenStacks/releases/latest` (public, no
+  token; drafts and pre-releases are not returned/ignored) at most once a day and shows the manager's
+  notice bar ("OpenStacks vX is available - release page", link to the release's `html_url`, Dismiss
+  remembers that tag) when its tag is numerically newer than `__version__`. Tags that are not plain dotted numbers
+  (`v0.5.0-rc1`) are never offered; the link must be under `https://github.com/lasatre/OpenStacks/`.
+  Never downloads or installs anything.
+- Request: one GET, `User-Agent: OpenStacks-update-check/<version>`, `Accept: application/vnd.github+json`;
+  no ids. 6 s timeout, on a daemon thread 2.5 s after the manager opens. State: `update_check.json` next to
+  `instances.conf` (last ok / last try / last answer / dismissed tag; gitignored). One request per day, one per
+  hour after a failure; offline, 403/429 rate limit, 404, bad JSON are all silent.
+- Setting: global `update_check` (Settings > Online checks, default on); off = no request at all, no state file.
+- Verified: selftest `update check (fake GitHub answer)` (version compare, once a day, silent failures, retry hour,
+  dismiss, setting off, draft/prerelease/foreign link/403/garbage); an offscreen manager showed the bar for a fake
+  release and hid it on Dismiss (`item3_manager_notice.txt`); live call returned v0.4.1 = ours, so no notice
+  (`item3_live_check.txt`). Not checked: the notice bar's look on a real desktop.
+
+### 10aj.4 `-cpu host` on WHPX: works, now a per-instance option
+
+- Test (Ryzen 7 7800X3D, Zen 4; WHPX; QEMU with the CPUID 0xD fix of 10p), `-cpu host,+invtsc,vmware-cpuid-freq=on` (set with
+  `OST_CPU`; the same extras as the compatible model so the clock stays the TSC):
+  - **Pie64** (Android 9, kernel 4.19, 4 vCPUs) and **Android13** (Tiramisu64, 5.15, 10 vCPUs, 8 GB), the dev box's own instances.
+  - Boot to the home screen as usual; `/proc/cpuinfo` lists avx, avx2, **avx512f/dq/cd/bw/vl/ifma/vbmi/vbmi2/vnni/bitalg/vpopcntdq
+    (+bf16 on 5.15)**, vaes, vpclmulqdq, gfni, sha_ni, fma, bmi1/2, adx, rdseed. Kernel: `Enabled xstate features 0xe7, context
+    size is 2432 bytes, using 'compacted' format` (XCR0 0xe7 = x87|SSE|AVX|opmask|ZMM_Hi256|Hi16_ZMM; the 10p fix is what makes
+    the size right), clocksource `tsc`.
+  - A static workload (`work/bs522/cpu/avx.c`: AVX2 FMA + AVX-512 integer loops, one thread per vCPU, it queries CPUID and XCR0
+    first): 240 s on both guests, 5.15 M rounds (4 threads) and 10.5 M rounds (10 threads), no dmesg oops/GP/lockup lines, no
+    crash-buffer FATAL/SIGILL/SIGSEGV, system_server alive, load average 3.7 / 9.1 at the end. After it, Android13 launched
+    Free Fire MAX, Roblox and Stardew Valley (houdini ARM translation, the user's installed apps): all three processes alive 20 s
+    later, nothing in the crash log. Evidence: `work/evidence/backlog-d/item4_*`.
+- Implemented: `Instance.cpu_model` = `compatible` (default, exactly the old `QEMU_CPU`) | `host` (`HOST_CPU`); manager Edit
+  dialog "CPU model"; `OST_CPU` still overrides both. Takes effect at the next start. The default is unchanged.
+- Not covered: Intel hosts (AVX-512 there is a different feature set), other AMD parts, KVM on Linux, a long game session.
+  The compatible model's feature set is the same on every PC; `host` is per machine, so a data disk moved to another PC keeps
+  working but apps may have cached their CPU feature detection (e.g. which native lib variant they picked).
+
+### 10aj.5 Reported BlueStacks version (bst.version): per-instance option, default unchanged
+
+- What the rules are (`work/evidence/backlog-d/item5_rules_gated_522.txt`; fetched config db of 2026-12-04, 5240 packages):
+  62 rules (54 packages) are gated above 5.21.550.1031 and can match a real client (8 more carry the placeholder gate 16.0.0.0,
+  never true): gates 5.21.600-5.21.730 (18 rules) and 5.22.0-5.22.265 (the rest). What they set: **Vulkan** (`vulkan` 19 rules,
+  `VkHostInfo`, `vk_device_ext_ignore`: Sky, Infinity Nikki, Pokemon TCG Pocket, YouTube/Chrome on Android 13, ...), GPU
+  identity and quirks (`Gl_renderer` Adreno/Mali, `GLHostInfo`, `GLVBOCacheDisable`, `GLPB`, `GLUBPerf`, `gl_extensions*`,
+  `AngleDisabled`), **hotfix** (10 rules: Sky, Pokemon TCG Pocket, `com.lang.lang` on tiramisu64, Standoff 2 on Nougat32,
+  Raid Legends on Nougat32, an affiliate test app), host integration (`mouseAction`, `enableNativeGamePad`, `mouseCursorStyle`,
+  `desktop_mode`), per-game setting rewrites (`gameSettingDefault`, `DefaultProfile`, `cpu_core_freq`, `vms` memory size),
+  window class (`small`/`full`), `camera*`, `hpp`/`oh`/`arch`/`XperfMode`.
+  Factory `dataFS/downloads/config.db` of the images (read from Root.vhd with 7-Zip): 5.21 Pie64 4453 packages / 59 hotfix, 10 rules
+  gated above 5.21.550 (highest gate 5.22.0.0); 5.22.296 Tiramisu64 5236 / 225, 62 rules (highest 5.22.265.1002), the same
+  content as the fetched db apart from a few packages (`item5_factory_config_db.txt`). OpenStacks' own `.config_user.db` carries
+  the hotfix subset of the fetched db (10aj.2), gates included.
+- How the guest evaluates it: `BstFilterAppsService$Rule.isValidForCurrentBuild` compares `bst.version` with `prodversion_gte`
+  component by component (a reported 5.22.296.1002 satisfies every gate up to 5.22.296.x), plus oems / countries /
+  `android_images` (lower-cased, so `tiramisu64` matches) / hypervisor. Unknown modifier keys are ignored by the service.
+- Everything else that reads `bst.version` (decompiled guest services, `hpp_work/guest/decomp`): `BstCommandProcessor` (`prod_ver`
+  in its cloud calls), `BstUtilsService` (`player_version` in the session-token call). The hotfix lib selection is not one:
+  `patches/_hpp.py` asks `get_patch_so_file` with its own constant (10aj.2, answered per image), and the image download has its
+  own build table (10aj.1). The host side (`bstprops._version()`) reads the installed BlueStacks' registry version, so a PC with
+  5.22 installed already reports that; without one the default is 5.21.550.1031. No Play/GMS code keys off it in the services
+  we decompiled (the apps that did, home/nowgg/piggy, are stripped or inert here).
+- Implemented: `Instance.bst_version` ("" = default; `5.22.296.1002` in the Edit dialog's "Reported version"), written as the
+  `bst.version` override of that instance's props file; takes effect at the next start. Verified on a 5.22.296 Tiramisu64 test
+  instance: `getprop bst.version` = 5.22.296.1002 and `service call bstfilterapps 84` (isHotFixApp) for `com.lang.lang` (only a
+  `>= 5.22.0.0` + tiramisu64 hotfix rule) flips false -> true; Brawl Stars and Standoff 2 (older, ungated rules) stay true, an
+  unlisted package stays false (`item5_hotfix_default.txt`, `item5_hotfix_522.txt`).
+- **Why it is not the default**: the 5.22 rules switch on Vulkan for ~19 packages plus Vulkan host settings (`VkHostInfo`) that this
+  emulator cannot honour (no Vulkan transport for the guest): a GLES-capable game would be told to use Vulkan and fail. They also
+  switch on mouse-action / native-gamepad modes and per-game setting rewrites that were never exercised, and 5.22 rules may
+  assume 5.22 guest services. The gain is small: `com.lang.lang` (Tiramisu64) and Raid Legends (Nougat32) are the only hotfix
+  packages with nothing older to match. Use the option per instance for a game that needs one of the newer rules.
+- Unverified: a 5.21 image with a reported 5.22 version (booted only the other way round; unknown keys are ignored by
+  construction), any game's behaviour under 5.22 rules, whether libhpp v2.0.229 (Tiramisu64) expects `bst.version` >= 5.22.
+
+### 10aj.6 Review fixes for the hotfix refresh (hash pin, redirects, builds, settings)
+
+- **Every hop is checked (the 10aj.2 text overstated this).** `_hpp._get` installs `SafeRedirect`: a redirect to anything but
+  https on `*.bluestacks.com` raises (urllib followed any scheme/host before); the first URL, the config db location
+  (`config_db_location` now requires https there too) and the lib's CDN URL go through `host_ok`. The update check does
+  the same for `api.github.com` / `github.com`. Unit tests: http, other host, look-alike hosts (`bluestacks.com.evil`,
+  `evilbluestacks.com`), ftp/file.
+- **libhpp is hash-pinned.** `patches/assets/hpp_known_libs.json` lists the sha256 per image and version seen on 2026-12-04
+  (Nougat32/64 v2.0.140, Pie64 v2.0.226 + v2.0.228, Rvc64 v2.0.185 = the hash in hotfix_hpp_spec 2.1, Tiramisu64 v2.0.229). A fetched
+  lib is saved to the cache only when its hash is listed; otherwise the note "BlueStacks now serves lib vX (sha256 ...), not on the
+  known list; NOT shipped" goes to the launch warnings and the cached one stays. Ways in: `prepare_assets.py --repatch X
+  --accept-new-hpp-lib`, `tools/hotfix_refresh.py --update` (explicit; prints the sha256 to add to the list), or the global
+  setting `follow_lib_updates` ("Also take new hotfix library versions", Settings > Online checks, default off). Also checked
+  before saving: one member named `libhpp32|64.so` (matching the image), zip total <= 16 MB uncompressed, ELF class/machine
+  (Nougat32: 32-bit x86; others x86-64), the download itself over the cap is an error (no silent cut), files are written to a temp
+  name and renamed. Evidence: `work/evidence/backlog-d/fix_pinning_simulation.txt` (a hypothetical v2.0.300 is kept out, then
+  taken with the accept flag), `fix_dry_run_live.txt` (all five served libs are on the list).
+- **The 5.22 fallback is per image build.** The lib that only 5.22 clients are served is used only for images whose manifest
+  `client_build` is >= 5.22.296 (`images.manifest_build`, passed to the patch as `OST_HPP_CLIENT_BUILD`), or `OST_HPP_FALLBACK=1`;
+  `lib_cached(image, build)` refuses a fallback-fetched cache entry for older images and the state token includes the build, so
+  the dev Android13 (installed from 5.22.290) was re-patched back to no lib on its next start: ramdisk without
+  `boot/ost/hpp`, no hook script, `isHotFixApp` false (`fix_m3_android13_*`). The v2.0.229 file my earlier run had copied
+  into that instance's `/data/downloads/.hpp` stays on the data disk (the boot script only adds); I removed it with a guest-side
+  `rm` over adb. An image downloaded from 5.22.296 (new Tiramisu64 instances) gets the lib.
+- **Settings reach every path.** `hotfix.configure(global_settings)` runs when the manager and the player window open, after the
+  Settings dialog is saved, at each launch, and in `prepare_assets.py` (the saved settings; `--offline` forces off). The selftest runs
+  `apply_patches` against a probe patch and checks the env the patch sees for online_refresh off/on, follow, accept and the build.
+- **Smaller fixes.** One re-patch per image at a time (`.repatch.lock`, stale after 15 min); `initramfs.bin` replaced by a rename;
+  the patch fingerprint hashes the rules that would be shipped (not the db stamp: a newer db with the same hotfix rules does
+  not re-patch) and the lib's sha; cache writes and the state file never raise (an unwritable cache dir is a failed refresh, not a
+  failed re-patch); db stamps more than a day in the future are refused; one `Deadline` of 20 s per refresh (rules, or one image's lib)
+  replaces per-socket timeouts, with chunked reads that check it, and the manager's status bar shows "Checking BlueStacks'
+  app-compatibility data..." plus the result (`QemuEngine.status`); `uses_mt_touch` reads the ramdisk's `bstinput.ko` as an ELF through
+  the cpio and falls back to the kernel-version rule when there is none; the `PLAYER_VERSION` comment no longer claims it
+  is the reported bst.version (10aj.5 made that per instance).
+
+## 10ak. Backlog batch F (review of 10aj.6, laptop test: Linux/KVM, Fedora 45 KDE Wayland)
+
+Evidence under `work/evidence/laptop-fixes/` (local, gitignored); the laptop's own under `work/evidence/laptop-test/`.
+
+### 10ak.1 Hotfix lib: the pin is checked where it ships
+
+Review of d69448b found the hash pin was only enforced when a lib was downloaded: a cached `lib.so` shipped unchecked
+(libs cached before the pinning commit, or accepted while "follow" was on and kept after it was turned off), the OST_HPP_*
+environment leaked between runs, and the follow setting did not reach the daily refresh.
+
+- `_hpp.shippable_lib(image, build, accept)` is the only way a lib reaches a ramdisk: `lib.so` is hashed and must equal the
+  sha in `version.txt` (`lib_cached` reports `verified`), AND the sha is on the known list OR `version.txt` carries the
+  `accepted` marker (6th line, written when an unlisted lib was taken) while accepting is on now (`--accept-new-hpp-lib` /
+  follow setting). A cache from before the pin has no marker, so it ships only if listed; `refresh_lib` re-fetches instead
+  of calling it "current".
+- `state_token(image, build, accept)` uses that same test, so turning follow off (or on) changes the patch fingerprint and
+  the ramdisk is re-patched. `images.patch_fingerprint` passes `FOLLOW_LIB_UPDATES` (repatch: also `--accept-new-hpp-lib`).
+- `refresh_lib` no longer reads `OST_HPP_FOLLOW/ACCEPT`; `hotfix.refresh_if_due` passes `accept=images.FOLLOW_LIB_UPDATES` and
+  the build. The patch script (a child of `apply_patches`) still reads the env it was given. `fallback_allowed` no longer
+  falls back to `OST_HPP_CLIENT_BUILD`. `apply_patches` restores every `OST_HPP_*` variable in a `finally`.
+- Network: `_get` re-arms the socket timeout to the time left before each read (`read1`, so one slow-drip read cannot
+  outlive the 20 s deadline) and resolves the host in a helper thread that is abandoned at the deadline (DNS; redirect
+  hops resolve inside urllib and are bounded by the per-read timeout only).
+- `_atomic_write` uses `mkstemp` in the target dir (two writers no longer share `x.tmp`). ELF check also requires
+  little-endian (`EI_DATA`) and `ET_DYN`.
+- Re-patch lock: the lock file holds `pid:random`; release only unlinks a file that still has our token; a stale (>15 min)
+  lock is taken over by renaming it to a unique name (one winner), not unlink+create.
+- Selftest: tampered/unmarked/accepted-then-off libs, env-only accept refused, ELF data/type, lock token and takeover.
+
+### 10ak.2 Export over adb: a name that makes the guest's tar spin
+
+Laptop test (Android 11): a guest folder holding a file named `..\..\pwned.txt` made toybox 0.8.3 `tar -cf -` write one
+512-byte block and then spin at ~100% CPU forever; "Downloading 1 item(s)..." never ended. Reproduced here on Android 11
+(adb 5556): any name that *starts with* `..` (`..x`, `..\z`) does it; `a..b`, `x\..\y`, `a\b` do not. Findings:
+
+- The stall watchdog (10af.11) did end it, but only after TAR_STALL_S = 60 s, and then failed the item. And killing the adb
+  client does not stop the guest's tar: it kept burning a core (`top`: tar 96% after the export was cancelled).
+- Fix: (1) the guest script first runs one `find -H "$R" -name '..*'` pass and answers `OST_NO_TAR` when there is such a
+  name, so the item goes the per-file route at once (`pull_tree` validates every name there as before: the hostile file is
+  skipped, `ok.txt` and `sub/b.txt` arrive; 0.2 s). (2) TAR_STALL_S is 20 s. (3) A stall raises `_TarStalled`; `pull_tree`
+  removes the partial copy and falls back to the per-file route (a stall elsewhere, e.g. a hung disk, gets the same
+  treatment). (4) Whenever the stream ended abnormally, `_kill_guest_tar` kills the guest's `sh -c <script>` and its children
+  (the script starts with `: OSTTAR_<random>`; `pgrep -f 'OSTTAR_xxxx[x]'` so the killer does not match itself).
+- Evidence: `work/evidence/laptop-fixes/b2_export.txt` (pre-scan route 0.2 s; with the pre-scan disabled by a monkeypatch the
+  stall route: 20.3 s, same result, no `tar` left in the guest).
+
+### 10ak.3 Stop app: the guest's StopApp (0x409) does not kill on Android 11
+
+Laptop: gcall 0x409 answered status 0 (hcall 49) and the process lived on (`pidof` unchanged); `am force-stop` worked.
+Now `PlayerWindow`'s Stop app takes the 0x409 answer (any status, or none) as a hint only: `Adb.ensure_stopped(pkg)` waits 1 s,
+looks at `pidof <pkg>`, runs `am force-stop` when a process is left, and reports "stopped" (the call did it),
+"force-stopped" (the fallback did), or an error when the process survives both. Checked here on Android 11: Settings
+started, `ensure_stopped` -> `force-stopped`, pid gone (`work/evidence/laptop-fixes/b3_stop_a11.txt`). The 0x409 answer itself
+cannot be sent from a script (it needs the player's game-controls channel), so whether Pie64/Android 13 honour it is left to
+the fallback: it makes the question moot.
+
+### 10ak.4 VNC display after Rotate (laptop: sideways for ~10 s "reconnecting", then a sheared landscape for 30+ s)
+
+Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for the test and restored). What was found and fixed:
+
+- **A still screen dropped the connection every 15 s.** `RfbClient.connect` left the 15 s socket timeout on for good, and QEMU
+  answers an incremental update request only when the picture changed, so on a quiet launcher `read_message` raised
+  `TimeoutError`, the thread went to "reconnecting" and reconnected (a 70 s idle RfbClient loop: error at 15.1 s; `work/evidence/laptop-fixes/
+  b1_idle_thread.txt`: 45 s with the fix, one connection, no reconnect). This is the status the laptop showed and, with a slow GUI,
+  the window in which a rotation's frames were late. `read_message(wait=)` now returns None when there is nothing to read.
+- **A slow GUI queued stale frames.** The thread emitted every update as a queued signal with a 5.7 MB copy; on a HiDPI Xwayland
+  window the GUI thread draws slower than QEMU sends, so seconds of frames of the old orientation piled up (a landscape picture
+  in a portrait window). The thread now hands over the latest frame at most ~30 times a second and never more than two ahead of
+  what the GUI has acknowledged (`VncClientThread.ack()`, called by `_on_frame`).
+- **A rectangle outside the frame stretched it.** A raw rectangle beyond the frame we hold (a missed DesktopSize) was written with a
+  slice assignment that silently grows a `bytearray`; the picture then no longer matched its width. It now raises `RfbError`
+  (reconnect from a clean ServerInit).
+- Raw RFB against QEMU (own parser, `tools/vnc_rawgrab.py`): portrait ServerInit says 912x1600 (QEMU rounds the width to 16) and is
+  followed by DesktopSize 900x1600, which the client handles; landscape is 1600x900 throughout. `RfbClient` and the raw parser
+  agree to the byte on 7 rotations (`work/cmpgrab.py`: mean diff 0.00). The transition from portrait to landscape is a stream of thin
+  diagonal rectangles (the guest's rotation animation) that ends in a full frame.
+- Verified in the real player (front-end Rotate button, Android 13, VNC): 3 round trips portrait/landscape, frames at 1/3/6/10 s
+  each, all upright, status "connected" the whole time (`rot_cycleA.png` with the old client, `rot_cycleB.png` with the new).
+- **Left for the laptop:** the sheared landscape. The laptop's own raw grab of the landscape state was solid black while the player
+  showed a sheared picture, which says QEMU's VNC server image (not the front-end) held garbage there. Suspects on the QEMU side:
+  `pga_con_tick`'s surface swap racing the VNC worker threads, or `gx_frame` dropping a frame whose size differs
+  (`gfxstream frame WxH != fb`, logged once as `gr_once 0xd0`) while the renderer's own display rotation is on. Check
+  `logs/<name>.qemu.log` on the laptop for that line, grab with `tools/vnc_rawgrab.py` (prints every DesktopSize and rectangle) right after
+  a Rotate back, and compare with a fresh connection.
+
+### 10ak.5 Player window: no creep per restart on KDE/Xwayland, and a much lower minimum height
+
+**Creep.** `_save_geometry` stores `frameGeometry()` (frame corner), `_restore_geometry` called `move(x, y)`. On Windows `move()` takes the
+frame, on X11 it places the client area and the window manager decorates around it, so the frame landed one title bar higher on every
+start (laptop: saved y 179 -> 151 -> 123, x stable). Fix without guessing the platform: after the move, once the window is decorated
+(retry up to ~1 s), `PlayerWindow._move_frame_to` measures where the frame went and repeats the move shifted by the difference
+(`winstate.corrected_move(want, frame_pos, last_move)`), bounded to 12 tries and 300 px. Save and restore are now the same kind
+(frame). Selftest "player window position does not creep": models of a Windows move (frame) and an X11 move (client, 28 px title
+bar), five restarts each, stable at 179. Windows path unchanged (returns after the first move).
+
+**Minimum height.** The window's minimum came from the right-hand rail: 13 tools + 3 Android buttons, 38 px each with 4 px spacing and
+8 px margins = about 690 px, plus tabs and status bar (measured here: minimum window 394x702 px at 100% scale; at the laptop's 1.45x
+that is the ~961 px, which with the aspect snap means 16:9 needs ~1560 px width). The tools now sit in a `QScrollArea` (no frame, no
+scroll bars, wheel scrolls) and only the three navigation buttons are fixed at the bottom: minimum window 394x360 px (same host,
+`work/evidence/laptop-fixes/b4_min_518.png`), full-height window unchanged (`b4_rail_full.png`). Tools hidden in a short window are
+reached with the mouse wheel over the rail.
+Still the laptop's: confirm the move correction on KDE (the frame y must now stay put over 3 restarts) and the new minimum there.
+
+### 10ak.6 Typing: one of every doubled key lost on X11 (zero-gap press after release)
+
+Cause is ours, in `gr_display_x11.c.inc`, not the PS/2 queue: the KeyRelease handler dropped a KeyRelease that is followed by a KeyPress of
+the same keycode with the same X timestamp (the old way to detect auto-repeat). With `XkbSetDetectableAutoRepeat` on (the normal case,
+logged as "detectable key auto-repeat on") the server never sends such pairs for repeats, so every pair is real, and a synthetic
+injector (xdotool, XTest, a compositor's virtual keyboard) that releases and presses within one timestamp lost the first letter of each
+doubled pair ("ii" -> "i"; with 5 ms gaps all 124 characters arrived). Fix: the pair filter only runs when detectable auto-repeat is
+unavailable, and then only when the key has been held >= 100 ms (a repeat cannot start sooner; last KeyPress time per keycode).
+`gr_input_drain`, `g_heldQnum` and the PS/2 throttle do not drop a down after an up: the drain handles events strictly in order, and held
+state only feeds the focus-loss release (checked by reading, and on Windows below).
+Windows: zero-gap `keybd_event` doubles (10x "i", 2x each of a b c d, gap 0 and 5 ms) all arrive in the guest's `getevent`
+(`work/evidence/laptop-fixes/b5_typing_windows.txt`), as expected, since the X11 code is not on that path. The Linux QEMU builds in
+OpenStacksDev with the change; running it needs the laptop (zero-gap injection on X11 through Xwayland).
+
+### 10ak.7 Host CPU first-boot panic (not chased)
+
+Laptop: the first boot of a new Tiramisu64 5.22.296 instance with `cpu_model=host` panicked ("Cannot mount system directory"), never again.
+Quick look at whether the first boot after patching can race: `ensure_patched` -> `repatch` runs before QEMU is started, holds the per-image
+re-patch lock (10ak.1: token, stale takeover), builds the ramdisk in a work dir and replaces `initramfs.bin` with `os.replace`, so QEMU never
+reads a half-written file; a second instance of the same image started during a re-patch fails soft on the lock and boots the previous ramdisk
+(a different failure from a mount panic). Nothing found; recorded in BACKLOG with what to keep if it returns.
+
+## 10al. Backlog batch G (VNC display stuck on a stale frame after a rotation)
+
+Laptop re-test of 10ak.4 (Fedora 45 KDE/Xwayland, KVM, Android 13, `display=vnc`): after Rotate 4 of 6
+pictures were wrong for good (the landscape launcher turned 90 degrees in a portrait window, or a frame
+from the middle of the rotation animation), the guest's own screencap was upright, QEMU's VNC server
+sent the wrong image (`tools/vnc_rawgrab.py`: `DesktopSize 900 1600`, one raw rect equal to the player
+window). Any new guest frame (a swipe) fixed it. Native display: right within ~0.25 s.
+
+**Cause, measured.** The frame source of the VNC console is gfxstream's async readback (GLES 3 hosts: a
+PBO triple buffer, `ReadbackWorkerGl::doNextReadback`): each post starts a `glReadPixels` into one
+buffer and hands out the one read before, so it runs behind the guest, and the last post of a burst
+(end of the rotation, any still screen) stays inside the pipeline until the next post. That alone is one
+frame, but what came out after the guest went quiet was a frame from the middle of the animation: with a
+debug build that dumped the pulled frame, the pull after gfxstream's own `flushReadPixelPipeline` and a
+fresh `repaintOpenGLDisplay` readback of the last posted colour buffer were both the tilted frame, while
+a synchronous `FrameBuffer::readColorBuffer(getLastPostedColorBuffer())` of the same buffer 40 ms
+after the last post was the right, final picture, and so was the native window (readback forced on next to
+a native display, 8 rotations: the readback frame wrong 3 times, the window never). So the async pipeline
+never gets the final picture out; QEMU's side (`gx_frame`, `pga_con_tick`: it re-copies on a rotation
+change and on every new frame) was right all along. Windows did not show it in 12 cycles (the guest
+posts more frames there, the last posts repeat the picture); the same pipeline is in use there (ES 3.0).
+The `glTexImage2D: got err pre 0x502` lines are an old GL error from an earlier guest call (9 at boot on
+Windows too), they are not tied to the rotation and were left alone.
+
+**Likely upstream cause** (not chased): `ReadbackWorkerGl::doNextReadback` starts `glReadPixels` into a PBO
+on the colour buffer's helper context and `getPixels` maps/copies that PBO from another thread and context
+with no fence between the two (`flushPipeline` copies the same PBO), so the data it hands out can be older
+than the post that triggered it. A fence (or a sync read) in gfxstream would fix it at the source.
+
+**Fix** (`renderer/ost_renderer.cpp`, the puller thread): after a pull, if no post arrives for 40 ms the
+puller reads the last posted colour buffer once, synchronously (`FrameBuffer::readColorBuffer`, RGBA, top
+row first) and delivers that as the frame. The wait is 40 ms, or 2.5 times the gap between the last two frames (at most 0.5 s) when the guest draws slower than 25 fps, so a steady slow scene is not settled between its frames (60 swipes at ~8 Hz on Windows: 38 pulls, 2 settles). The read first checks that the last posted buffer still exists and has the frame's size (the handle holds no reference), holds a reference across the read, and skips delivery when the read left the buffer untouched (sentinel) or the buffer was replaced meanwhile. One read per burst of posts (a flag set by a real post and
+cleared by the settle read), nothing polls, a still screen costs nothing. Only active with the readback
+(VNC display, screenshots); the native display never uses it. `renderer/CMakeLists.txt` adds the gfxstream
+host include directories for `frame_buffer.h`.
+
+**Verified** (Android13, ten-plus Rotate cycles each way, 0/1/3 rotations; `rotverify`: a raw VNC client
+keeps timestamped thumbnails, the guest screencap at 6-7 s is the truth, time-to-correct = first frame
+that matches and stays matched; `work/evidence/laptop-fixes/`):
+
+| | Laptop VNC, pipeline only | Laptop VNC, fix | Laptop native | Windows VNC (A13 / Pie64) |
+|---|---|---|---|---|
+| Rotate cycles right at 6 s | 3 of 12 | 12 of 12, twice | 12 of 12 (0.5 s) | 12 of 12 / 8 of 8 |
+| time to correct picture | never (9 stale) | 1.0-1.7 s through an ssh tunnel (adb and grab), 0.8-1.0 s measured on the laptop | window turned at 0.2-0.27 s | 0.5-0.9 s / 0.8-1.2 s |
+
+App-initiated rotation (Settings forced portrait with `.app.settings`, then Home) on the laptop: VNC
+6 of 6 right (landscape->portrait 1.2-1.4 s, portrait->landscape 1.6-1.7 s through the tunnel); native 6
+of 6 right at 0.5 s. Windows native (A13 and Pie64) turns within a second as before.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).
@@ -1693,3 +3301,93 @@ drop were reviewed, not driven with a stalled front-end.
 
 Refer to the guest process as "the guest", "surfaceflinger" or "the EGL client" and use "it".
 The old canon personifies it ("she/her"); don't carry that over.
+
+## 10am. Backlog batch H (review of 10aj/10ak: hotfix pinning, small bugs; laptop findings)
+
+### 10am.1 Hotfix lib pinning and the small review items
+
+- **M1, parallel patch runs.** The patch switches (`OST_HPP_CLIENT_BUILD/FOLLOW/ACCEPT/REFRESH/OFFLINE`) are
+  process environment, and two `apply_patches` in two threads (two images starting together) shared it: one
+  could ship the 5.22-only lib to an old Tiramisu64, and the first run's `finally` deleted the other's
+  variables. `apply_patches` now holds a module-level `RLock` for the whole run (set, patch, restore); the
+  patches keep reading the environment, but only one run sees it at a time. Selftest runs two threads with
+  different builds and a patch that sleeps between two reads.
+- **M2, `--accept-new-hpp-lib` is remembered.** The accepted sha256 goes into `deps/hpp/accepted_libs.json`
+  (`_hpp.remember_accepted`, written by `refresh_lib(persist=True)` and by the patch when the cached lib was
+  taken under `OST_HPP_ACCEPT`). `shippable_lib` and so `state_token` treat a sha on that list like a listed
+  one, so the next start's fingerprint is the same and the re-patch is not undone. `follow_lib_updates` is a
+  setting and is not remembered. The refusal message and `prepare_assets --help` say so.
+- **L1, re-patch lock.** The stale takeover was a rename of the old lock; a taker that stat'ed it stale could
+  still rename a fresh lock a faster taker had just created. Now the takeover runs under an `O_EXCL`
+  `.repatch.lock.takeover` guard (itself stale after 60 s) and re-checks the lock's age under the guard. A
+  failed `os.write` in `_create` removes the empty lock.
+- **L2** `OST_HPP_PIN=<sha>`: `shippable_lib` rejects any other sha (the fetch already did).
+- **L3** The fingerprint records what the patch run shipped: `30_hpp_hotfix` sets `_hpp.LAST_SHIPPED`
+  (rules hash + sha of the lib put into the ramdisk; with no lib: the live token with no lib, so an offline
+  empty cache does not re-patch on every start), `apply_patches(info=...)` hands it out, `install_image` and
+  `repatch` pass it to `patch_fingerprint(hpp_state=...)` instead of recomputing from the live cache.
+- **L4** Documented in `_hpp._resolve`: the DNS bound only holds with a caching resolver (the pre-resolve
+  warms the OS cache; urllib resolves again). Connecting to the resolved address with SNI/Host kept is not
+  simple through urllib, so it stays documented; the worst case is a slow start, never a foreign lib.
+- Export pre-scan: the guest's `find` pre-scan of a huge tree ran under the 20 s stall timer. `_TarStream`
+  now allows `TAR_PRESCAN_S` (120 s) until the first byte, then `TAR_STALL_S`.
+- `Adb.pids_of` (used by `ensure_stopped`): a guest without `pidof` read as "no process". It now uses
+  `command -v pidof`, else `ps -A -o PID,NAME` with an exact name match. Package names are checked with
+  `PKG_RE.fullmatch` (the `$` of `match` accepted a trailing newline).
+- VNC: a socket closed under `select`/`recv` (shutdown, the app killed during VNC) raised `TypeError` /
+  `AttributeError` (`NoneType` has no `recv`) in the reader thread. `read_message` reads through `_rn`, which
+  turns that into `ConnectionError` (the reader's normal reconnect/stop path). `_inflight` (reader thread
+  increments, GUI thread `ack()` decrements) is under a lock.
+- X11 key filter (`gr_display_x11.c.inc`): the held-key test subtracted `Time` (64-bit unsigned long holding
+  a 32-bit server time); across the 32-bit wrap the difference was huge and passed the REPEAT_MIN_MS test.
+  Both operands are cast to `uint32_t` first. Not built here (Linux-only file; a compile check needs the
+  laptop or the WSL QEMU tree).
+- Player window: the frame-correction loop (`_move_frame_to`) stops when the frame is not where the last
+  correction should have put it (the user dragged the window).
+
+### 10am.2 Stale camera frame files
+
+`/dev/shm/openstacks-cam-<uid>-<instance>-<nonce>` is created by QEMU's bstcamera and unlinked only by this
+app (gr_render leaves through `_exit`, QEMU's own unlink never runs: 10ad). Every app path that stops an
+instance removes the file, so what stayed on the laptop (A11T, Android11, T522, T522b) came from QEMUs that
+ended without the app: killed from a script or monitor `quit`, the guest powering off while the app was
+closed, or the app itself killed. The only other cleanup was the starting instance's own prefix, so other
+instances' leftovers (and instances since deleted) were never removed.
+`qemu_engine.sweep_stale_camera_shm(is_running)` removes every file of this user's pattern whose instance is
+not running and that no process has open (`/proc/*/fd`), and runs at app start (`run_app`) and in
+`QemuEngine.start`. A live instance is safe twice over (by name via the engine, by an open fd). Checked in
+the OpenStacksDev WSL (`work/evidence/backlog-d-final/camera_sweep_wsl.txt`) and in the selftest.
+
+### 10am.3 One app per user; clean SIGTERM
+
+`--launch <name>` with the app already running started a second manager and player. `single.py`: the first
+process listens on a `QLocalServer` named `openstacks-<user>-<hash of the data folder>`; later starts
+(`run_manager`, used by `run_player.py`, `--launch` and `python -m openstacks.player`) connect, send one JSON line
+(`{"launch": name}` or `{"show": true}`), wait for "ok" and exit 0. The running app raises its manager and
+launches the instance (`ManagerWindow.handle_request`). A stale socket file is removed at listen. If the
+socket cannot be created the app runs without the guard. Selftest: a real second process forwards to a
+listener. Checked by hand on Windows with the source app (`work/evidence/backlog-d-final/single_*.txt`: the
+second start returned at once, one app process remained).
+SIGTERM / SIGINT / SIGHUP (not Windows): a handler sets a flag, a 200 ms timer in the Qt loop (Python gets no
+signal otherwise while Qt runs) calls `terminate_app`: windows close, the app exits, instances are NOT stopped
+(a QEMU is its own session and the next start adopts it; stopping them stays the job of the manager's close).
+Before, nothing handled the signal while Qt ran, which is how the laptop got leftover processes. Not run on
+Linux (no PySide6 in the OpenStacksDev distro): laptop re-test.
+
+### 10am.4 Unclean-kill boot hang and the first-boot panic (findings, no fix)
+
+`work/evidence/laptop-retest/boot_hang_A13_native.serial.log`: the data disk replays its journal and clears
+orphaned inodes ("recovering journal", "Clearing orphaned inode ...", then "clean"): that is the unclean kill
+and ext4 handled it. From there it is the same as a normal boot up to 3.169 s (linkerconfig, keystore
+`earlyBootEnded -68`, logd reset: all present in healthy boots such as `frontend/logs/Android13.serial.log`,
+which also replays a journal). Then the serial console is silent (userspace logs go to logcat, not the
+serial port) until the sysrq dumps someone triggered at 78 s and later; the only other lines are
+hwservicemanager looking for audio HALs at 78 s and 223 s. So the hang is in Android userland
+(system_server/zygote) with nothing in the serial log to tell why; the matching `qemu.log` of that boot is
+not among the evidence. Not clearly ours, not changed.
+The panic string is in the boot ramdisk's stage 1 (`Cannot mount system directory`): the loop mount
+`mount -o loop /boot/android/android/system system` of the system image inside Root.vhd (read through the
+`snapshot=on` overlay) failed. Candidates: the loop device not ready yet (busybox `mount -o loop` needs
+`/dev/loop*`), a timing matter that `-cpu host` could shift; the system image is not written by the guest, so
+a dirty kill cannot corrupt it. Not reproducible; BACKLOG has what to keep and the one cheap mitigation to
+try if it returns (retry the loop mount a few times in the patched stage 1).

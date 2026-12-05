@@ -18,6 +18,8 @@ engine runs the scheme's controls (runtime.py) and sends touch contacts back.
     MouseWheelUp, ...).
   - The left button stays Android's own touch (contact 0) unless a control needs it, e.g.
     an aiming Pan or an active MOBA skill.
+  - The wheel scrolls (a swipe) and Ctrl+wheel zooms (a pinch) when no active control uses
+    it (wheel.py, NOTES 10ag.4), so QEMU always forwards it.
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ from . import gamepad
 from .gamepad import Gamepads
 from . import padnative
 from .padnative import NativePads
+from .wheel import WheelGestures
 
 ABS_MAX = 32767
 TICK_MS = 16                         # HD-Player's tick (§3.0)
@@ -53,10 +56,11 @@ class Engine(QObject):
     text = Signal(str)               # Script `text`: the player types it through adb
     changed = Signal()               # controls loaded / aim mode toggled (overlay redraw)
     routing = Signal(str)            # where the gamepads go now (padnative.describe)
+    home = Signal()                  # Guide pressed while the pads go to Android (NOTES 10af.5)
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
-        self.ch = InputChannel(port, self)
+        self.ch = InputChannel(port, self, token=token)
         self.ch.line.connect(self._on_line)
         self.ch.connected.connect(self._on_connected)
         self.ch.disconnected.connect(self.release_all)
@@ -67,6 +71,7 @@ class Engine(QObject):
         self.gamepad_setting = padnative.GAMEPAD_AUTO
         self.app_native: dict[str, bool] = {}    # package -> enableNativeGamePad (hcall 22, N lines)
         self.native = False                      # current routing: pads go to Android
+        self._guide: dict[int, bool] = {}        # pad id -> Guide state seen last tick (native)
         self._owns = False                       # this engine's tab owns the pads (gamepad.claim)
         self.native_pads = NativePads(self.ch.send)
         self._routing_text = ""
@@ -106,6 +111,8 @@ class Engine(QObject):
         self._native_mouse: Optional[int] = None   # guest uinput mouse flag, None = none
         self._lock = False
         self._caps = None
+        # the wheel when no control uses it: scroll / zoom gestures (wheel.py)
+        self.wheel = WheelGestures(self.touch_down, self.touch_move, self.touch_up)
         self._timer = QTimer(self, interval=TICK_MS)
         self._timer.timeout.connect(self._tick)
 
@@ -117,6 +124,7 @@ class Engine(QObject):
         self._timer.start()
 
     def stop(self) -> None:
+        self.pads.rumble(0)              # a rumble must not outlive the tab
         self.release_all()
         self.native_pads.detach_all()
         gamepad.release(self)
@@ -215,6 +223,7 @@ class Engine(QObject):
             self.pads.reset_state()
             self._attach_native()
         else:
+            self.pads.rumble(0)          # the pads went to another tab: stop what we started
             for name in [n for n in self.held if n.startswith("Gamepad")]:
                 self.dispatch(name, False)
             for st in ("LeftStick", "RightStick"):
@@ -230,6 +239,13 @@ class Engine(QObject):
             for iid in self.pads.pad_ids():
                 self.native_pads.attach(iid)
             self.ch.flush()
+
+    def vibrate(self, ms: int) -> int:
+        """The guest's Vibrator (hcall 30) -> rumble on the pads this tab owns (HD-Player
+        does the same for the foreground player). Returns how many pads rumbled."""
+        if not self._owns:
+            return 0
+        return self.pads.rumble(ms)
 
     def _pad_attached(self, iid: int, name: str) -> None:
         if self.native and self._owns and self.ch.is_open:
@@ -346,6 +362,7 @@ class Engine(QObject):
                 mask |= keys.OST_BTN_WHEEL
         if hover:
             mask |= keys.OST_BTN_HOVER
+        mask |= keys.OST_BTN_WHEEL               # unused by the scheme: scroll/zoom (wheel.py)
         lock = lock and self._focused
         caps = (tuple(sorted(codes)), mask, lock)
         if caps == self._caps:
@@ -401,6 +418,7 @@ class Engine(QObject):
             self._free.append(cid)
 
     def release_all(self) -> None:
+        self.wheel.forget()          # its contacts go with the "r" below
         for c in self.controls:
             c.reset()
         self.held.clear()
@@ -483,6 +501,18 @@ class Engine(QObject):
         self.dispatch(n, True)
         self.dispatch(n, False)
 
+    def wheel_used(self) -> bool:
+        """An active control of the scheme takes the wheel (Scroll, MouseZoom, SmartScroll,
+        NativeCursor, a key bound to MouseWheelUp/Down): then it gets it, as before."""
+        if not self.enabled:
+            return False
+        return any(c.active and set(keys.MOUSE_WHEEL) & c.bound_names()
+                   for c in self.controls)
+
+    def _wheel_blocked(self) -> bool:
+        """Pointer locked (aiming), or a Pan / exclusive touch active: no wheel gestures."""
+        return bool((self._caps and self._caps[2]) or self.exclusive or self.pan() is not None)
+
     def pan(self):
         from .runtime import Pan
         return next((c for c in self.controls if isinstance(c, Pan) and c.active), None)
@@ -517,10 +547,15 @@ class Engine(QObject):
                 if len(p) >= 4:
                     self.cursor = (self._pct(p[2]), self._pct(p[3]))
                 delta = int(p[1])
-                self.mouse("wheel", delta=delta)
-                n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
-                self.dispatch(n, True)
-                self.dispatch(n, False)
+                mods = int(p[4]) if len(p) >= 5 else 0   # older QEMU: no modifiers
+                if self.wheel_used():
+                    if not mods & 4:                      # schemes know the vertical wheel
+                        self.mouse("wheel", delta=delta)
+                        n = "MouseWheelUp" if delta >= 0 else "MouseWheelDown"
+                        self.dispatch(n, True)
+                        self.dispatch(n, False)
+                elif self.native_touch and not self._wheel_blocked():
+                    self.wheel.on_wheel(delta, mods, *self.cursor, now())
             elif kind == "M":
                 self.cursor = (self._pct(p[1]), self._pct(p[2]))
                 self.mouse("move")
@@ -561,16 +596,26 @@ class Engine(QObject):
     def _tick(self) -> None:
         t = now()
         self._sync_owner()
+        if not (self._owns and self.native):
+            self._guide = {}             # a Guide held across a routing switch never fires
         if not self._owns:
             self.pads.pump()             # hot-plug is still noticed
         elif self.native:
             # pads -> Android: independent of window focus (like HD-Player's poll thread)
             self.pads.pump()
             if self.ch.is_open:
+                seen = {}
                 for iid in self.pads.pad_ids():
                     raw = self.pads.raw(iid)
                     if raw:
                         self.native_pads.update(iid, *raw)
+                        down = bool(raw[0][padnative.GUIDE])
+                        if padnative.guide_edge(self._guide.get(iid), down):
+                            self.home.emit()     # the device has no BTN_MODE: Home instead
+                        seen[iid] = down
+                self._guide = seen
+            else:
+                self._guide = {}
         elif self.enabled and self._focused:
             for ev in self.pads.poll():
                 if ev[0] == "button":
@@ -584,5 +629,10 @@ class Engine(QObject):
         for c in list(self.controls):
             if c.active:
                 c.tick(t)
+        if self.wheel.active:
+            if self._wheel_blocked():
+                self.wheel.reset()       # a queued swipe must not start under an aim / skill
+            else:
+                self.wheel.tick(t)
         self.update_capture()
         self.ch.flush()

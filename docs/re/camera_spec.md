@@ -248,6 +248,8 @@ Behaviour notes:
 
 ### 5.2 Host channel
 - Lines over the `chardev` (a localhost socket, QEMU the server, port = monitor port + 3000):
+  - front-end -> QEMU, first line of every connection: `auth <token>` (with a `tokenfile`
+    device property; nothing else is read or sent before it, NOTES 10af.4),
   - QEMU -> front-end: `hello 1 <mapping name>` (on connect, plus `start` again if a stream is
     running),
     `start <w> <h>` (open the host camera for this size), `stop`, `a <k>` (half k consumed),

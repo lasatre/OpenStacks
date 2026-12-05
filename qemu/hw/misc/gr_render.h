@@ -81,6 +81,10 @@ const uint8_t *gr_render_frame(unsigned *seq, int *w, int *h);
 #define OST_BTN_X2      16u
 #define OST_BTN_WHEEL   32u
 #define OST_BTN_HOVER   64u          /* report pointer motion with no button held */
+/* wheel modifiers, the 4th field of "W <delta> <vx> <vy> <mods>" (NOTES 10ag.4) */
+#define OST_WHEEL_CTRL  1u
+#define OST_WHEEL_SHIFT 2u
+#define OST_WHEEL_HORIZ 4u           /* a horizontal wheel/tilt: + = right */
 
 /* bst_vmsg.c */
 bool ost_input_connected(void);
@@ -94,6 +98,8 @@ void ost_input_send_line(const char *line);   /* any length; adds the newline */
 /* view coordinates (0..INPUT_EVENT_ABS_MAX across the display as shown) -> the
  * guest's unrotated panel coordinates (the inverse of the current rotation) */
 void gr_view_to_panel(int vx, int vy, int *ax, int *ay);
+/* the guest's display rotation 0..3 (hcall 7 / the front-end's "o" line) */
+int gr_render_orientation(void);
 /* pointer lock for aim/pan controls: hide + confine the cursor, report relative
  * motion ("R dx dy") instead of positions */
 void gr_set_pointer_lock(bool on);

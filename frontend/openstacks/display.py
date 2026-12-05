@@ -219,6 +219,13 @@ class VncDisplay(QLabel):
         self._buttons_down = 0
         self._input_provider = input_provider or (lambda: None)
         self._bridge_mode_provider = bridge_mode_provider or (lambda: "vnc")
+        # QEMU turns the console with the guest's rotation (NOTES 10ag.5): a frame whose
+        # orientation differs from the panel's means rotation 1 or 3 (the controls channel's
+        # "O" line, when there is one, tells which)
+        self._panel: Optional[tuple[int, int]] = None
+        self._rotation = 0
+        self._rot_hint: Optional[int] = None
+        self.rotationChanged: Optional[Callable[[int], None]] = None
 
     # -- frame feeding -----------------------------------------------------------
     def set_frame(self, w: int, h: int, raw: bytes) -> None:
@@ -228,7 +235,33 @@ class VncDisplay(QLabel):
         self._fb_w, self._fb_h = w, h
         img = QImage(bytes(raw), w, h, w * 4, QImage.Format_RGB32)
         self._img = img.copy()
+        self._update_rotation()
         self.update()         # repaint in the GUI thread (signal hop upstream)
+
+    # -- rotation (the console follows the guest's, NOTES 10ag.5) -------------------
+    def set_panel(self, w: int, h: int) -> None:
+        """The instance's unrotated resolution."""
+        self._panel = (w, h)
+
+    def set_rotation_hint(self, o: int) -> None:
+        """The guest's rotation as QEMU reported it (controls channel "O" line)."""
+        self._rot_hint = o & 3
+        self._update_rotation()
+
+    def rotation(self) -> int:
+        return self._rotation
+
+    def _update_rotation(self) -> None:
+        if self._panel is None or self._img is None:
+            return
+        pw, ph = self._panel
+        odd = (self._fb_w > self._fb_h) != (pw > ph) and self._fb_w != self._fb_h
+        hint = self._rot_hint
+        rot = hint if hint is not None and (hint & 1) == int(odd) else (1 if odd else 0)
+        if rot != self._rotation:
+            self._rotation = rot
+            if self.rotationChanged is not None:
+                self.rotationChanged(rot)
 
     def paintEvent(self, ev) -> None:
         p = QPainter(self)

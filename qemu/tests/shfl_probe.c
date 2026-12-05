@@ -130,6 +130,33 @@ static int create(const char *path, size_t len, uint32_t flags, uint32_t *result
     return rc;
 }
 
+/* READLINK: prints the status and the target the host answered with */
+static int readlink_probe(const char *what, const char *path, size_t len, uint32_t bufsize)
+{
+    struct parm p[3];
+    uint32_t cbs;
+    uint8_t *str = mkstr(path, len, 0, 0, &cbs);
+    char *buf = calloc(1, bufsize + 16);
+    int rc;
+    char pr[200];
+    size_t j = 0;
+
+    p32(&p[0], g_root);
+    plin(&p[1], LIN_IN, str, cbs);
+    plin(&p[2], LIN_OUT, buf, bufsize);
+    rc = hgcm(18, p, 3);
+    for (size_t i = 0; i < len && j < sizeof(pr) - 5; i++) {
+        unsigned char ch = (unsigned char)path[i];
+        j += (ch < 0x20 || ch >= 0x7f) ? (size_t)snprintf(pr + j, 5, "\\x%02x", ch)
+                                       : (size_t)snprintf(pr + j, 2, "%c", ch);
+    }
+    pr[j] = 0;
+    printf("%-34s %-30s rc=%-5d target='%s'\n", what, pr, rc, rc == 0 ? buf : "");
+    free(buf);
+    free(str);
+    return rc;
+}
+
 static void close_h(uint64_t h)
 {
     struct parm p[2];
@@ -209,6 +236,16 @@ int main(int argc, char **argv)
     p32(&p[2], '/');
     p32(&p[3], 1);
     rc = hgcm(17, p, 4);
+    if (rc == -113) {
+        /* a read-only share: the first (rw) MAP is refused so mountsf retries read-only */
+        printf("MAP_FOLDER '%s' rc=%d (read-only share: the rw attempt is refused, as "
+               "mountsf sees it); retrying\n", share, rc);
+        plin(&p[0], LIN_IN, name, cbs);
+        p32(&p[1], 0);
+        p32(&p[2], '/');
+        p32(&p[3], 1);
+        rc = hgcm(17, p, 4);
+    }
     g_root = p[1].u.v32;
     printf("MAP_FOLDER '%s' rc=%d root=%u\n", share, rc, g_root);
     if (rc) {
@@ -282,6 +319,45 @@ int main(int argc, char **argv)
         plin(&p[1], LIN_IN, s1, cbs);
         p32(&p[2], 2);
         printf("%-34s rc=%d\n", "REMOVE the share root", hgcm(11, p, 3));
+    }
+
+    printf("\n-- READLINK (links made on the host, NOTES 10ai.1) --\n");
+    readlink_probe("junction to the outside", S("/esc_junction"), 256);
+    readlink_probe("file symlink to the outside", S("/esc_symlink.txt"), 256);
+    readlink_probe("dir symlink to the outside", S("/esc_dirsymlink"), 256);
+    readlink_probe("in-share dir link", S("/in_dirlink"), 256);
+    readlink_probe("in-share file link", S("/in_filelink"), 256);
+    readlink_probe("relative link, '..' inside", S("/sub/in_rel"), 256);
+    readlink_probe("link to the share root", S("/in_root"), 256);
+    readlink_probe("chain of links", S("/chain0"), 256);
+    readlink_probe("link loop", S("/loop_a"), 256);
+    readlink_probe("dangling link", S("/dangling"), 256);
+    readlink_probe("outside via '..' in the target", S("/out_rel"), 256);
+    readlink_probe("link inside an outside link", S("/esc_junction/inner"), 256);
+    readlink_probe("outside, exists (oracle)", S("/a_exist"), 256);
+    readlink_probe("outside, missing (oracle)", S("/a_miss"), 256);
+    readlink_probe("link to a named pipe", S("/a_pipe"), 256);
+    readlink_probe("link to a UNC path", S("/a_unc"), 256);
+    readlink_probe("link to the NUL device", S("/a_nul"), 256);
+    readlink_probe("regular file", S("/hello.txt"), 256);
+    readlink_probe("directory", S("/sub"), 256);
+    readlink_probe("share root", S("/"), 256);
+    readlink_probe("dotdot in the request", S("/sub/../in_dirlink"), 256);
+    readlink_probe("drive letter in the request", S("C:/in_dirlink"), 256);
+    readlink_probe("buffer too small", S("/in_filelink"), 4);
+    readlink_probe("buffer of one byte", S("/in_filelink"), 1);
+    {
+        uint8_t *s1 = mkstr(S("/in_dirlink"), 0, 0, &cbs);
+        char b[64];
+        p32(&p[0], g_root);
+        plin(&p[1], LIN_IN, s1, cbs);
+        plin(&p[2], LIN_OUT, b, sizeof(b));
+        printf("%-34s rc=%d\n", "READLINK with 2 parms", hgcm(18, p, 2));
+        p32(&p[0], 77);
+        printf("%-34s rc=%d\n", "READLINK unmapped root", hgcm(18, p, 3));
+        p32(&p[0], g_root);
+        p32(&p[1], 5);
+        printf("%-34s rc=%d\n", "READLINK path is not a buffer", hgcm(18, p, 3));
     }
 
     printf("\n-- handles / roots / parameters --\n");

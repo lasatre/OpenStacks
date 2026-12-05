@@ -1,0 +1,9 @@
+{
+ "_comment": "sha256 of the libhpp .so BlueStacks served per image and lib version, as seen 2026-12-04 (Rvc64 v2.0.185 is also the hash in docs/re/hotfix_hpp_spec.md 2.1). patches/_hpp.py ships a freshly fetched lib only when its hash is listed here (NOTES 10aj.6); a new one needs --accept-new-hpp-lib (or the global setting follow_lib_updates) and then a line here.",
+ "Nougat32": {"v2.0.140": "b43506ca33836a08937cb36ee81543dbaab9a9e97d8219b4391cf51cab91056d"},
+ "Nougat64": {"v2.0.140": "28535557c0de3f3780f92409880e4bec29acb1e57622520c2fe9665f082f0432"},
+ "Pie64": {"v2.0.226": "83a3643459c0dce5f4533350c509b3fd6512061cde32e5a2c51461c8cfb77bc7",
+           "v2.0.228": "cd8db96833b92b7bf0710afe0a4f816a920ed4f392f18640ca2dcaa864a135a5"},
+ "Rvc64": {"v2.0.185": "78dc468dc37eee4f43eddcbc19e5b047fc69e4e18ae8758c1a42128add92d60b"},
+ "Tiramisu64": {"v2.0.229": "ea862b690b32c9931bfd259e64c20c82dff066c887de06084c08cf756f68fde4"}
+}

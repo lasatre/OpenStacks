@@ -57,6 +57,8 @@
 #include "chardev/char-fe.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
+#include "ost_chan_auth.h"
+#include "ost_gcal_typed.h"
 
 #define TYPE_BST_VMSG "bstvmsg"
 OBJECT_DECLARE_SIMPLE_TYPE(BstVmsgState, BST_VMSG)
@@ -104,6 +106,7 @@ typedef struct BstVmsgConn {
 #define VMSG_PUSH_MAX           132             /* touch frame = largest */
 #define VMSG_TOUCH_SLOTS        16
 #define VMSG_GCAL_SLOTS         32
+#define VMSG_TZ_MAX             64      /* IANA zone id, with NUL */
 #define VMSG_GCAL_WORDS         16      /* opcode, length, up to 14 arguments */
 #define VMSG_GCAL_MAX           0x1000  /* the guest copies exactly 4 KiB of a gcal message */
 
@@ -161,13 +164,18 @@ typedef struct BstVmsgState {
     QemuInputHandlerState *ihs;
     Notifier init_done;
     int tx, ty;
+    int vx, vy;                     /* the last absolute point as the UI sent it */
     bool tdown, tdirty;
 
     /* game controls (docs/keymapping_plan.md): contacts 1..15 injected by the
      * front-end's key mapping engine over the "input" chardev; contact 0 stays the
      * host pointer. Frames carry every contact (type 2) or every active slot (type 5). */
     CharFrontend input;
-    bool input_open;
+    bool input_open;                /* connected AND authenticated: lines flow both ways */
+    bool input_conn;                /* connected, waiting for "auth <token>" (NOTES 10af.4) */
+    char *tokenfile;
+    char *token;                    /* NULL: no tokenfile given, the channel is open to all */
+    QEMUTimer *auth_timer;          /* drops a connection that does not authenticate */
     char inbuf[VMSG_INBUF_SIZE];
     unsigned inlen;
     bool inover;                    /* the current line outgrew inbuf: dropped at its newline */
@@ -205,6 +213,11 @@ typedef struct BstVmsgState {
     unsigned reqlog;
     bool gcal_parked_logged;
     bool devmode_logged;
+    /* host time zone (front-end line "zone <IANA id>"), for hcall 5 GetTimeInfo and gcall 0x3fe */
+    char host_tz[VMSG_TZ_MAX];
+    bool tz_unanswered;             /* hcall 5 came before the front-end sent a zone */
+    uint32_t gcal_max;              /* highest gcallDecode opcode of this image ("gmax") */
+    uint64_t hc_logged[2];          /* methods already named once in the log (default answer) */
 } BstVmsgState;
 
 /* identity/config text bstconf serves (REA_BSTCONF.md 6). No spaces around
@@ -234,6 +247,54 @@ static const char bst_vmsg_props_text[] =
     "bst.locale=en-US\n"
     "bst.abi_list=x86,x64,arm,arm64\n"
     "bst.instance=Pie64\n";
+
+/* hcal method names (docs/re/hcalls_spec.md): logged instead of payloads */
+static const char *const bst_hcall_names[72] = {
+    [1] = "GetProps", "InitInputDebuggingStatus", "InitImeStatus", "InitVolume", "GetTimeInfo",
+    "SyncInstalledApps", "OnOrientationChanged", "OnImeChanged", "OnTextEditModeChanged",
+    "OnActivityDisplayed", "OnScreenshotSaved", "OnLocaleChanged", "OnAppInstalled",
+    "OnAppUninstalled", "ExportFiles", "StartImportFiles", "StartExportFiles", "SetClipboardText",
+    "OnVolumeChanged", "OnGoogleLoginCompleted", "OnBluestacksLoginCompleted",
+    "SetAppConfigDbParams", "GoogleAccountListUpdated", "IsAppLaunchAllowed",
+    "OnCursorLocationChanged", "OpenUrl", "CreateDesktopShortcut", "SetGoogleAdId", "LaunchBsx",
+    "OnVibrate", "AvailableNowggAccounts", "OnNowggAccountAdded", "OnNowggAccountRemoved",
+    "OnSetDeviceProfileCompleted", "OnSetLocaleCompleted", "OnRootDeviceCompleted",
+    "OnEnableInputDebuggingCompleted", "OnInstallApkCompleted", "OnUninstallAppCompleted",
+    "OnLaunchActivityCompleted", "OnEnableAdbCompleted", "OnClearAppDataCompleted",
+    "OnImportFilesCompleted", "OnAppNotificationReceived", "SetUsageStatsUpdateInterval",
+    "OnConsoleModeStateChanged", "CreatorsStudioEffectControl", "OnAffiliateTrackingCompleted",
+    "OnStopAppCompleted", "SetMouseAction", "UpdateQuestRules", "OnDifferentImagePkgClicked",
+    "OnWalletMessage", "OnCustomAppOrientationCompleted", "ScreenRecordingStarted",
+    "ConfigVDNoFlush", "OnAdsInfoClick", "HandleCustomIAP", "RemoveBootLoadingScreen",
+    "InterstitialAdCompleted", "OnNowbuxUpdated", "CommonCommand", "OnIAPCompleted", "UnzipFile",
+    "AllowInstallApkGameCenter", "OnNowggSigninClicked", "OnDataCheck", "GetDeveloperMode",
+    "OnUiDumpCompleted", "AgentFileTransferCompleted", "OnReLaunchActivityCompleted",
+};
+
+/* OST_HCALL_DEBUG_PAYLOADS=1 logs guest payload bytes (the first words of every hcall and a
+ * printable dump of the unhandled ones). SENSITIVE: payloads carry the signed-in Google
+ * account, installed apps, notification text... Off by default; never for hcall 18/28
+ * (clipboard, ad id). */
+static bool bst_hcall_debug_payloads(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("OST_HCALL_DEBUG_PAYLOADS");
+        on = v && v[0] && strcmp(v, "0") != 0;
+    }
+    return on;
+}
+
+/* hcalls whose payload is never printed, debug switch or not: clipboard, ad id, account e-mails */
+static bool bst_hcall_secret(uint32_t m)
+{
+    return m == 18 || m == 20 || m == 23 || m == 28 || m == 32 || m == 33;
+}
+
+static const char *bst_hcall_name(uint32_t m)
+{
+    return (m < ARRAY_SIZE(bst_hcall_names) && bst_hcall_names[m]) ? bst_hcall_names[m] : "?";
+}
 
 static BstVmsgConn *bst_vmsg_get_conn(BstVmsgState *s, uint32_t cid)
 {
@@ -266,29 +327,48 @@ static bool gcal_is_move(const uint8_t *m, uint32_t len)
 
 /* queue a host call message; the latest accelerometer value, the latest clipboard text and
  * consecutive mouse moves replace the queued ones */
-static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t len)
+static bool bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t len)
 {
     if (len < 8 || len > VMSG_GCAL_MAX) {
-        return;
+        return false;
     }
     uint32_t op = ldl_le_p(m);
     for (unsigned i = s->gq_h; i != s->gq_t; i++) {
         unsigned k = i % VMSG_GCAL_SLOTS;
         uint32_t qop = ldl_le_p(s->gq[k]);
         if ((op == 0x3fc && qop == 0x3fc) || (op == 0x3f9 && qop == 0x3f9) ||
+            (op == 0x3ed && qop == 0x3ed) || (op == 0x3fe && qop == 0x3fe) ||
             (gcal_is_move(m, len) && gcal_is_move(s->gq[k], s->gq_len[k]) &&
              i + 1 == s->gq_t)) {
             memcpy(s->gq[k], m, len);
             s->gq_len[k] = len;
-            return;
+            return true;
         }
     }
     if (s->gq_t - s->gq_h >= VMSG_GCAL_SLOTS) {
-        /* full: drop the oldest call, but never the clipboard text (the front-end believes
-         * the guest has it); the 0x3f9 is at most one entry, so the next one goes then */
+        /* full: drop the oldest call of a kind that is a state or a stream (mouse, accelerometer,
+         * rotation, time sync, pointer flags). Never the clipboard text (the front-end believes
+         * the guest has it) and never a request with a completion (install, launch, locale,
+         * agent...): when only those are queued the new one is refused instead. The same
+         * holds the other way round: a state call (rotation, mouse button, accelerometer) can be
+         * refused while the queue is full of requests, and when nothing but button calls is
+         * queued the oldest one goes, which can drop a mouse press or release (pre-existing). */
         unsigned d = s->gq_h;
-        if (ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3f9) {
+        /* motion first (accelerometer values, mouse moves: the next one replaces them anyway),
+         * so a queued button press/release or rotation survives; then any other state call */
+        while (d != s->gq_t &&
+               !(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]) == 0x3fc ||
+                 gcal_is_move(s->gq[d % VMSG_GCAL_SLOTS], s->gq_len[d % VMSG_GCAL_SLOTS]))) {
             d++;
+        }
+        if (d == s->gq_t) {
+            d = s->gq_h;
+            while (d != s->gq_t && !ost_g_op_allowed(ldl_le_p(s->gq[d % VMSG_GCAL_SLOTS]))) {
+                d++;
+            }
+        }
+        if (d == s->gq_t) {
+            return false;
         }
         for (unsigned k = d - s->gq_h; k > 0; k--, d--) {   /* wrap-safe count */
             /* keep order: move the kept head up one */
@@ -301,6 +381,7 @@ static void bst_vmsg_gcal_queue_msg(BstVmsgState *s, const uint8_t *m, uint32_t 
     unsigned k = s->gq_t++ % VMSG_GCAL_SLOTS;
     memcpy(s->gq[k], m, len);
     s->gq_len[k] = len;
+    return true;
 }
 
 /* queue a call made of integers: {opcode, 4 * (n + 1), args...} */
@@ -328,8 +409,7 @@ static bool bst_vmsg_gcal_queue_clip(BstVmsgState *s, const uint8_t *txt, size_t
     stl_le_p(m + 8, (uint32_t)(len + 1));
     memcpy(m + 12, txt, len);
     m[12 + len] = 0;
-    bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(13 + len));
-    return true;
+    return bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(13 + len));
 }
 
 /* complete the parked gcal request if there is a call to send and the IRQ slot is free
@@ -354,6 +434,76 @@ static void bst_vmsg_gcal_kick(BstVmsgState *s)
 }
 
 static void ost_out_clip(BstVmsgState *s, const uint8_t *txt, size_t len);
+static void ost_out_line(BstVmsgState *s, const char *a, const char *b);
+
+/* gcall 0x3fe SynchronizeTime (docs/re/gcal_commands_spec.md 3.3): Nougat/Pie/Rvc take no
+ * arguments and the guest asks back with hcall 5; Tiramisu takes {u64 msecs UTC, zone} and
+ * needs a zone (nothing is sent before the front-end gave one) */
+static void bst_vmsg_sync_time(BstVmsgState *s)
+{
+    if (s->gcal_max >= 0x41b) {
+        uint8_t m[0x14 + VMSG_TZ_MAX];
+        size_t n = strlen(s->host_tz) + 1;
+
+        if (n < 2) {
+            return;
+        }
+        stl_le_p(m, 0x3fe);
+        stl_le_p(m + 4, (uint32_t)(0x14 + n));
+        stq_le_p(m + 8, (uint64_t)(g_get_real_time() / 1000));
+        stl_le_p(m + 0x10, (uint32_t)n);
+        memcpy(m + 0x14, s->host_tz, n);
+        bst_vmsg_gcal_queue_msg(s, m, (uint32_t)(0x14 + n));
+    } else {
+        uint32_t w[2] = { 0x3fe, 0 };
+        bst_vmsg_gcal_queue(s, w, 1);
+    }
+    bst_vmsg_gcal_kick(s);
+}
+
+/* Guest calls whose result or request the front-end wants, forwarded as "H <id> <base64 of
+ * the message after its 8-byte header>" (a longer one goes as "H <id> -", 4 KiB cap). The front-end parses them; they are
+ * never logged here. 26 OpenUrl (the front-end asks the user first), the completions of the
+ * gcalls it sends: 30 OnVibrate (pad rumble, NOTES 10ai.2), 35 locale, 38 install, 39 uninstall, 40 launch, 42 clear data, 49 stop,
+ * 54 custom orientation, 62 CommonCommand (code 10 only), 69 UI dump, 70 agent file
+ * transfer, 71 relaunch. */
+static bool bst_hcall_forwarded(uint32_t method)
+{
+    switch (method) {
+    case 26: case 30: case 35: case 38: case 39: case 40: case 42: case 49: case 54:
+    case 62: case 69: case 70: case 71:
+        return true;
+    }
+    return false;
+}
+
+static void bst_hcall_forward(BstVmsgState *s, uint32_t method, const uint8_t *in)
+{
+    uint8_t m[4096];
+    uint32_t ml = ldl_le_p(in + 4);                 /* the window is guest memory: read once */
+    uint32_t n;
+    gchar *b64, *head;
+
+    if (!s->input_open || ml < 8 || ml > VMSG_IN_SIZE) {
+        return;
+    }
+    n = MIN(ml - 8, (uint32_t)sizeof(m));
+    memcpy(m, in + 8, n);
+    if (ml - 8 > n) {                   /* too long to forward whole: the front-end fails fast */
+        gchar *h = g_strdup_printf("H %u -", method);
+        ost_out_line(s, h, NULL);
+        g_free(h);
+        return;
+    }
+    if (method == 62 && (n < 4 || ldl_le_p(m) != 10)) {
+        return;
+    }
+    b64 = g_base64_encode(m, n);
+    head = g_strdup_printf("H %u ", method);
+    ost_out_line(s, head, b64);
+    g_free(head);
+    g_free(b64);
+}
 
 static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
 {
@@ -396,14 +546,20 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         return;
     }
 
-    /* method 18 carries the clipboard: its payload words (the first 8 bytes of whatever was
-     * copied) must never be logged, the generic line below prints in+0x0c / in+0x10 */
+    /* Privacy: only the method id, its name and the lengths are logged. The payload words
+     * (the generic line used to print in+0x0c / in+0x10) can carry an e-mail address, an ad
+     * id or the first bytes of the clipboard; they are printed only with
+     * OST_HCALL_DEBUG_PAYLOADS=1, and never for 18, 20, 23, 28, 32, 33 (clipboard, ad id, account e-mails). */
     if (method != 18 && (method != 0 || s->reqlog < 20)) {
         s->reqlog += (method == 0);
         fprintf(stderr, "[bstvmsg] processRequest cid=%u goff=0x%x hoff=0x%x "
-            "method=%u msglen=%u bufLen=%u d3=%u tail=%u\n", c - s->conn,
-            c->guest_off, c->host_off, method, ldl_le_p(in + 0x04),
-            buf_len, ldl_le_p(in + 0x0c), ldl_le_p(in + 0x10));
+            "method=%u (%s) msglen=%u bufLen=%u", c - s->conn,
+            c->guest_off, c->host_off, method, bst_hcall_name(method),
+            ldl_le_p(in + 0x04), buf_len);
+        if (bst_hcall_debug_payloads() && !bst_hcall_secret(method)) {
+            fprintf(stderr, " d3=%u tail=%u", ldl_le_p(in + 0x0c), ldl_le_p(in + 0x10));
+        }
+        fputc(0x0a, stderr);
     }
 
     if (method == 24) {
@@ -509,6 +665,50 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
             fprintf(stderr, "[bstvmsg] hcal 68 isDeveloperMode -> %d\n", root);
         }
         stl_le_p(out + 0, root ? 1 : 0);
+        stl_le_p(out + 4, 0);           /* status: the guest wants value == 1 AND status == 0 */
+    } else if (method == 5) {
+        /* hcallGetTimeInfoRpc (docs/re/hcalls_spec.md 2, 4.2). Nougat/Pie/Rvc:
+         * [5][0x14][8][tzlen][tzlen]; reply u64 UTC msecs at out+0, the IANA zone at out+8
+         * (tzlen bytes), status at out+8+tzlen. The guest sets its clock and zone when status
+         * is 0 and the time non-zero, so a failure answers status 1 and time 0 (what a stale
+         * window used to decide by chance). Tiramisu: [5][8], status at out+0; the time
+         * then arrives as gcall 0x3fe. */
+        uint8_t m[0x14];
+        uint32_t ml, a, tzlen;
+
+        memcpy(m, in, sizeof(m));
+        ml = ldl_le_p(m + 4);
+        a = ldl_le_p(m + 8);
+        tzlen = ldl_le_p(m + 0xc);
+        if (ml >= 0x14) {
+            size_t zl = strlen(s->host_tz);
+
+            if (a == 8 && tzlen >= 1 && c->out_size >= 16 && tzlen <= c->out_size - 16) {
+                memset(out, 0, 8 + (size_t)tzlen + 4);
+                if (zl && zl < tzlen) {
+                    stq_le_p(out, (uint64_t)(g_get_real_time() / 1000));
+                    memcpy(out + 8, s->host_tz, zl);
+                } else {
+                    s->tz_unanswered = true;
+                    stl_le_p(out + 8 + tzlen, 1);   /* no zone: the guest keeps clock and zone */
+                }
+            } else {
+                stl_le_p(out + 0, 0);               /* malformed: time 0, nothing is set */
+                stl_le_p(out + 4, 0);
+            }
+        } else {
+            stl_le_p(out + 0, 0);
+            s->tz_unanswered = true;
+            if (s->host_tz[0]) {
+                s->tz_unanswered = false;
+                bst_vmsg_sync_time(s);
+            }
+        }
+        if (!(s->hc_logged[0] & (1ull << 5))) {
+            s->hc_logged[0] |= 1ull << 5;
+            fprintf(stderr, "[bstvmsg] hcal 5 GetTimeInfo: zone %s\n",
+                    s->host_tz[0] ? "answered" : "not known yet");
+        }
     } else if (method == 7) {
         /* Phase-77: hcallOnOrientationChangedRpc: [7][0xc][rotation 0..3]
          * (the generic "bufLen" slot carries the rotation). Reply: u32 0
@@ -554,11 +754,26 @@ static void bst_vmsg_process_request(BstVmsgState *s, BstVmsgConn *c)
         stl_le_p(out + buf_len + 4, 0);
         fprintf(stderr, "[bstvmsg] served GetProps respLen=%u -> hoff 0x%x\n",
                 resp_len, c->host_off);
-    } else if (buf_len != 0 && c->out_size >= 8 && buf_len <= c->out_size - 8) {
-        stl_le_p(out + buf_len, 0);
-        stl_le_p(out + buf_len + 4, 0xffffffffu);
-        fprintf(stderr, "[bstvmsg] rejected method=%u -> result=-1\n", method);
-        {   /* Phase-77: payload dump (printable) to identify host calls */
+    } else {
+        /* every other method: HD-Player's handler returns 0 at out+0 (hcallDecode 0x1402ddf20),
+         * and 68 also reads out+4. The old reject wrote at out+bufLen, which for most methods
+         * is the first argument and left out+0 stale (that is how IsAppLaunchAllowed and
+         * Android 13's su broke). Never write 2 to the poll word: the guest ioctl would fail
+         * and xdbgBreak() kills system_server. */
+        if (c->out_size >= 8) {
+            stl_le_p(out + 0, 0);
+            stl_le_p(out + 4, 0);
+        }
+        if (bst_hcall_forwarded(method)) {
+            bst_hcall_forward(s, method, in);
+        }
+        if (method < 128 && !(s->hc_logged[method / 64] & (1ull << (method % 64)))) {
+            s->hc_logged[method / 64] |= 1ull << (method % 64);
+            fprintf(stderr, "[bstvmsg] hcal %u (%s) answered 0%s\n", method,
+                    bst_hcall_name(method), bst_hcall_forwarded(method) ? ", forwarded" : "");
+        }
+        if (bst_hcall_debug_payloads() && !bst_hcall_secret(method)) {
+            /* OST_HCALL_DEBUG_PAYLOADS: printable payload dump (sensitive) */
             char txt[161];
             uint32_t ml = ldl_le_p(in + 0x04), i, n = 0;
             for (i = 0x14; i < 0x14 + ml && i < VMSG_IN_SIZE && n < 160; i++, n++) {
@@ -919,9 +1134,18 @@ static void bst_vmsg_input_event(DeviceState *dev, QemuConsole *src,
     case INPUT_EVENT_KIND_ABS: {
         InputMoveEvent *m = &evt->abs;
         if (m->axis == INPUT_AXIS_X) {
-            s->tx = m->value;
+            s->vx = m->value;
         } else if (m->axis == INPUT_AXIS_Y) {
-            s->ty = m->value;
+            s->vy = m->value;
+        }
+        if (src) {
+            /* from a console UI (VNC): the console shows the picture turned by the
+             * display rotation (bst_pgaipc pga_con_tick, NOTES 10ag.5), so the point is in
+             * turned coordinates; the native window (src NULL) already sends panel ones */
+            gr_view_to_panel(s->vx, s->vy, &s->tx, &s->ty);
+        } else {
+            s->tx = s->vx;
+            s->ty = s->vy;
         }
         if (s->tdown) {
             s->tdirty = true;
@@ -1047,7 +1271,8 @@ unsigned ost_input_buttons(void)
  * queue is empty; once in flight it is written like the rest, control lines queue behind it
  * and its bytes don't count against VMSG_OUTQ_MAX. A stalled front-end loses control lines
  * past VMSG_OUTQ_MAX rather than stalling QEMU. Every caller holds the BQL (MMIO handlers,
- * chardev callbacks, gr_render posts its input events with aio_bh_schedule_oneshot). */
+ * chardev callbacks; gr_render's input events and image-detection lines arrive through its
+ * ordered queue, drained by one main-loop bottom half or timer). */
 static gboolean ost_out_watch(void *do_not_use, GIOCondition cond, void *opaque);
 
 static bool ost_out_flush(BstVmsgState *s)
@@ -1208,6 +1433,33 @@ static void ost_input_reset(BstVmsgState *s)
     }
 }
 
+/* gm <op> <tok>...: see ost_gcal_typed.h (allow list, size limits, strict tokens). Strings are
+ * never logged (URLs, paths, text). A refused or dropped request tells the front-end ("E <op>")
+ * so that it does not wait for a completion that cannot come. */
+static void ost_gcal_typed(BstVmsgState *s, char *a)
+{
+    uint8_t m[OST_GCAL_MAX];
+    uint32_t len = 0;
+    char tag[OST_GCAL_TAG_MAX];
+    const char *why = ost_gcal_build(a, s->gcal_max, m, &len, tag);
+    uint32_t op = (uint32_t)strtoul(a, NULL, 10);
+
+    if (why) {
+        fprintf(stderr, "[bstvmsg] gm refused: %s\n", why);
+        if (strcmp(why, "bad opcode")) {        /* only an opcode that parsed cleanly is answered */
+            ost_input_printf(tag[0] ? "E %u %s" : "E %u", op, tag);
+        }
+        return;
+    }
+    if (!bst_vmsg_gcal_queue_msg(s, m, len)) {
+        fprintf(stderr, "[bstvmsg] gm op=0x%x dropped: the call queue is full\n", op);
+        ost_input_printf(tag[0] ? "E %u %s" : "E %u", op, tag);
+        return;
+    }
+    bst_vmsg_gcal_kick(s);
+    fprintf(stderr, "[bstvmsg] gm op=0x%x total=%u\n", op, len);
+}
+
 static void ost_input_line(BstVmsgState *s, char *l)
 {
     int id, x, y, v;
@@ -1248,6 +1500,17 @@ static void ost_input_line(BstVmsgState *s, char *l)
         uint32_t w[VMSG_GCAL_WORDS - 1];
         unsigned n = 0;
         char *p = l + 1, *end;
+        if (l[0] == 'g' && l[1] == 'm') {        /* gm <op> <tok>...: typed host call; gmax <n> */
+            if (!strncmp(l, "gmax ", 5)) {
+                unsigned long m = strtoul(l + 5, &end, 10);
+                if (end != l + 5 && m >= 0x412 && m <= 0x41b) {
+                    s->gcal_max = (uint32_t)m;
+                }
+            } else if (!strncmp(l, "gm ", 3)) {
+                ost_gcal_typed(s, l + 3);
+            }
+            return;
+        }
         if (l[0] == 'a') {
             w[n++] = 0x3fc;
         }
@@ -1259,8 +1522,9 @@ static void ost_input_line(BstVmsgState *s, char *l)
             w[n++] = (uint32_t)v;
             p = end;
         }
-        if (n >= 1 && w[0] >= 0x3e8 && w[0] <= 0x412 &&     /* gcallDecode's range */
-            w[0] != 0x3f9) {                    /* the clipboard text goes through "clip" only */
+        if (n >= 1 && w[0] == 0x3fe) {          /* SynchronizeTime: per-image form */
+            bst_vmsg_sync_time(s);
+        } else if (n >= 1 && w[0] <= s->gcal_max && ost_g_op_allowed(w[0])) {   /* what the front-end sends */
             bst_vmsg_gcal_queue(s, w, n);
             bst_vmsg_gcal_kick(s);
         }
@@ -1306,6 +1570,25 @@ static void ost_input_line(BstVmsgState *s, char *l)
         s->capbtn = (unsigned)v;
     } else if (!strncmp(l, "lock", 4) && sscanf(l + 4, "%d", &v) == 1) {
         gr_set_pointer_lock(v != 0);
+    } else if (!strncmp(l, "zone ", 5)) {
+        /* zone <IANA id>: the host's time zone, for GetTimeInfo and gcall 0x3fe. An unusable
+         * value clears it (the guest then keeps its own zone). A new zone is pushed to the
+         * guest, as is the first one when a hcall 5 had to be answered without. */
+        char *z = l + 5;
+        bool ok = *z != 0 && strlen(z) < VMSG_TZ_MAX;
+        for (char *q = z; ok && *q; q++) {
+            ok = g_ascii_isalnum(*q) || strchr("_+-/", *q);
+        }
+        if (!ok) {
+            z = (char *)"";
+        }
+        bool changed = strcmp(s->host_tz, z) != 0;
+        g_strlcpy(s->host_tz, z, sizeof(s->host_tz));
+        fprintf(stderr, "[bstvmsg] host time zone %s\n", s->host_tz[0] ? "set" : "cleared");
+        if (s->host_tz[0] && (changed || s->tz_unanswered)) {
+            s->tz_unanswered = false;
+            bst_vmsg_sync_time(s);
+        }
     } else if (!strncmp(l, "clipmode ", 9) && sscanf(l + 9, "%d", &v) == 1) {
         /* clipmode <bits>: 1 = host text may go to the guest, 2 = guest text to the host */
         s->clip_mode = (unsigned)v & (VMSG_CLIP_TO_GUEST | VMSG_CLIP_TO_HOST);
@@ -1332,12 +1615,78 @@ static int ost_input_can_read(void *opaque)
     return 4096;
 }
 
+static void ost_input_opened(BstVmsgState *s)
+{
+    s->input_open = true;
+    s->input_conn = false;
+    s->inlen = 0;
+    s->inover = false;
+    s->clip_mode = 0;                /* until the front-end says */
+    fprintf(stderr, "[bstvmsg] game controls connected%s\n",
+            s->token ? " (authenticated)" : "");
+    ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
+    ost_input_printf("O %d", gr_render_orientation() & 3);   /* the rotation the guest is at */
+    if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
+        ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
+    }
+}
+
+/* Unauthenticated: read nothing more, drop the connection from the timer (not from inside
+ * the chardev's read callback). */
+static void ost_auth_reject(BstVmsgState *s, const char *why)
+{
+    s->input_conn = false;
+    fprintf(stderr, "[bstvmsg] controls connection refused: %s\n", why);
+    timer_mod(s->auth_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+}
+
+static void ost_auth_expire(void *opaque)
+{
+    BstVmsgState *s = opaque;
+
+    if (s->input_open) {
+        return;
+    }
+    if (s->input_conn) {
+        s->input_conn = false;
+        fprintf(stderr, "[bstvmsg] controls connection refused: no auth within %d ms\n",
+                OST_AUTH_TIMEOUT_MS);
+    }
+    qemu_chr_fe_disconnect(&s->input);
+}
+
 static void ost_input_read(void *opaque, const uint8_t *buf, int size)
 {
     BstVmsgState *s = opaque;
 
     for (int i = 0; i < size; i++) {
         char c = (char)buf[i];
+        if (!s->input_open) {               /* the first line must be "auth <token>" */
+            if (!s->input_conn) {
+                return;                     /* refused: the drop is scheduled */
+            }
+            if (c == '\n') {
+                s->inbuf[s->inlen] = 0;
+                if (ost_auth_check(s->token, s->inbuf)) {
+                    timer_del(s->auth_timer);
+                    ost_input_opened(s);    /* the rest of buf is ordinary lines */
+                } else {
+                    ost_auth_reject(s, "wrong first line");
+                    return;
+                }
+            } else if (c != '\r') {
+                if (!ost_auth_byte_ok((unsigned char)c)) {
+                    ost_auth_reject(s, "control character in the first line");
+                    return;
+                }
+                if (s->inlen >= OST_TOKEN_MAX + 8) {
+                    ost_auth_reject(s, "overlong first line");
+                    return;
+                }
+                s->inbuf[s->inlen++] = c;
+            }
+            continue;
+        }
         if (c == '\n') {
             if (s->inover) {                     /* too long: dropped whole, never run cut */
                 fprintf(stderr, "[bstvmsg] controls line over %u bytes dropped\n",
@@ -1363,16 +1712,26 @@ static void ost_input_event(void *opaque, QEMUChrEvent ev)
     BstVmsgState *s = opaque;
 
     if (ev == CHR_EVENT_OPENED) {
-        s->input_open = true;
         s->inlen = 0;
         s->inover = false;
-        s->clip_mode = 0;                /* until the front-end says */
-        fprintf(stderr, "[bstvmsg] game controls connected\n");
-        ost_input_printf("F %d", ost_input_focus());   /* F lines go out only on changes */
-        if (s->gp_native_pkg[0]) {      /* the front-end missed hcall 22 while it was away */
-            ost_input_printf("N %d %s", s->gp_native, s->gp_native_pkg);
+        if (!s->token) {
+            ost_input_opened(s);
+            return;
         }
+        /* nothing in or out until the front-end proves it has the token */
+        s->input_open = false;
+        s->input_conn = true;
+        timer_mod(s->auth_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + OST_AUTH_TIMEOUT_MS);
     } else if (ev == CHR_EVENT_CLOSED) {
+        bool was_open = s->input_open;
+
+        s->input_conn = false;
+        if (s->auth_timer) {
+            timer_del(s->auth_timer);
+        }
+        if (!was_open) {
+            return;                         /* never authenticated: nothing to undo */
+        }
         s->input_open = false;
         s->clip_mode = 0;
         ost_out_reset(s);
@@ -1550,6 +1909,7 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     stl_le_p(s->shm + VMSG_SHM_IRQ_PENDING, 0xffffffffu);
     stl_le_p(s->shm + VMSG_SHM_CID, 0xffffffffu);
     s->gcal_wait = -1;
+    s->gcal_max = 0x412;            /* Nougat/Pie/Rvc; "gmax" raises it for Tiramisu */
 
     s->props_text = g_string_new(bst_vmsg_props_text);
     if (s->propsfile && *s->propsfile) {
@@ -1583,6 +1943,16 @@ static void bst_vmsg_realize(PCIDevice *pdev, Error **errp)
     qemu_add_machine_init_done_notifier(&s->init_done);
 
     s->outq = g_string_new(NULL);
+    if (s->tokenfile && *s->tokenfile) {
+        s->token = ost_auth_load(s->tokenfile, "bstvmsg", errp);
+        if (!s->token) {
+            return;
+        }
+    } else if (qemu_chr_fe_backend_connected(&s->input)) {
+        fprintf(stderr, "[bstvmsg] controls channel has no tokenfile: any local process "
+                "may connect\n");
+    }
+    s->auth_timer = timer_new_ms(QEMU_CLOCK_REALTIME, ost_auth_expire, s);
     if (qemu_chr_fe_backend_connected(&s->input)) {
         g_vmsg = s;
         qemu_chr_fe_set_handlers(&s->input, ost_input_can_read, ost_input_read,
@@ -1595,6 +1965,7 @@ static const Property bst_vmsg_props[] = {
     DEFINE_PROP_STRING("propsfile", BstVmsgState, propsfile),
     DEFINE_PROP_BOOL("touch-mt", BstVmsgState, touch_mt, false),
     DEFINE_PROP_CHR("input", BstVmsgState, input),
+    DEFINE_PROP_STRING("tokenfile", BstVmsgState, tokenfile),
 };
 
 static void bst_vmsg_class_init(ObjectClass *klass, const void *data)

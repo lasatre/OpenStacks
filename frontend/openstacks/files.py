@@ -56,6 +56,10 @@ def human(n: int) -> str:
     return str(n)
 
 
+
+# a drag needs its files before it starts: the fetch is bounded (NOTES 10af.11)
+DRAG_FETCH_MAX_S = 120.0
+
 class _Worker(QThread):
     """Runs queued (label, fn, on_done) jobs one at a time."""
     started_job = Signal(str)
@@ -129,11 +133,12 @@ class _List(QTreeWidget):
 
 class FileTransferDialog(QDialog):
     def __init__(self, adb: Adb, title: str, parent=None, start: str = HOME,
-                 shared_folder: str = "", shared_folder_ro: bool = False):
+                 shared_folder: str = "", shared_folder_ro: bool = False, agent=None):
         super().__init__(parent)
         self.adb = adb
         self.shared_folder = shared_folder      # host side of /mnt/windows/BstSharedFolder
         self.shared_folder_ro = shared_folder_ro
+        self.agent = agent               # () -> blocking agent call or None (Android 13), GUI thread only
         self.cwd = start
         self.history: list[str] = []
         self._tmp = Path(tempfile.mkdtemp(prefix="openstacks_drag_"))
@@ -314,9 +319,22 @@ class FileTransferDialog(QDialog):
             self.navigate(remote)
             return
         dest = host_downloads()
+        if not transfer.host_name_ok(e["name"]):    # never joined onto a host path
+            self.status.setText(f"{e['name']!r} can't be saved on this computer: "
+                                f"{transfer.host_name_problem(e['name'])}")
+            return
 
-        def done(_):
-            local = dest / e["name"]
+        def fetch():
+            # through pull_tree + place (NOTES 10af.3): adb never joins a guest name onto a
+            # host path, and an existing download is not overwritten ("x (2).jpg")
+            tmp = Path(tempfile.mkdtemp(dir=self._tmp))
+            try:
+                src, _ = transfer.pull_tree(self.adb, remote, tmp)    # a file: nothing inside
+                return transfer.place(src, dest)
+            finally:
+                transfer.rmtree(tmp)
+
+        def done(local):
             self.status.setText(f"Downloaded to {local}")
             try:                                  # open with the default app
                 if sys.platform == "win32":
@@ -326,7 +344,7 @@ class FileTransferDialog(QDialog):
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 pass
-        self._submit(f"Downloading {e['name']}", lambda: self.adb.pull(remote, dest), done)
+        self._submit(f"Downloading {e['name']}", fetch, done)
 
     def _sel_changed(self) -> None:
         has = bool(self.list.selectedItems())
@@ -344,8 +362,10 @@ class FileTransferDialog(QDialog):
         if not paths:
             return
 
+        agent = self.agent() if self.agent and self.shared_folder else None
+
         def job():
-            return transfer.upload(self.adb, self.shared_folder, paths, dest)
+            return transfer.upload(self.adb, self.shared_folder, paths, dest, agent=agent)
 
         def done(msg):
             self.status.setText(msg[:1].upper() + msg[1:])
@@ -376,32 +396,68 @@ class FileTransferDialog(QDialog):
         if not d:
             return
 
+        agent = (self.agent() if self.agent and self.shared_folder
+                 and not self.shared_folder_ro else None)
+
         def job():
             return transfer.export_files(self.adb, self.shared_folder, remotes, d,
-                                         read_only=self.shared_folder_ro)
+                                         read_only=self.shared_folder_ro, agent=agent)
         self._submit(f"Downloading {len(remotes)} item(s)", job,
                      lambda msg: self.status.setText(msg))
+
+    def _esc_pressed(self) -> bool:
+        """Esc held while this window is active (the drag fetch's cancel; Windows only, the
+        time bound covers the rest)."""
+        if sys.platform != "win32" or not self.isActiveWindow():
+            return False
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
 
     def pull_for_drag(self, remotes: list[str]) -> list[Path]:
         """Synchronous pull into a fresh temp folder (Explorer needs real files)."""
         out = Path(tempfile.mkdtemp(dir=self._tmp))
         bad = [r for r in remotes if not transfer.host_name_ok(posixpath.basename(r.rstrip("/")))]
         if bad:                  # never joined onto a host path ("..\\x", "C:x", "CON" ...)
-            self.status.setText(f"{posixpath.basename(bad[0])!r}: name not usable on this "
-                                "computer")
+            n = posixpath.basename(bad[0].rstrip("/"))
+            self.status.setText(f"{n!r} can't be saved on this computer: "
+                                f"{transfer.host_name_problem(n)}")
             return []
+        # the fetch runs in a worker thread while this loop keeps the window painting (a
+        # drag needs the files before it starts, so the call itself stays synchronous)
+        res: dict = {"skipped": 0, "err": None}
+        import threading
+        cancel = threading.Event()
+
+        def fetch():
+            try:
+                for r in remotes:             # names inside folders checked (NOTES 10af.3)
+                    if cancel.is_set():
+                        raise OSError("cancelled")
+                    _top, skipped = transfer.pull_tree(self.adb, r, out, cancel=cancel)
+                    res["skipped"] += len(skipped)
+            except (AdbError, OSError) as e:
+                res["err"] = e
+        th = threading.Thread(target=fetch, daemon=True)
         QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.status.setText(f"Fetching {len(remotes)} item(s) for drag...")
-        QApplication.processEvents()
+        self.status.setText(f"Fetching {len(remotes)} item(s) for drag (Esc cancels; "
+                            "bigger folders: use Download)...")
+        t_end = time.monotonic() + DRAG_FETCH_MAX_S
         try:
-            for r in remotes:
-                self.adb.pull(r, out)
-        except AdbError as e:
-            self.status.setText(f"drag failed: {e}")
-            return []
+            th.start()
+            while th.is_alive():
+                QApplication.processEvents()
+                if time.monotonic() > t_end or self._esc_pressed():
+                    cancel.set()          # the tar watchdog kills adb; the thread ends
+                th.join(0.03)
         finally:
             QApplication.restoreOverrideCursor()
-        self.status.setText("Drop into Explorer to save.")
+        if res["err"] is not None:
+            self.status.setText(f"drag failed: {res['err']}")
+            return []
+        self.status.setText("Drop into Explorer to save."
+                            + (f" {res['skipped']} entries inside folders skipped (links, "
+                               "unreadable, or names not usable on this computer)."
+                               if res["skipped"] else ""))
         return [out / posixpath.basename(r.rstrip("/")) for r in remotes
                 if transfer._child_of(out / posixpath.basename(r.rstrip("/")), out)]
 

@@ -1154,6 +1154,7 @@ static void vmmdev_realize(PCIDevice *pdev, Error **errp)
                 s->sf_name[i], s->sf_path[i], s->sf_ro[i] ? "read-only" : "read/write",
                 shfl_root_ok(s->sf_path[i]) ? "" : " [host folder missing now]");
     }
+    shfl_limits_init();         /* any share slot, or one added later: cheap, always */
 
     pci_config_set_interrupt_pin(pci_conf, 1);
     /* The vboxguest.ko id table requires subsystem vendor/device == 0/0

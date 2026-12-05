@@ -1,5 +1,24 @@
 {
+ "source": {
+  "url": "https://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_1796404528",
+  "stamp": 1796404528,
+  "packages_total": 5240,
+  "fetched": "2026-12-04"
+ },
  "packages": [
+  {
+   "pkgname": "com.abyss.igp",
+   "rules": [
+    {
+     "DialerDetect": "true",
+     "countries": "*",
+     "gameSettingDefault": "path=com.abyss.igp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
   {
    "pkgname": "com.activision.callofduty.shooter",
    "rules": [
@@ -12,6 +31,32 @@
      "oh": "false",
      "pbhl": "true",
      "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.aniplex.magia.exedra.en",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.aniplex.magia.exedra.jp",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
     }
    ]
   },
@@ -31,954 +76,13 @@
    ]
   },
   {
-   "pkgname": "com.bandainamcoent.ninjavoltage_app",
-   "rules": [
-    {
-     "XperfMode": "true",
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.150.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.com2us.acefishing.normal.freefull.google.global.android.common",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.dena.a12020519",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "hpm": "true",
-     "oems": "*",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.fingersoft.hcr2",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "soft": "*"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.garena.game.codm",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "pbhl": "true",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.mojang.minecraftpe",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "GLShaderWorkaround": "::2::location = 0, binding = ::binding = ::2::location = 1, binding = ::binding = ::2::#extension GL_EXT_texture_cube_map_array : require:: ::0::binding = 9::binding = 0::",
-     "android_images": "Pie64,Baklava64",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "gl_extensions": "GL_OES_standard_derivatives",
-     "hotfix": "true",
-     "mouseAction": "[{\"activity\": \"com.mojang.minecraftpe.MainActivity\",\"action\":\"enableNative\"}]",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.baram",
+   "pkgname": "com.applover.giftclick.giftclick",
    "rules": [
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.maplem.global",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.nsc.maplem",
-   "rules": [
-    {
-     "android_images": "Nougat64,Pie64,Rvc64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.9.100.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.plarium.raidlegends",
-   "rules": [
-    {
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "android_images": "Nougat32",
-     "countries": "*",
-     "googleSignInReqd": "true",
-     "hotfix": "true",
-     "hpp": "true",
-     "iagf": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.21.630.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.roblox.client",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "HardKeyBoard": "true",
-     "cameraSensor": "90",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "hotfix": "true",
-     "mouseAction": "[{\"activity\": \"com.roblox.client.game.ActivityGame\",\"action\": \"enableNative\"}]",
-     "oems": "nxt_mac2",
-     "prodversion_gte": "5.21.0.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.rovio.angrybirdstransformers",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.snapchat.android",
-   "rules": [
-    {
-     "AgaGlVersion": "3.0",
-     "FaceDisabled": "true",
-     "android_images": "Nougat32",
-     "cameraSensor": "90",
-     "countries": "*",
-     "hotfix": "true",
-     "modifyDispRotationVal": "true",
-     "mouseCursorStyle": "default",
-     "oems": "*",
-     "prodversion_gte": "5.13.0.0",
-     "small": "true"
-    },
-    {
-     "FaceDisabled": "true",
-     "android_images": "Pie64",
-     "cameraSensor": "90",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "modifyDispRotationVal": "true",
-     "mouseCursorStyle": "default",
-     "oems": "*",
-     "prodversion_gte": "5.11.100.0",
-     "small": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.square_enix.android_googleplay.dqtactj",
-   "rules": [
-    {
-     "GLIFBFilter": "true",
-     "android_images": "Nougat32",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    },
-    {
-     "GLIFBFilter": "true",
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.11.100.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.square_enix.android_googleplay.octopathj",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "astc": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.14.0.0",
-     "soft": "*",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.square_enix.dqxtools",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.boombeach",
-   "rules": [
-    {
-     "countries": "*",
-     "hard": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.boombeach*",
-   "rules": [
-    {
-     "countries": "*",
-     "hard": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.brawlstars",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "android_images": "Pie64,Rvc64,Baklava64",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "mouseCursorStyle": "moba",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.21.500.0",
-     "soft": "com.supercell.brawlstars/.GameApp"
-    },
-    {
-     "EnableImageDetection": "true",
-     "android_images": "Nougat64",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "mouseCursorStyle": "moba",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.10.0.0",
-     "soft": "com.supercell.brawlstars/.GameApp"
-    },
-    {
-     "EnableImageDetection": "true",
-     "countries": "US,CA,UK,AU,NZ",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "mouseCursorStyle": "moba",
-     "oems": "nxt",
-     "oh": "false",
-     "prodversion_gte": "5.21.100.0",
-     "showFeedbackPopup": "true",
-     "soft": "com.supercell.brawlstars/.GameApp"
-    },
-    {
-     "EnableImageDetection": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "mouseCursorStyle": "moba",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "soft": "com.supercell.brawlstars/.GameApp"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.clashofclans",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "immersive": "*",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.21.500.0",
-     "xprop": "true"
-    },
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "immersive": "*",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.10.210.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.clashroyale",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "US,CA,UK,AU,NZ",
-     "hard": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "nxt",
-     "oh": "true",
-     "prodversion_gte": "5.21.100.0",
-     "showFeedbackPopup": "true",
-     "xprop": "true"
-    },
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hard": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.11.42.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.hayday",
-   "rules": [
-    {
-     "countries": "US,CA,UK,AU,NZ",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "nxt",
-     "oh": "true",
-     "prodversion_gte": "5.21.100.0",
-     "showFeedbackPopup": "true"
-    },
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tencent.tmgp.kr.codm",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "XperfMode": "2",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "pbhl": "true",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tencent.tmgp.supercell.clashofclans",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.vng.codmvn",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.zhiliaoapp.musically",
-   "rules": [
-    {
-     "android_images": "Tiramisu64",
-     "cameraSensor": "90",
-     "countries": "*",
-     "hotfix": "true",
-     "modifyDispRotationVal": "true",
-     "mouseCursorStyle": "default",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.0.0.0",
-     "soft": "*"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.atm.vcon.jp",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.5.100.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.atm.vcon.ww",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.5.100.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.cygames.princessconnectredive",
-   "rules": [
-    {
-     "android_images": "Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.11.0.0",
-     "xprop": "true"
-    },
-    {
-     "android_images": "Pie64",
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.5.100.0",
-     "xprop": "true"
-    },
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "4.250.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.happyelements.boysm",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.happyelements.helios",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.mixi.monsterstrike",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.mixi.monsterstrikeTW",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.bm",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.pad",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.padEN",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.padHT",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.padKO",
-   "rules": [
-    {
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.camelgames.aoz",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.wildrift",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "XperfMode": "true",
-     "android_images": "Pie64,Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "shs": "128"
-    },
-    {
-     "EnableImageDetection": "true",
-     "XperfMode": "true",
-     "astc": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.0.0.0",
-     "shs": "128",
-     "zmpw": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.wildriftvn",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "astc": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.wildrifttw",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "EnableImageDetection": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "mouseCursorStyle": "default",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.YostarJP.BlueArchive",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.YostarJP.BlueArchive/files/DeviceOption,value={\"BGM\":{\"Mute\":1,\"Volume\":0.72},\"FXS\":{\"Mute\":1,\"Volume\":0.85},\"Voice\":{\"Mute\":1,\"Volume\":1.0},\"Master\":{\"Mute\":1,\"Volume\":1.0},\"Resolution\":0,\"FPS\":0,\"DrawcallMode\":1,\"AllowPostProcess\":1,\"AntiAliasing\":0,\"LetterBoxInBattle\":1,\"TitleVideoAudioId\":1,\"IsInitialized\":true}",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "shs": "128",
-     "zmpw": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.teamfighttactics",
-   "rules": [
-    {
-     "AgaGlVersion": "3.2",
-     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
-     "android_images": "Pie64,Rvc64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.pubg.imobile",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "EnableImageDetection": "true",
-     "FifoUiDisabled": "true",
-     "Gl_renderer": "Mali-G710",
-     "Gl_vendor": "arm",
-     "android_images": "Rvc64",
-     "countries": "*",
-     "gl_extensions": "GL_EXT_shader_io_blocks",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.1.0.0"
-    },
-    {
-     "AngleDisabled": "true",
-     "EnableImageDetection": "true",
-     "FifoUiDisabled": "true",
-     "Gl_renderer": "Mali-G710",
-     "Gl_vendor": "arm",
-     "android_images": "Pie64",
-     "countries": "*",
-     "gl_extensions": "GL_EXT_shader_io_blocks",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.1.0.0"
-    },
-    {
-     "AngleDisabled": "true",
-     "EnableImageDetection": "true",
-     "FifoUiDisabled": "true",
-     "Gl_renderer": "Mali-G710",
-     "Gl_vendor": "arm",
-     "countries": "*",
-     "gl_extensions": "GL_EXT_shader_io_blocks",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.1.0.0",
-     "zmpw": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.kart",
-   "rules": [
-    {
-     "abilist": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.lotr",
-   "rules": [
-    {
-     "Gl_renderer": "Adreno (TM) 650",
-     "Gl_vendor": "Qualcomm",
-     "astc": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.kakao.piccoma",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.bluearchive",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.nexon.bluearchive/files/DeviceOption,value={\"BGM\":{\"Mute\":1,\"Volume\":0.72},\"FXS\":{\"Mute\":1,\"Volume\":0.85},\"Voice\":{\"Mute\":1,\"Volume\":1.0},\"Resolution\":0,\"FPS\":0,\"DrawcallMode\":1,\"AllowPostProcess\":1,\"AntiAliasing\":0,\"LetterBoxInBattle\":1,\"Language\":\"En\",\"IsInitialized\":true}",
-     "GLShaderWorkaround": "::2::, rgba32f) highp uniform::) highp uniform::0::#extension GL_EXT_texture_buffer : require:: ::",
-     "XperfMode": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "hpp": "false",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.10.150.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.hypergryph.arknights.bilibili",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.hypergryph.arknights",
-   "rules": [
-    {
-     "arch": "x86",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "0.0.0.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.xd.TLglobal",
-   "rules": [
-    {
-     "UE4GLFlush": "true",
-     "android_images": "Nougat64,Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "true",
-     "prodversion_gte": "5.11.100.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.blizzard.diablo.immortal",
-   "rules": [
-    {
-     "EGLSurfaceIgnore": "true",
-     "GLIFBFilter": "true",
-     "android_images": "Pie64,Nougat64",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "gl_extensions": "GL_EXT_draw_buffers_indexed",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.11.100.0"
-    },
-    {
-     "EGLSurfaceIgnore": "true",
-     "GLIFBFilter": "true",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.11.100.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.namcobandaigames.spmoja010E",
-   "rules": [
-    {
-     "android_images": "Pie64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.namcobandaigames.spmoja010",
-   "rules": [
-    {
-     "android_images": "Pie64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.gungho.padRadar",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "swappy": "true",
-     "xprop": "true"
     }
    ]
   },
@@ -999,443 +103,7 @@
    ]
   },
   {
-   "pkgname": "com.youzu.bs",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tgc.sky.android",
-   "rules": [
-    {
-     "VkHostInfo": "2::apiver=110",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "hotfix": "true",
-     "oems": "nxt",
-     "prodversion_gte": "5.22.70.4505",
-     "vulkan": "true"
-    },
-    {
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "hotfix": "true",
-     "oems": "nxt,nxt_mac2",
-     "prodversion_gte": "5.10.150.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.carxtech.sr",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.dgames.g65002002.google",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g65002002.google/files/lccfg,value={\"qualityLevel\":2}",
-     "GLShaderWorkaround": "0::defined(GL_OES_EGL_image_external)::1::",
-     "GlNativeSyncDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.14.0.0"
-    },
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g65002002.google/files/lccfg,value={\"qualityLevel\":2}",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.sgra.dragon",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.sgra.dragon/files/XStorageData/local_1_GameConfig,value={\"local_1\": {\"version\": 3, \"usr_data\": {\"fps_setting\":2}}}",
-     "GlNativeSyncDisabled": "true",
-     "Gl_renderer": "Mali-G78",
-     "Gl_vendor": "arm",
-     "IntelDCFlush": "true",
-     "UnityFlicker": "1",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.ylhmt",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.11.100.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.clashmini",
-   "rules": [
-    {
-     "countries": "*",
-     "hard": "*",
-     "hotfix": "true",
-     "macrosDisabled": "true",
-     "oems": "*",
-     "oh": "true",
-     "pmf": "true",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.je.supersus",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.dgames.g85002002.google",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g85002002.google/files/lccfg,value={\"qualityLevel\":2}",
-     "GLShaderWorkaround": "0::defined(GL_OES_EGL_image_external)::1::",
-     "GlNativeSyncDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.14.0.0"
-    },
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g85002002.google/files/lccfg,value={\"qualityLevel\":2}",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.12.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.kabam.knights.legends",
-   "rules": [
-    {
-     "AgaGlVersion": "3.2",
-     "DefaultProfile": "path=/data/data/com.kabam.knights.legends/files/UnrealGame/KGame/KGame/Saved/Config/Android/KGraphicOptionInfo.ini,value=[/Script/KGame.KGraphicOptionInfo]\nbSaved=True\nbOverrideResolution=False\nSavedOptions=((EasySetup, 4),(Antialiasing, 1),(Hero3DPortrait, 0),(MobileEase_TextureQuality, 2),(MobileEase_ShadowQuality, 2),(MobileEase_EffectQuality, 1),(MobileEase_PostProcessQuality, 2),(MobileEase_GlobalIlluminationQuality, 3),(MobileEase_ReflectionQuality, 3),(MobileEase_ViewDistanceQuality, 2),(MobileEase_AntiAliasingQuality, 2),(MobileEase_FoliageQuality, 2),(MobileEase_ShadingQuality, 3),(FrameRate, 30),(DynamicResolution, 67),(VerticalSync, 1),(VolumetricCloud, 1),(VolumetricFog, 1),(SkyAtmosphere, 1),(MotionBlur, 3),(Bloom, 1),(AO, -1),(ToneMapping, 3),(Chromatic, 1),(DepthOfField, 1),(DirtMask, 1),(Vignette, 1),(ColorBlindOption, 0),(AdaptiveQuality, 0))\nBenchResult_QualityAverage=-1\nBenchResult_Gpu=-1.000000\nLastSavedVersion=89639",
-     "GLPB": "true",
-     "android_images": "Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "hpp": "true",
-     "oems": "*",
-     "prodversion_gte": "5.11.56.0"
-    },
-    {
-     "AgaGlVersion": "3.2",
-     "DefaultProfile": "path=/data/data/com.kabam.knights.legends/files/UnrealGame/KGame/KGame/Saved/Config/Android/KGraphicOptionInfo.ini,value=[/Script/KGame.KGraphicOptionInfo]\nbSaved=True\nbOverrideResolution=False\nSavedOptions=((EasySetup, 4),(Antialiasing, 1),(Hero3DPortrait, 0),(MobileEase_TextureQuality, 2),(MobileEase_ShadowQuality, 2),(MobileEase_EffectQuality, 1),(MobileEase_PostProcessQuality, 2),(MobileEase_GlobalIlluminationQuality, 3),(MobileEase_ReflectionQuality, 3),(MobileEase_ViewDistanceQuality, 2),(MobileEase_AntiAliasingQuality, 2),(MobileEase_FoliageQuality, 2),(MobileEase_ShadingQuality, 3),(FrameRate, 30),(DynamicResolution, 67),(VerticalSync, 1),(VolumetricCloud, 1),(VolumetricFog, 1),(SkyAtmosphere, 1),(MotionBlur, 3),(Bloom, 1),(AO, -1),(ToneMapping, 3),(Chromatic, 1),(DepthOfField, 1),(DirtMask, 1),(Vignette, 1),(ColorBlindOption, 0),(AdaptiveQuality, 0))\nBenchResult_QualityAverage=-1\nBenchResult_Gpu=-1.000000\nLastSavedVersion=89639",
-     "GLPB": "true",
-     "android_images": "Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "hpp": "true",
-     "oems": "*",
-     "prodversion_gte": "5.11.56.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.hermes.p6game*",
-   "rules": [
-    {
-     "AgaGlVersion": "3.2",
-     "FifoUiDisabled": "true",
-     "GLPB": "true",
-     "GLShaderWorkaround": "::2::uniform writeonly layout(rgba32f,::uniform writeonly layout(::2::#define device_allow_frame_buffer_fetch 1::#define device_allow_frame_buffer_fetch 0::",
-     "Gl_renderer": "Adreno (TM) 750",
-     "Gl_vendor": "Qualcomm",
-     "XperfMode": "true",
-     "countries": "*",
-     "gl_extensions": "GL_OES_get_program_binary",
-     "hotfix": "true",
-     "iagf": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "vms": "9663676416"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.square_enix.android_googleplay.octopathw",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "astc": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.13.0.0",
-     "soft": "*",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.wemade.nightcrows",
-   "rules": [
-    {
-     "AgaGlVersion": "3.2",
-     "GLPB": "true",
-     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
-     "abilist": "true",
-     "android_images": "Pie64,Rvc64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "false"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nekki.shadowfight",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tg.rydts.tw",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.nextninja.dimensions",
-   "rules": [
-    {
-     "GlNativeSyncDisabled": "true",
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.14.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.dgames.g15002002.android",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.gof.global",
-   "rules": [
-    {
-     "IntelDCFlush": "true",
-     "android_images": "Nougat32",
-     "countries": "*",
-     "gameSettingDefault": "path=com.gof.global.v2.playerprefs.xml,value=<int:__KEY_QUALITY_SETTING_LEVEL_USER__:4><int:__KEY_QUALITY_DEVICE_LEVEL__:3>",
-     "hotfix": "true",
-     "hpp": "false",
-     "oems": "*",
-     "prodversion_gte": "5.21.300.0"
-    },
-    {
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "cpu_core_freq": "1_3200000",
-     "gameSettingDefault": "path=com.gof.global.v2.playerprefs.xml,value=<int:__KEY_QUALITY_SETTING_LEVEL_USER__:4><int:__KEY_QUALITY_DEVICE_LEVEL__:3>",
-     "hotfix": "true",
-     "hpp": "false",
-     "oems": "*",
-     "prodversion_gte": "5.14.0.0"
-    },
-    {
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "cpu_core_freq": "1_3200000",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.proximabeta.mf.uamo",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.14.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.wwyy.youlongand",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.15.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.linegames.gm",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "GlNativeSyncDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tw.mf.uamo",
-   "rules": [
-    {
-     "AngleDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.opmw.eu",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.crunchyroll.opm",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.pwrd.opmwsea",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.epicgames.fortnite",
-   "rules": [
-    {
-     "GLPB": "true",
-     "android_images": "Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.eggypartyen",
-   "rules": [
-    {
-     "TTCDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.20.110.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.partyglobal",
-   "rules": [
-    {
-     "TTCDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.20.110.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.eggypartyhmt",
-   "rules": [
-    {
-     "TTCDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.20.110.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.com2us.imo.normal.freefull.google.global.android.common",
+   "pkgname": "com.asobimo.torerowa",
    "rules": [
     {
      "countries": "*",
@@ -1468,89 +136,44 @@
    ]
   },
   {
-   "pkgname": "com.linegames.uwo",
+   "pkgname": "com.axlebolt.standoff2",
    "rules": [
     {
+     "EnableImageDetection": "true",
+     "android_images": "Nougat32",
      "countries": "*",
+     "gl_extensions_ignore": "GL_ANDROID_extension_pack_es31a",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.wemade.nightcrowsglobal",
-   "rules": [
-    {
-     "GLPB": "true",
-     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
-     "abilist": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "nxt_mac2",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
+     "oh": "false",
+     "prodversion_gte": "5.22.101.0",
+     "shs": "128"
     },
     {
-     "GLPB": "true",
-     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
-     "abilist": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "false"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.dgames.g65002007.google",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.10.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netmarble.sololv",
-   "rules": [
-    {
-     "DefaultProfile": "path=/data/data/com.netmarble.sololv/shared_prefs/com.netmarble.sololv.v2.playerprefs.xml,value=<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <float name=\"KEY_GRAPHIC_OPTION_VoxelShadowOn\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShaderQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_TextureQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostDOFQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ScreenQuality\" value=\"3.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostBloomQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostBlurQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShadowResolution\" value=\"2048.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_FrameRate\" value=\"60.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasLight\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasStatic\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ParticleEffectQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_RenderScale\" value=\"0.7999992\" />\n    <float name=\"KEY_GRAPHIC_OPTION_CharQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShadowDistance\" value=\"40.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostEffectOn\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasDynamic\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LightQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_GrassDistance\" value=\"60.0\" />\n</map>\n",
-     "GlNativeSyncDisabled": "true",
-     "countries": "*",
-     "enableNativeGamePad": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.zynga.starwars.hunters",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.zynga.starwars.hunters/files/UE4Game/HuntersGame/HuntersGame/Saved/Config/Android/Game.ini,value=[/Script/HuntersMisc.HuntersDevicePreferences]FrontendSettings=(FrameRate=FPS_30,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)BattleSettings=(FrameRate=FPS_60,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)",
      "EnableImageDetection": "true",
-     "UE4GLFlush": "true",
+     "GLHostInfo": "enableEtc2ToDxt=0",
      "countries": "*",
-     "enableNativeGamePad": "true",
-     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.21.300.0"
+     "oh": "false",
+     "prodversion_gte": "5.0.0.0"
     },
     {
-     "DefaultProfile": "path=/sdcard/Android/data/com.zynga.starwars.hunters/files/UE4Game/HuntersGame/HuntersGame/Saved/Config/Android/Game.ini,value=[/Script/HuntersMisc.HuntersDevicePreferences]FrontendSettings=(FrameRate=FPS_30,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)BattleSettings=(FrameRate=FPS_60,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)",
-     "EnableImageDetection": "true",
-     "UE4GLFlush": "true",
+     "android_images": "Nougat64",
      "countries": "*",
-     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "hyperv",
+     "oh": "true",
+     "prodversion_gte": "5.0.0.0",
+     "swappy": "true"
+    },
+    {
+     "EnableImageDetection": "true",
+     "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "oh": "false",
+     "prodversion_gte": "4.250.0.0"
     }
    ]
   },
@@ -1567,32 +190,20 @@
    ]
   },
   {
-   "pkgname": "com.netmarble.raven2",
+   "pkgname": "com.bandainamcoent.ninjavoltage_app",
    "rules": [
     {
-     "DefaultProfile": "path=/sdcard/Android/data/com.netmarble.raven2/files/UE4Game/R2Client/R2Client/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=100.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=3sg.ShadowQuality=3sg.PostProcessQuality=3sg.TextureQuality=3sg.EffectsQuality=3sg.FoliageQuality=3sg.ShadingQuality=3[/Script/R2Client.R2GameUserSettings]WindowsDeviceGrade=-1SavedGraphicQualityLevel=3CurrentApplicationScaleLevel=0PlayerLimitIndex=2EffectVisibility=OnlyMeProxyHelmetVisibility=0ProxyPetVisibility=ByDistance1LocalPetVisibility=1SavedAntiAliasingQuality=3EnvInteraction=1bRemoteUIScaleEnabled=FalseUpscalingMode=OffUpscalingQuality=BalancedUpscalingSharpness=0.000000MobileFSRQualityMode=0UseVolumetricCloud=1UseSSGI=1bUseD3D12InGame=TruebUseLimitVRAM=TruefBrightness=5.000000ApplyDLSSVersion=1bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=3AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=60.000000DesiredScreenWidth=1280DesiredScreenHeight=720LastUserConfirmedDesiredScreenWidth=1280LastUserConfirmedDesiredScreenHeight=720LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False[D3DRHIPreference]bUseD3D12InGame=True[LimitPoolSizeToVRAM]bUseLimitVRAM=True[Brightness]fBrightness=5.000000",
-     "FifoUiDisabled": "true",
-     "GLIFBFilter": "true",
+     "XperfMode": "true",
+     "arch": "arm",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    },
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.netmarble.raven2/files/UE4Game/R2Client/R2Client/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=100.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=3sg.ShadowQuality=3sg.PostProcessQuality=3sg.TextureQuality=3sg.EffectsQuality=3sg.FoliageQuality=3sg.ShadingQuality=3[/Script/R2Client.R2GameUserSettings]WindowsDeviceGrade=-1SavedGraphicQualityLevel=3CurrentApplicationScaleLevel=0PlayerLimitIndex=2EffectVisibility=OnlyMeProxyHelmetVisibility=0ProxyPetVisibility=ByDistance1LocalPetVisibility=1SavedAntiAliasingQuality=3EnvInteraction=1bRemoteUIScaleEnabled=FalseUpscalingMode=OffUpscalingQuality=BalancedUpscalingSharpness=0.000000MobileFSRQualityMode=0UseVolumetricCloud=1UseSSGI=1bUseD3D12InGame=TruebUseLimitVRAM=TruefBrightness=5.000000ApplyDLSSVersion=1bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=3AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=60.000000DesiredScreenWidth=1280DesiredScreenHeight=720LastUserConfirmedDesiredScreenWidth=1280LastUserConfirmedDesiredScreenHeight=720LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False[D3DRHIPreference]bUseD3D12InGame=True[LimitPoolSizeToVRAM]bUseLimitVRAM=True[Brightness]fBrightness=5.000000",
-     "FifoUiDisabled": "true",
-     "GLIFBFilter": "true",
-     "android_images": "Rvc64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
+     "prodversion_gte": "5.10.150.0"
     }
    ]
   },
   {
-   "pkgname": "com.supercell.squad",
+   "pkgname": "com.bethsoft.falloutshelter",
    "rules": [
     {
      "countries": "*",
@@ -1603,226 +214,57 @@
    ]
   },
   {
-   "pkgname": "com.HoYoverse.Nap",
+   "pkgname": "com.bhk.newslgkr",
    "rules": [
     {
-     "countries": "US,CA,MY,PH,UK,AU,NZ,SG,TH,ID",
-     "enableNativeGamePad": "true",
+     "countries": "*",
+     "full": "true",
      "hotfix": "true",
-     "oems": "nxt",
-     "prodversion_gte": "5.0.0.0",
-     "showFeedbackPopup": "true",
-     "vulkan": "true"
-    },
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.blizzard.diablo.immortal",
+   "rules": [
     {
+     "EGLSurfaceIgnore": "true",
+     "GLIFBFilter": "true",
+     "android_images": "Pie64,Nougat64",
      "countries": "*",
      "enableNativeGamePad": "true",
+     "gl_extensions": "GL_EXT_draw_buffers_indexed",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
+     "prodversion_gte": "5.11.100.0"
+    },
+    {
+     "EGLSurfaceIgnore": "true",
+     "GLIFBFilter": "true",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.11.100.0"
     }
    ]
   },
   {
-   "pkgname": "com.HoYoverse.NapVn",
+   "pkgname": "com.bluestacks.home",
    "rules": [
     {
+     "GLHostInfo": "disableVAA=4",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tencent.nfsonline",
-   "rules": [
-    {
-     "DefaultProfile": "path=/data/data/com.tencent.nfsonline/files/UE4Game/SpeedGame/SpeedGame/Saved/Config/Android/SGSystemSetting.ini,value=[/Script/SGFramework.SGGameSettingDataConfig]\nMiddle_FPS=30\nHigh_FPS=30\nfImageValue=5\nfLastImageValue=5\nfDefaultResolution=1\nfDefaulScreenPercentage=90\nfDefaultMSAAQualityValue=1\nfDefaultShadowQualityValue=2\nfDynamicMSAAQualityValue=1\nfDynamicShadowQualityValue=0\nfMaterialQualityValue=0\nfDefaultImageValue=2\nfResolution=3.000000\nfInGameFPS=2\nfDefaultFPS=0\nfDefaultInGameFPS=1\nfFPS=0\nfHotBayFPS=1\nfDefaultHotBayFPS=0\nfOpenSawTooth=1.000000\nfDefaultOpenSawTooth=1\nfOpenShadow=1.000000\nfDefaultOpenShadow=1\nbTutorialEnable=True\nDefaultDOF=1\nDefaultBloom=1\nDefaultRR=1\nDefaultShadow=2\nSafeAreaScale=(Left=0.000000,Top=0.000000,Right=0.000000,Bottom=0.000000)\nFPSAllModeArray=(LobbyFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RaceFPSDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),MostWantedDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),BigWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),MWPreviewSceneDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RestAreaDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RallyFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=45),PCFpsDataCfg=(Low_FPS=60,Middle_FPS=60,High_FPS=60),AuroraRuntimeWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraRuntimeBlankDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraEditorWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraEditorBlankDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),CaptureFlagFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=45))\nPreSFXVolume=0.000000\nPreBGMVolume=0.000000\nPreEngineVolume=0.000000\nPreVoiceVolume=0.000000\nAllVolumeScale=1.000000\nfOpenAllVolume=1.000000\nfOpenBGMVolume=1.000000\nfOpenSFXVolume=1.000000\nfOpenEngineVolume=1.000000\nfOpenShake=0.000000\nfOpenVoiceVolume=1.000000\nEditorFPS=60.000000\nbCacheFile=True\nbAutoRecord=False\nbStudyVideo=False\nbCacheChat=False\nIsNeedHighFPS=False\nfDefaultMobileContentScaleFactor=0.000000\nDefaultMSAA=0\nfAdapter=0.000000\nUserDolbyState=1\nVioceAutoListen=1\nVioceAutoMute=0\niOpenRecord=0\nfGuideLineIndex=1\nIsOpenQuality=False\nIsLinkChangeSetting=False\nIsOpenAtmosphereActor=True\nIsOpenVoice=1\nVoiceReservedInTheBackground=0\niOpenAuxiliary=1\niOpenWXGameLive=1\niOpenNavigationResetTips=-1\niOpenMostWantedChasingAuxiliary=1\nBGMPercent=0.800000\nSFXPercent=0.800000\nEnginePercent=0.800000\nVoicePercent=0.500000\nbQuicklyCutSceneLevel=True\nPIELevelID=0\nbEnablePieLevelIDCached=True\nbIsVoiceBroadcast=True\nbFVAutoListen=True\nbFVAutoMute=False\nbFVNavigationAudio=True\nbCarFriendsAutoListen=True\nbCarFriendsAutoMute=False\nbAutoSaveVideo=False\nTimeStampRecord=0\nbCheckLoginAgreement=False\nbConfidentialityAgreeShowed=False\nStartRecord=0.000000\nTutorialIndex=0\nbMissionEnable=True\nbTutorialPrecache=True\nbPermissionStart=True\nFakeLoginId=\nbHaveCheckBirth=False\nChatVoiceSize=0\nShowRoomVehicleCount=3\nbRPCProfilingLightMode=True\nbReplayRecordingEnabledInRacingGame=True\nServerCurPageIdx=0\nReplayPageIdx=1\nbIgnoreQueryBeforeLoad=False\nbFirstMostWantedGuide=True\nEnterTheMostWantedNum=0\nMostWantedUnLockSafeHouseNum=0\nMostWantedPlayedCnt=0\nTrackTaskID=0\nModuleLockOn=False\nDrivingLiencesLevel=0\nNpcGameInfoPanelRecord=0.000000\nbKingOfTrackGuide=True\nbOpenDriftTips=True\nBWChallengeRestartBtnTipsShowTimes=5\nBallonTipsShowTime=0\nBallonFocusTime=0\nbEnableNFS22Effect=1\nbResourcesDownloadBubble=False\nbResourcesDownloadEntrance=False\nbSelectedWiFiNetwork=True\nbAssetDownloadFinish=False\nBattlePassFirstInFlag=()\nShowShortCutInfoOnUnlock=True\nbEnableGameKeyDisplay=True\nbHideControllBtn=False\nbWeeklyTaskGuideShowed=False\niDateFormat=0\niDateSeparate=0\nAuroraCameraMoveSpeed=-1.000000\nAuroraCameraFollowItem=-1\nbAuroraGridMeshAdsorption=True\nbIsStackItemOpen=True\nbEnableAdsorption=True\nAuroraGridMeshLineSize=1.000000\nbAuroraGridMeshCustomAdaptSize=False\nbAuroraGridMeshHide=False\nbEnableAbilityCameraEffect=True\nbAuroraEnableAttachLayers=True\nIsOpenQuickLogin=False\nAuroraCenterUISelectTab=0\nSettingStyle=-1\nbCarCDN=True\nbUGCCDN=True\nbOtherCDN=False\nbUGCPlayCache=False\nbUGCCreateCache=False\nLastCleanResVersion=\nbDynamicPerformanceAdapter=0\nIsFirstPlayGame=False\nbIsUserAdult=True\nCurrentDirServerType=0\n\n\n",
-     "FifoUiDisabled": "true",
-     "GLHostInfo": "disableVIF=0",
-     "GLMBRH": "true",
-     "GLShaderWorkaround": "::2::#extension GL_EXT_texture_buffer : require:: ::2::#extension GL_OES_shader_image_atomic : require:: ::",
-     "GLUBPerf": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.sugarfun.gp.sea.lzgwy",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vms": "9663676416"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.gametree.gp.jp.lzgwy",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vms": "9663676416"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.vnggames.ghoststory",
-   "rules": [
-    {
-     "countries": "*",
-     "gameSettingDefault": "path=com.vnggames.ghoststory.v2.playerprefs.xml,value=<int:mumu_outchat_open:-1>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",
-   "rules": [
-    {
-     "android_images": "Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.fun.lastwar.gp",
-   "rules": [
-    {
-     "countries": "*",
-     "gameSettingDefault": "path=com.fun.lastwar.gp.v2.playerprefs.xml,value=<int:QualitySetting.PostProcess.Tonemapping:3><int:QualitySetting.PostProcess.DepthOfField:3><int:QualitySetting.PostProcess.Vignette:3><int:UnityGraphicsQuality:2><int:QualitySetting.PostProcess.ColorAdjustments:3><int:QualitySetting.Resolution:3><int:QualitySetting.PostProcess.LiftGammaGain:3><int:QualitySetting.ShaderLOD:3><int:QualitySetting.PostProcess.Bloom:3><int:SCENE_GRAPHIC_LEVEL:3><int:QualitySetting.Terrain:3>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.t2ksports.myteam",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.klj.gptw",
-   "rules": [
-    {
-     "countries": "*",
-     "gameSettingDefault": "path=com.klj.gptw.v2.playerprefs.xml,value=<int:role_info_picture_quality:2>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.pokemon.pokemontcgp",
-   "rules": [
-    {
-     "android_images": "Rvc64,Tiramisu64",
-     "countries": "*",
-     "extractNativeLibs": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.22.60.0",
-     "vulkan": "true"
+     "prodversion_gte": "5.22.252.1000"
     },
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.rebelskies.android.rebelskies",
-   "rules": [
-    {
-     "GlNativeSyncDisabled": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "soft": "com.rebelskies.android.rebelskies/com.apportable.activity.VerdeActivity"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.wemadeconnect.aos.mir2destiny",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
      "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riot.FFGSSea",
-   "rules": [
-    {
-     "DefaultProfile": "path=/sdcard/Android/data/com.riot.FFGSSea/files/gameConfig,value=[game_setting]m_LodConfigVersion = 1m_DisplayMode = 4m_FramePerSecondSetting = 2m_ResolutionSetting = 3",
-     "countries": "*",
-     "extractNativeLibs": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.ponekorea.google",
-   "rules": [
-    {
-     "DialerDetect": "true",
-     "countries": "*",
-     "gameSettingDefault": "path=com.ponekorea.google.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "shs": "128"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.Chillgaming.oneState",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "GLMBRH": "true",
-     "GLShaderWorkaround": "::3::} TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}\tTGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}  TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}    TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::_HistogramBuffer_type _HistogramBuffer_buf[];::uint _HistogramBuffer_buf[][1];::3::.value[::[::2::#extension GL_EXT_texture_buffer : require::#extension GL_EXT_texture_buffer : enable::2::#extension GL_EXT_texture_buffer:require::#extension GL_EXT_texture_buffer:enable::2::#extension GL_EXT_texture_buffer :require::#extension GL_EXT_texture_buffer :enable::2::#extension GL_EXT_texture_buffer: require::#extension GL_EXT_texture_buffer: enable::",
-     "XperfMode": "1",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "false"
     }
    ]
   },
@@ -1914,21 +356,7 @@
    ]
   },
   {
-   "pkgname": "jp.co.happyelements.rxr",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "kr.co.psynet",
+   "pkgname": "com.camelgames.aoz",
    "rules": [
     {
      "countries": "*",
@@ -1939,233 +367,25 @@
    ]
   },
   {
-   "pkgname": "com.tencent.sqsd",
-   "rules": [
-    {
-     "arch": "arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.linegames.uwogl",
+   "pkgname": "com.carxtech.sr",
    "rules": [
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.h73.jhqyna",
-   "rules": [
-    {
-     "GLMBRH": "true",
-     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.colopl.isekai",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.wemade.ymir",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.run.tower.defense",
-   "rules": [
-    {
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    },
-    {
-     "IntelDCFlush": "true",
-     "android_images": "Pie64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.aniplex.magia.exedra.en",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.aniplex.magia.exedra.jp",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.devcat.mm",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
+     "prodversion_gte": "5.10.0.0",
      "vulkan": "true"
     }
    ]
   },
   {
-   "pkgname": "jp.goodsmile.touhoulostword_android",
+   "pkgname": "com.cedargames.mysterytown",
    "rules": [
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.playwith.rohan2.kr",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.mayhem.ugwob",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.justgame.jails",
-   "rules": [
-    {
-     "UE4GLFlush": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.abyss.igp",
-   "rules": [
-    {
-     "DialerDetect": "true",
-     "countries": "*",
-     "gameSettingDefault": "path=com.abyss.igp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netease.h73hmt",
-   "rules": [
-    {
-     "GLMBRH": "true",
-     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.ubisoft.princeofpersia.thelostcrown.mobile.action.adventure.platform",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.t2ksports.myteam2k25",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.proxima.dfm",
-   "rules": [
-    {
-     "Gl_renderer": "Adreno (TM) 830",
-     "Gl_vendor": "Qualcomm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
     }
    ]
   },
@@ -2181,15 +401,49 @@
    ]
   },
   {
-   "pkgname": "com.hermes.p6gameos",
+   "pkgname": "com.Chillgaming.oneState",
    "rules": [
     {
-     "countries": "TH,PH,ID,MY,SG,AU",
+     "EnableImageDetection": "true",
+     "GLMBRH": "true",
+     "GLShaderWorkaround": "::3::} TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}\tTGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}  TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::}    TGSM0[256];::} bst_unused_TGSM0;shared uint TGSM0[256][1];::3::_HistogramBuffer_type _HistogramBuffer_buf[];::uint _HistogramBuffer_buf[][1];::3::.value[::[::2::#extension GL_EXT_texture_buffer : require::#extension GL_EXT_texture_buffer : enable::2::#extension GL_EXT_texture_buffer:require::#extension GL_EXT_texture_buffer:enable::2::#extension GL_EXT_texture_buffer :require::#extension GL_EXT_texture_buffer :enable::2::#extension GL_EXT_texture_buffer: require::#extension GL_EXT_texture_buffer: enable::",
+     "XperfMode": "1",
+     "countries": "*",
      "hotfix": "true",
-     "oems": "nxt",
+     "oems": "*",
      "prodversion_gte": "5.0.0.0",
-     "showFeedbackPopup": "true"
-    },
+     "vulkan": "false"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.com2us.acefishing.normal.freefull.google.global.android.common",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.com2us.es.android.google.kr.normal",
+   "rules": [
+    {
+     "Gl_renderer": "Mali-G725",
+     "Gl_vendor": "Arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.com2us.imo.normal.freefull.google.global.android.common",
+   "rules": [
     {
      "countries": "*",
      "hotfix": "true",
@@ -2199,12 +453,34 @@
    ]
   },
   {
-   "pkgname": "com.phantasy.enigp",
+   "pkgname": "com.com2us.thestarlight.android.google.kr.normal",
    "rules": [
     {
-     "DialerDetect": "true",
      "countries": "*",
-     "gameSettingDefault": "path=com.phantasy.enigp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.crunchyroll.bleachsoulres",
+   "rules": [
+    {
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "gameSettingDefault": "path=com.crunchyroll.bleachsoulres.v2.playerprefs.xml,value=<string:APPSETTING_QUALITY_FXQUALITY:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_BLOOM:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_RESOLUTION:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_DESTRUCTION:type%3Dnumber%2Cvalue%3D4><string:IS_USER_APPSETTING_QUALITY_LEVEL:type%3Dboolean%2Cvalue%3Dtrue><string:APPSETTING_QUALITY_SCENE:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_PROCESSING:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_DISTORTION:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_CHARACTER:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_PPAA2:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_PLANARREFECTIOR:type%3Dnumber%2Cvalue%3D2><string:APPSETTING_QUALITY_FRAMERATE:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_SHADOWQUALITY:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_LEVEL:type%3Dnumber%2Cvalue%3D0><string:APPSETTING_QUALITY_PPAA:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_TEXTUREQUALITY:type%3Dnumber%2Cvalue%3D4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.crunchyroll.opm",
+   "rules": [
+    {
+     "countries": "*",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
@@ -2248,154 +524,6 @@
    ]
   },
   {
-   "pkgname": "com.tencent.nikke",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "small": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.lang.lang",
-   "rules": [
-    {
-     "android_images": "tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.22.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.garena.game.df",
-   "rules": [
-    {
-     "Gl_renderer": "Adreno (TM) 730",
-     "Gl_vendor": "Qualcomm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.teamfighttacticstw",
-   "rules": [
-    {
-     "AgaGlVersion": "3.2",
-     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
-     "android_images": "Pie64,Rvc64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.netmarble.arthdal",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.ea.game.simcitymobile_row",
-   "rules": [
-    {
-     "GLShaderWorkaround": "::4::finalFog.a = clamp(0.0, 1.0, finalFog.a)::finalFog.a = clamp(finalFog.a, 0.0, 1.0)::",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.lcfield.growth_pt",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "0.0.0.0",
-     "small": "true",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.applover.giftclick.giftclick",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.xd.etheria.gp.glb",
-   "rules": [
-    {
-     "GLPB": "true",
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "UE4GLFlush": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.qidian.Int.reader",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.racoondigi.jqhw",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.racoondigi.hwlpl",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
    "pkgname": "com.crystal.vnad*",
    "rules": [
     {
@@ -2432,28 +560,6 @@
    ]
   },
   {
-   "pkgname": "com.nexon.mod",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.HirayaDev.RanMobile",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
    "pkgname": "com.cygames.umamusume",
    "rules": [
     {
@@ -2467,7 +573,7 @@
    ]
   },
   {
-   "pkgname": "com.Level5.YWP",
+   "pkgname": "com.dearu.bubble.stars",
    "rules": [
     {
      "countries": "*",
@@ -2478,7 +584,19 @@
    ]
   },
   {
-   "pkgname": "net.wooga.junes_journey_hidden_object_mystery_game",
+   "pkgname": "com.dena.a12020519",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "hpm": "true",
+     "oems": "*",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.devsisters.crg",
    "rules": [
     {
      "countries": "*",
@@ -2489,68 +607,78 @@
    ]
   },
   {
-   "pkgname": "com.netmarble.rfnext",
+   "pkgname": "com.dgames.g15002002.android",
    "rules": [
     {
-     "Gl_renderer": "Mali-G72",
-     "Gl_vendor": "arm",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.10.0.0"
     }
    ]
   },
   {
-   "pkgname": "com.netease.h73na.rz",
+   "pkgname": "com.dgames.g65002002.google",
    "rules": [
     {
-     "GLMBRH": "true",
-     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.gravityus.roinfinite.aos",
-   "rules": [
-    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g65002002.google/files/lccfg,value={\"qualityLevel\":2}",
+     "GLShaderWorkaround": "0::defined(GL_OES_EGL_image_external)::1::",
+     "GlNativeSyncDisabled": "true",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.smilegate.l9asia.stove.google",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.bluestacks.home",
-   "rules": [
-    {
-     "GLHostInfo": "disableVAA=4",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.22.252.1000"
+     "oh": "false",
+     "prodversion_gte": "5.14.0.0"
     },
     {
+     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g65002002.google/files/lccfg,value={\"qualityLevel\":2}",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.dgames.g65002007.google",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.10.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.dgames.g85002002.google",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g85002002.google/files/lccfg,value={\"qualityLevel\":2}",
+     "GLShaderWorkaround": "0::defined(GL_OES_EGL_image_external)::1::",
+     "GlNativeSyncDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.14.0.0"
+    },
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.dgames.g85002002.google/files/lccfg,value={\"qualityLevel\":2}",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ea.game.simcitymobile_row",
+   "rules": [
+    {
+     "GLShaderWorkaround": "::4::finalFog.a = clamp(0.0, 1.0, finalFog.a)::finalFog.a = clamp(finalFog.a, 0.0, 1.0)::",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
@@ -2559,174 +687,11 @@
    ]
   },
   {
-   "pkgname": "com.netmarble.thered",
+   "pkgname": "com.epicgames.fortnite",
    "rules": [
     {
-     "Gl_renderer": "Mali-G72",
-     "Gl_vendor": "Arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "nxt,nxt_mac2",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nintendo.zaba",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "kr.co.millie.millieshelf",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.gu3.oradora",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.xd.etheria.gp.asia",
-   "rules": [
-    {
-     "DefaultProfile": "path=/data/data/com.xd.etheria.gp.asia/files/UE4Game/GameUE_cpp/GameUE_cpp/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=72.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=2sg.ShadowQuality=2sg.PostProcessQuality=4sg.TextureQuality=2sg.EffectsQuality=4sg.FoliageQuality=3sg.ShadingQuality=4[/Script/GameUE.GameUEUserSettings]GameSoundLevel=1GameSoundMainValue=100GameSoundBGMValue=100GameSoundFXValue=100GameSoundVoiceValue=100GameInputPresetKeyboard=0GameInputPresetGamepad=0GameInputPresetTouch=0GameInputCustomKeyboard=(InputType=MouseAndKeyboard,RemapInputInfo=())GameInputCustomGamepad=(InputType=Gamepad,RemapInputInfo=())GameInputCustomTouch=(InputType=Touch,RemapInputInfo=())GameConfigVersion=1GameQualityLevel=-1GameResolutionQuality=4GameResolutionScale=100GameAntiAliasingMethod=3GameModelQuality=2GameParticleQuality=2GameMaterialQuality=4GameAntiAliasingQuality=1GamePostprocessQuality=2GameShadowQuality=2GameUpsamplingMethod=0GameSharpenStrength=10GameEnableVRS=FalseGameTargetFPS=60GameEnableDOF=1GameEnableOutline=1GameMovieMode=0ContentScaleFactor=1.500000GameEnableMobileSSR=FalseOldDefaultQualityLevel=4bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=5AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=0.000000DesiredScreenWidth=1152DesiredScreenHeight=645LastUserConfirmedDesiredScreenWidth=1152LastUserConfirmedDesiredScreenHeight=645LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False",
      "GLPB": "true",
-     "Gl_renderer": "Adreno (TM) 640",
-     "Gl_vendor": "Qualcomm",
-     "UE4GLFlush": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.supercell.moco",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.smilegate.chaoszero.stove.google",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.hybeim.architect",
-   "rules": [
-    {
-     "Gl_renderer": "Mali-G72",
-     "Gl_vendor": "Arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.crunchyroll.bleachsoulres",
-   "rules": [
-    {
-     "IntelDCFlush": "true",
-     "countries": "*",
-     "gameSettingDefault": "path=com.crunchyroll.bleachsoulres.v2.playerprefs.xml,value=<string:APPSETTING_QUALITY_FXQUALITY:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_BLOOM:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_RESOLUTION:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_DESTRUCTION:type%3Dnumber%2Cvalue%3D4><string:IS_USER_APPSETTING_QUALITY_LEVEL:type%3Dboolean%2Cvalue%3Dtrue><string:APPSETTING_QUALITY_SCENE:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_PROCESSING:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_DISTORTION:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_CHARACTER:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_PPAA2:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_PLANARREFECTIOR:type%3Dnumber%2Cvalue%3D2><string:APPSETTING_QUALITY_FRAMERATE:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_SHADOWQUALITY:type%3Dnumber%2Cvalue%3D4><string:APPSETTING_QUALITY_LEVEL:type%3Dnumber%2Cvalue%3D0><string:APPSETTING_QUALITY_PPAA:type%3Dnumber%2Cvalue%3D3><string:APPSETTING_QUALITY_TEXTUREQUALITY:type%3Dnumber%2Cvalue%3D4>",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.roblox.client.vnggames",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.axlebolt.standoff2",
-   "rules": [
-    {
-     "EnableImageDetection": "true",
-     "android_images": "Nougat32",
-     "countries": "*",
-     "gl_extensions_ignore": "GL_ANDROID_extension_pack_es31a",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.22.101.0",
-     "shs": "128"
-    },
-    {
-     "EnableImageDetection": "true",
-     "GLHostInfo": "enableEtc2ToDxt=0",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "5.0.0.0"
-    },
-    {
-     "android_images": "Nougat64",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "hyperv",
-     "oh": "true",
-     "prodversion_gte": "5.0.0.0",
-     "swappy": "true"
-    },
-    {
-     "EnableImageDetection": "true",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "oh": "false",
-     "prodversion_gte": "4.250.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.ma",
-   "rules": [
-    {
+     "android_images": "Pie64",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
@@ -2746,34 +711,24 @@
    ]
   },
   {
-   "pkgname": "com.asobimo.torerowa",
+   "pkgname": "com.fingersoft.hcr2",
    "rules": [
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.0.0.0",
+     "soft": "*"
     }
    ]
   },
   {
-   "pkgname": "com.t2ksports.myteam2k26v2",
+   "pkgname": "com.fun.lastwar.gp",
    "rules": [
     {
      "countries": "*",
+     "gameSettingDefault": "path=com.fun.lastwar.gp.v2.playerprefs.xml,value=<int:QualitySetting.PostProcess.Tonemapping:3><int:QualitySetting.PostProcess.DepthOfField:3><int:QualitySetting.PostProcess.Vignette:3><int:UnityGraphicsQuality:2><int:QualitySetting.PostProcess.ColorAdjustments:3><int:QualitySetting.Resolution:3><int:QualitySetting.PostProcess.LiftGammaGain:3><int:QualitySetting.ShaderLOD:3><int:QualitySetting.PostProcess.Bloom:3><int:SCENE_GRAPHIC_LEVEL:3><int:QualitySetting.Terrain:3>",
      "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.goodsmile.paradisebattle",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
      "oems": "*",
      "prodversion_gte": "5.0.0.0",
      "xprop": "true"
@@ -2781,7 +736,19 @@
    ]
   },
   {
-   "pkgname": "com.itoxi.aos.rasalastw",
+   "pkgname": "com.gameloft.gangstaronline",
+   "rules": [
+    {
+     "FifoUiDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.gamespark.topking.gp",
    "rules": [
     {
      "countries": "*",
@@ -2792,35 +759,14 @@
    ]
   },
   {
-   "pkgname": "com.itoxi.aos.rasalas",
+   "pkgname": "com.gametree.gp.jp.lzgwy",
    "rules": [
     {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.tencent.stc.cfl",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.vnggames.cfl.crossfirelegends",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.0.0.0",
+     "vms": "9663676416"
     }
    ]
   },
@@ -2849,11 +795,60 @@
    ]
   },
   {
-   "pkgname": "com.scopely.monopolygo",
+   "pkgname": "com.garena.game.codm",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "pbhl": "true",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.garena.game.df",
+   "rules": [
+    {
+     "Gl_renderer": "Adreno (TM) 730",
+     "Gl_vendor": "Qualcomm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.gof.global",
    "rules": [
     {
      "IntelDCFlush": "true",
+     "android_images": "Nougat32",
      "countries": "*",
+     "gameSettingDefault": "path=com.gof.global.v2.playerprefs.xml,value=<int:__KEY_QUALITY_SETTING_LEVEL_USER__:4><int:__KEY_QUALITY_DEVICE_LEVEL__:3>",
+     "hotfix": "true",
+     "hpp": "false",
+     "oems": "*",
+     "prodversion_gte": "5.21.300.0"
+    },
+    {
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "cpu_core_freq": "1_3200000",
+     "gameSettingDefault": "path=com.gof.global.v2.playerprefs.xml,value=<int:__KEY_QUALITY_SETTING_LEVEL_USER__:4><int:__KEY_QUALITY_DEVICE_LEVEL__:3>",
+     "hotfix": "true",
+     "hpp": "false",
+     "oems": "*",
+     "prodversion_gte": "5.14.0.0"
+    },
+    {
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "cpu_core_freq": "1_3200000",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
@@ -2861,7 +856,7 @@
    ]
   },
   {
-   "pkgname": "com.karmangames.pinochle",
+   "pkgname": "com.gravityus.roinfinite.aos",
    "rules": [
     {
      "countries": "*",
@@ -2872,7 +867,83 @@
    ]
   },
   {
-   "pkgname": "com.ncsoft.aion2",
+   "pkgname": "com.h73.jhqyna",
+   "rules": [
+    {
+     "GLMBRH": "true",
+     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.hermes.p6game*",
+   "rules": [
+    {
+     "AgaGlVersion": "3.2",
+     "FifoUiDisabled": "true",
+     "GLPB": "true",
+     "GLShaderWorkaround": "::2::uniform writeonly layout(rgba32f,::uniform writeonly layout(::2::#define device_allow_frame_buffer_fetch 1::#define device_allow_frame_buffer_fetch 0::",
+     "Gl_renderer": "Adreno (TM) 750",
+     "Gl_vendor": "Qualcomm",
+     "XperfMode": "true",
+     "countries": "*",
+     "gl_extensions": "GL_OES_get_program_binary",
+     "hotfix": "true",
+     "iagf": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "vms": "9663676416"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.hermes.p6gameos",
+   "rules": [
+    {
+     "countries": "TH,PH,ID,MY,SG,AU",
+     "hotfix": "true",
+     "oems": "nxt",
+     "prodversion_gte": "5.0.0.0",
+     "showFeedbackPopup": "true"
+    },
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.hidea.cat",
+   "rules": [
+    {
+     "android_images": "Tiramisu64",
+     "countries": "*",
+     "extractNativeLibs": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    },
+    {
+     "android_images": "Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.HirayaDev.RanMobile",
    "rules": [
     {
      "countries": "*",
@@ -2883,7 +954,52 @@
    ]
   },
   {
-   "pkgname": "com.karmangames.spades",
+   "pkgname": "com.hortor.juliancysj",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.HoYoverse.Nap",
+   "rules": [
+    {
+     "countries": "US,CA,MY,PH,UK,AU,NZ,SG,TH,ID",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "nxt",
+     "prodversion_gte": "5.0.0.0",
+     "showFeedbackPopup": "true",
+     "vulkan": "true"
+    },
+    {
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.HoYoverse.NapVn",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.HoYoverse.Planet",
    "rules": [
     {
      "countries": "*",
@@ -2909,6 +1025,190 @@
    ]
   },
   {
+   "pkgname": "com.hybeim.architect",
+   "rules": [
+    {
+     "Gl_renderer": "Mali-G72",
+     "Gl_vendor": "Arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.hypergryph.arknights",
+   "rules": [
+    {
+     "arch": "x86",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.hypergryph.arknights.bilibili",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.itoxi.aos.rasalas",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.itoxi.aos.rasalastw",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.je.supersus",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.justgame.jails",
+   "rules": [
+    {
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.kabam.knights.legends",
+   "rules": [
+    {
+     "AgaGlVersion": "3.2",
+     "DefaultProfile": "path=/data/data/com.kabam.knights.legends/files/UnrealGame/KGame/KGame/Saved/Config/Android/KGraphicOptionInfo.ini,value=[/Script/KGame.KGraphicOptionInfo]\nbSaved=True\nbOverrideResolution=False\nSavedOptions=((EasySetup, 4),(Antialiasing, 1),(Hero3DPortrait, 0),(MobileEase_TextureQuality, 2),(MobileEase_ShadowQuality, 2),(MobileEase_EffectQuality, 1),(MobileEase_PostProcessQuality, 2),(MobileEase_GlobalIlluminationQuality, 3),(MobileEase_ReflectionQuality, 3),(MobileEase_ViewDistanceQuality, 2),(MobileEase_AntiAliasingQuality, 2),(MobileEase_FoliageQuality, 2),(MobileEase_ShadingQuality, 3),(FrameRate, 30),(DynamicResolution, 67),(VerticalSync, 1),(VolumetricCloud, 1),(VolumetricFog, 1),(SkyAtmosphere, 1),(MotionBlur, 3),(Bloom, 1),(AO, -1),(ToneMapping, 3),(Chromatic, 1),(DepthOfField, 1),(DirtMask, 1),(Vignette, 1),(ColorBlindOption, 0),(AdaptiveQuality, 0))\nBenchResult_QualityAverage=-1\nBenchResult_Gpu=-1.000000\nLastSavedVersion=89639",
+     "GLPB": "true",
+     "android_images": "Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "hpp": "true",
+     "oems": "*",
+     "prodversion_gte": "5.11.56.0"
+    },
+    {
+     "AgaGlVersion": "3.2",
+     "DefaultProfile": "path=/data/data/com.kabam.knights.legends/files/UnrealGame/KGame/KGame/Saved/Config/Android/KGraphicOptionInfo.ini,value=[/Script/KGame.KGraphicOptionInfo]\nbSaved=True\nbOverrideResolution=False\nSavedOptions=((EasySetup, 4),(Antialiasing, 1),(Hero3DPortrait, 0),(MobileEase_TextureQuality, 2),(MobileEase_ShadowQuality, 2),(MobileEase_EffectQuality, 1),(MobileEase_PostProcessQuality, 2),(MobileEase_GlobalIlluminationQuality, 3),(MobileEase_ReflectionQuality, 3),(MobileEase_ViewDistanceQuality, 2),(MobileEase_AntiAliasingQuality, 2),(MobileEase_FoliageQuality, 2),(MobileEase_ShadingQuality, 3),(FrameRate, 30),(DynamicResolution, 67),(VerticalSync, 1),(VolumetricCloud, 1),(VolumetricFog, 1),(SkyAtmosphere, 1),(MotionBlur, 3),(Bloom, 1),(AO, -1),(ToneMapping, 3),(Chromatic, 1),(DepthOfField, 1),(DirtMask, 1),(Vignette, 1),(ColorBlindOption, 0),(AdaptiveQuality, 0))\nBenchResult_QualityAverage=-1\nBenchResult_Gpu=-1.000000\nLastSavedVersion=89639",
+     "GLPB": "true",
+     "android_images": "Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "hpp": "true",
+     "oems": "*",
+     "prodversion_gte": "5.11.56.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.kakaogames.rom",
+   "rules": [
+    {
+     "countries": "*",
+     "extractNativeLibs": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.karmangames.pinochle",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.karmangames.spades",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.klab.heroaca.united.survival",
+   "rules": [
+    {
+     "android_images": "Pie64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.klj.gptw",
+   "rules": [
+    {
+     "countries": "*",
+     "gameSettingDefault": "path=com.klj.gptw.v2.playerprefs.xml,value=<int:role_info_picture_quality:2>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.lang.lang",
+   "rules": [
+    {
+     "android_images": "tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.22.0.0"
+    }
+   ]
+  },
+  {
    "pkgname": "com.launcher.brgame",
    "rules": [
     {
@@ -2921,10 +1221,23 @@
    ]
   },
   {
-   "pkgname": "com.smilegate.bubblyz.stove.google",
+   "pkgname": "com.lcfield.growth_pt",
    "rules": [
     {
-     "VkHostInfo": "4::maxCompressLayers=1",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "small": "true",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.Level5.YWP",
+   "rules": [
+    {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
@@ -2933,7 +1246,20 @@
    ]
   },
   {
-   "pkgname": "com.dearu.bubble.stars",
+   "pkgname": "com.linegames.gm",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "GlNativeSyncDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.linegames.uwo",
    "rules": [
     {
      "countries": "*",
@@ -2944,7 +1270,191 @@
    ]
   },
   {
-   "pkgname": "com.newleaf.app.android.victor",
+   "pkgname": "com.linegames.uwogl",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.mayhem.ugwob",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.mojang.minecraftpe",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "GLShaderWorkaround": "::2::location = 0, binding = ::binding = ::2::location = 1, binding = ::binding = ::2::#extension GL_EXT_texture_cube_map_array : require:: ::0::binding = 9::binding = 0::",
+     "android_images": "Pie64,Baklava64",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "gl_extensions": "GL_OES_standard_derivatives",
+     "hotfix": "true",
+     "mouseAction": "[{\"activity\": \"com.mojang.minecraftpe.MainActivity\",\"action\":\"enableNative\"}]",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.namcobandaigames.spmoja010",
+   "rules": [
+    {
+     "android_images": "Pie64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.namcobandaigames.spmoja010E",
+   "rules": [
+    {
+     "android_images": "Pie64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ncsoft.aion2",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nekki.shadowfight",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.10.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.eggypartyen",
+   "rules": [
+    {
+     "TTCDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.20.110.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.eggypartyhmt",
+   "rules": [
+    {
+     "TTCDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.20.110.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.h73hmt",
+   "rules": [
+    {
+     "GLMBRH": "true",
+     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.h73na.rz",
+   "rules": [
+    {
+     "GLMBRH": "true",
+     "GLShaderWorkaround": "::7::, rgba32f) uniform::) uniform::",
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.lotr",
+   "rules": [
+    {
+     "Gl_renderer": "Adreno (TM) 650",
+     "Gl_vendor": "Qualcomm",
+     "astc": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.partyglobal",
+   "rules": [
+    {
+     "TTCDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.20.110.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netease.ylhmt",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.11.100.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netmarble.arthdal",
    "rules": [
     {
      "countries": "*",
@@ -2968,24 +1478,36 @@
    ]
   },
   {
-   "pkgname": "jp.goodsmile.nekoconne",
+   "pkgname": "com.netmarble.raven2",
    "rules": [
     {
+     "DefaultProfile": "path=/sdcard/Android/data/com.netmarble.raven2/files/UE4Game/R2Client/R2Client/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=100.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=3sg.ShadowQuality=3sg.PostProcessQuality=3sg.TextureQuality=3sg.EffectsQuality=3sg.FoliageQuality=3sg.ShadingQuality=3[/Script/R2Client.R2GameUserSettings]WindowsDeviceGrade=-1SavedGraphicQualityLevel=3CurrentApplicationScaleLevel=0PlayerLimitIndex=2EffectVisibility=OnlyMeProxyHelmetVisibility=0ProxyPetVisibility=ByDistance1LocalPetVisibility=1SavedAntiAliasingQuality=3EnvInteraction=1bRemoteUIScaleEnabled=FalseUpscalingMode=OffUpscalingQuality=BalancedUpscalingSharpness=0.000000MobileFSRQualityMode=0UseVolumetricCloud=1UseSSGI=1bUseD3D12InGame=TruebUseLimitVRAM=TruefBrightness=5.000000ApplyDLSSVersion=1bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=3AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=60.000000DesiredScreenWidth=1280DesiredScreenHeight=720LastUserConfirmedDesiredScreenWidth=1280LastUserConfirmedDesiredScreenHeight=720LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False[D3DRHIPreference]bUseD3D12InGame=True[LimitPoolSizeToVRAM]bUseLimitVRAM=True[Brightness]fBrightness=5.000000",
+     "FifoUiDisabled": "true",
      "GLIFBFilter": "true",
      "countries": "*",
      "hotfix": "true",
-     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    },
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.netmarble.raven2/files/UE4Game/R2Client/R2Client/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=100.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=3sg.ShadowQuality=3sg.PostProcessQuality=3sg.TextureQuality=3sg.EffectsQuality=3sg.FoliageQuality=3sg.ShadingQuality=3[/Script/R2Client.R2GameUserSettings]WindowsDeviceGrade=-1SavedGraphicQualityLevel=3CurrentApplicationScaleLevel=0PlayerLimitIndex=2EffectVisibility=OnlyMeProxyHelmetVisibility=0ProxyPetVisibility=ByDistance1LocalPetVisibility=1SavedAntiAliasingQuality=3EnvInteraction=1bRemoteUIScaleEnabled=FalseUpscalingMode=OffUpscalingQuality=BalancedUpscalingSharpness=0.000000MobileFSRQualityMode=0UseVolumetricCloud=1UseSSGI=1bUseD3D12InGame=TruebUseLimitVRAM=TruefBrightness=5.000000ApplyDLSSVersion=1bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=3AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=60.000000DesiredScreenWidth=1280DesiredScreenHeight=720LastUserConfirmedDesiredScreenWidth=1280LastUserConfirmedDesiredScreenHeight=720LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False[D3DRHIPreference]bUseD3D12InGame=True[LimitPoolSizeToVRAM]bUseLimitVRAM=True[Brightness]fBrightness=5.000000",
+     "FifoUiDisabled": "true",
+     "GLIFBFilter": "true",
+     "android_images": "Rvc64",
+     "countries": "*",
+     "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
+     "vulkan": "true"
     }
    ]
   },
   {
-   "pkgname": "com.gameloft.gangstaronline",
+   "pkgname": "com.netmarble.rfnext",
    "rules": [
     {
-     "FifoUiDisabled": "true",
+     "Gl_renderer": "Mali-G72",
+     "Gl_vendor": "arm",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
@@ -2994,7 +1516,995 @@
    ]
   },
   {
-   "pkgname": "com.cedargames.mysterytown",
+   "pkgname": "com.netmarble.sololv",
+   "rules": [
+    {
+     "DefaultProfile": "path=/data/data/com.netmarble.sololv/shared_prefs/com.netmarble.sololv.v2.playerprefs.xml,value=<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <float name=\"KEY_GRAPHIC_OPTION_VoxelShadowOn\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShaderQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_TextureQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostDOFQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ScreenQuality\" value=\"3.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostBloomQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostBlurQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShadowResolution\" value=\"2048.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_FrameRate\" value=\"60.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasLight\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasStatic\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ParticleEffectQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_RenderScale\" value=\"0.7999992\" />\n    <float name=\"KEY_GRAPHIC_OPTION_CharQuality\" value=\"2.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_ShadowDistance\" value=\"40.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_PostEffectOn\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LODBiasDynamic\" value=\"0.9\" />\n    <float name=\"KEY_GRAPHIC_OPTION_LightQuality\" value=\"1.0\" />\n    <float name=\"KEY_GRAPHIC_OPTION_GrassDistance\" value=\"60.0\" />\n</map>\n",
+     "GlNativeSyncDisabled": "true",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.netmarble.thered",
+   "rules": [
+    {
+     "Gl_renderer": "Mali-G72",
+     "Gl_vendor": "Arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "nxt,nxt_mac2",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.newleaf.app.android.victor",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.baram",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.bluearchive",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.nexon.bluearchive/files/DeviceOption,value={\"BGM\":{\"Mute\":1,\"Volume\":0.72},\"FXS\":{\"Mute\":1,\"Volume\":0.85},\"Voice\":{\"Mute\":1,\"Volume\":1.0},\"Resolution\":0,\"FPS\":0,\"DrawcallMode\":1,\"AllowPostProcess\":1,\"AntiAliasing\":0,\"LetterBoxInBattle\":1,\"Language\":\"En\",\"IsInitialized\":true}",
+     "GLShaderWorkaround": "::2::, rgba32f) highp uniform::) highp uniform::0::#extension GL_EXT_texture_buffer : require:: ::",
+     "XperfMode": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "hpp": "false",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.10.150.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.devcat.mm",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.devcat.mm.tw",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.kart",
+   "rules": [
+    {
+     "abilist": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.ma",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.maplem.global",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.mod",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nexon.nsc.maplem",
+   "rules": [
+    {
+     "android_images": "Nougat64,Pie64,Rvc64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.9.100.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.nintendo.zaba",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.opmw.eu",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.phantasy.enigp",
+   "rules": [
+    {
+     "DialerDetect": "true",
+     "countries": "*",
+     "gameSettingDefault": "path=com.phantasy.enigp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.plarium.raidlegends",
+   "rules": [
+    {
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "android_images": "Nougat32",
+     "countries": "*",
+     "googleSignInReqd": "true",
+     "hotfix": "true",
+     "hpp": "true",
+     "iagf": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.21.630.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.playwith.rohan2.kr",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ponekorea.google",
+   "rules": [
+    {
+     "DialerDetect": "true",
+     "countries": "*",
+     "gameSettingDefault": "path=com.ponekorea.google.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ponesea.gp",
+   "rules": [
+    {
+     "DialerDetect": "true",
+     "countries": "*",
+     "gameSettingDefault": "path=com.ponesea.gp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.proxima.dfm",
+   "rules": [
+    {
+     "Gl_renderer": "Adreno (TM) 830",
+     "Gl_vendor": "Qualcomm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.proximabeta.mf.uamo",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.14.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.pubg.imobile",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "EnableImageDetection": "true",
+     "FifoUiDisabled": "true",
+     "Gl_renderer": "Mali-G710",
+     "Gl_vendor": "arm",
+     "android_images": "Rvc64",
+     "countries": "*",
+     "gl_extensions": "GL_EXT_shader_io_blocks",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.1.0.0"
+    },
+    {
+     "AngleDisabled": "true",
+     "EnableImageDetection": "true",
+     "FifoUiDisabled": "true",
+     "Gl_renderer": "Mali-G710",
+     "Gl_vendor": "arm",
+     "android_images": "Pie64",
+     "countries": "*",
+     "gl_extensions": "GL_EXT_shader_io_blocks",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.1.0.0"
+    },
+    {
+     "AngleDisabled": "true",
+     "EnableImageDetection": "true",
+     "FifoUiDisabled": "true",
+     "Gl_renderer": "Mali-G710",
+     "Gl_vendor": "arm",
+     "countries": "*",
+     "gl_extensions": "GL_EXT_shader_io_blocks",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.1.0.0",
+     "zmpw": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.pwrd.opmwsea",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.qidian.Int.reader",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.racoondigi.hwlpl",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.racoondigi.jqhw",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.rebelskies.android.rebelskies",
+   "rules": [
+    {
+     "GlNativeSyncDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "soft": "com.rebelskies.android.rebelskies/com.apportable.activity.VerdeActivity"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riot.FFGSSea",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.riot.FFGSSea/files/gameConfig,value=[game_setting]m_LodConfigVersion = 1m_DisplayMode = 4m_FramePerSecondSetting = 2m_ResolutionSetting = 3",
+     "countries": "*",
+     "extractNativeLibs": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.teamfighttactics",
+   "rules": [
+    {
+     "AndroidImage": "Baklava64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "polar",
+     "prodversion_gte": "5.0.0.0"
+    },
+    {
+     "AgaGlVersion": "3.2",
+     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
+     "android_images": "Pie64,Rvc64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.teamfighttactics.pbe",
+   "rules": [
+    {
+     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.teamfighttacticstw",
+   "rules": [
+    {
+     "AgaGlVersion": "3.2",
+     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
+     "android_images": "Pie64,Rvc64,Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.wildrift",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "XperfMode": "true",
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "shs": "128"
+    },
+    {
+     "EnableImageDetection": "true",
+     "XperfMode": "true",
+     "astc": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.0.0.0",
+     "shs": "128",
+     "zmpw": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.wildrifttw",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "EnableImageDetection": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "mouseCursorStyle": "default",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.riotgames.league.wildriftvn",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "astc": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.roblox.client",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "HardKeyBoard": "true",
+     "cameraSensor": "90",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "mouseAction": "[{\"activity\": \"com.roblox.client.game.ActivityGame\",\"action\": \"enableNative\"}]",
+     "oems": "nxt_mac2",
+     "prodversion_gte": "5.21.0.0",
+     "shs": "128"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.roblox.client.vnggames",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.rovio.angrybirdstransformers",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.run.tower.defense",
+   "rules": [
+    {
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    },
+    {
+     "IntelDCFlush": "true",
+     "android_images": "Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ryzmedia.tatasky",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.scopely.monopolygo",
+   "rules": [
+    {
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.seasun.snowbreak.google",
+   "rules": [
+    {
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.sgra.dragon",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.sgra.dragon/files/XStorageData/local_1_GameConfig,value={\"local_1\": {\"version\": 3, \"usr_data\": {\"fps_setting\":2}}}",
+     "GlNativeSyncDisabled": "true",
+     "Gl_renderer": "Mali-G78",
+     "Gl_vendor": "arm",
+     "IntelDCFlush": "true",
+     "UnityFlicker": "1",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.10.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.smilegate.bubblyz.stove.google",
+   "rules": [
+    {
+     "VkHostInfo": "4::maxCompressLayers=1",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.smilegate.chaoszero.stove.google",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.smilegate.eclipse.stove.google",
+   "rules": [
+    {
+     "Gl_renderer": "Mali-G725",
+     "Gl_vendor": "Arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.smilegate.l9asia.stove.google",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.snapchat.android",
+   "rules": [
+    {
+     "AgaGlVersion": "3.0",
+     "FaceDisabled": "true",
+     "android_images": "Nougat32",
+     "cameraSensor": "90",
+     "countries": "*",
+     "hotfix": "true",
+     "modifyDispRotationVal": "true",
+     "mouseCursorStyle": "default",
+     "oems": "*",
+     "prodversion_gte": "5.13.0.0",
+     "small": "true"
+    },
+    {
+     "FaceDisabled": "true",
+     "android_images": "Pie64",
+     "cameraSensor": "90",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "modifyDispRotationVal": "true",
+     "mouseCursorStyle": "default",
+     "oems": "*",
+     "prodversion_gte": "5.11.100.0",
+     "small": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.square_enix.android_googleplay.dqtactj",
+   "rules": [
+    {
+     "GLIFBFilter": "true",
+     "android_images": "Nougat32",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    },
+    {
+     "GLIFBFilter": "true",
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.11.100.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.square_enix.android_googleplay.octopathj",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "astc": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.14.0.0",
+     "soft": "*",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.square_enix.android_googleplay.octopathw",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "astc": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.13.0.0",
+     "soft": "*",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.square_enix.dqxtools",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.sugarfun.gp.sea.lzgwy",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vms": "9663676416"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.boombeach",
+   "rules": [
+    {
+     "countries": "*",
+     "hard": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.boombeach*",
+   "rules": [
+    {
+     "countries": "*",
+     "hard": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.brawlstars",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "android_images": "Pie64,Rvc64,Baklava64",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "mouseCursorStyle": "moba",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.21.500.0",
+     "soft": "com.supercell.brawlstars/.GameApp"
+    },
+    {
+     "EnableImageDetection": "true",
+     "android_images": "Nougat64",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "mouseCursorStyle": "moba",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.10.0.0",
+     "soft": "com.supercell.brawlstars/.GameApp"
+    },
+    {
+     "EnableImageDetection": "true",
+     "countries": "US,CA,UK,AU,NZ",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "mouseCursorStyle": "moba",
+     "oems": "nxt",
+     "oh": "false",
+     "prodversion_gte": "5.21.100.0",
+     "showFeedbackPopup": "true",
+     "soft": "com.supercell.brawlstars/.GameApp"
+    },
+    {
+     "EnableImageDetection": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "mouseCursorStyle": "moba",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "soft": "com.supercell.brawlstars/.GameApp"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.clashmini",
+   "rules": [
+    {
+     "countries": "*",
+     "hard": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "pmf": "true",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.clashofclans",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "immersive": "*",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.21.500.0",
+     "xprop": "true"
+    },
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "immersive": "*",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.10.210.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.clashroyale",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "US,CA,UK,AU,NZ",
+     "hard": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "nxt",
+     "oh": "true",
+     "prodversion_gte": "5.21.100.0",
+     "showFeedbackPopup": "true",
+     "xprop": "true"
+    },
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hard": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.11.42.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.hayday",
+   "rules": [
+    {
+     "countries": "US,CA,UK,AU,NZ",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "nxt",
+     "oh": "true",
+     "prodversion_gte": "5.21.100.0",
+     "showFeedbackPopup": "true"
+    },
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "macrosDisabled": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.moco",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.supercell.squad",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.t2ksports.myteam",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.t2ksports.myteam2k25",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.t2ksports.myteam2k26v2",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.igfit",
    "rules": [
     {
      "countries": "*",
@@ -3020,7 +2530,61 @@
    ]
   },
   {
-   "pkgname": "com.wemade.ymirglobal",
+   "pkgname": "com.tencent.nfsonline",
+   "rules": [
+    {
+     "DefaultProfile": "path=/data/data/com.tencent.nfsonline/files/UE4Game/SpeedGame/SpeedGame/Saved/Config/Android/SGSystemSetting.ini,value=[/Script/SGFramework.SGGameSettingDataConfig]\nMiddle_FPS=30\nHigh_FPS=30\nfImageValue=5\nfLastImageValue=5\nfDefaultResolution=1\nfDefaulScreenPercentage=90\nfDefaultMSAAQualityValue=1\nfDefaultShadowQualityValue=2\nfDynamicMSAAQualityValue=1\nfDynamicShadowQualityValue=0\nfMaterialQualityValue=0\nfDefaultImageValue=2\nfResolution=3.000000\nfInGameFPS=2\nfDefaultFPS=0\nfDefaultInGameFPS=1\nfFPS=0\nfHotBayFPS=1\nfDefaultHotBayFPS=0\nfOpenSawTooth=1.000000\nfDefaultOpenSawTooth=1\nfOpenShadow=1.000000\nfDefaultOpenShadow=1\nbTutorialEnable=True\nDefaultDOF=1\nDefaultBloom=1\nDefaultRR=1\nDefaultShadow=2\nSafeAreaScale=(Left=0.000000,Top=0.000000,Right=0.000000,Bottom=0.000000)\nFPSAllModeArray=(LobbyFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RaceFPSDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),MostWantedDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),BigWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),MWPreviewSceneDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RestAreaDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=30),RallyFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=45),PCFpsDataCfg=(Low_FPS=60,Middle_FPS=60,High_FPS=60),AuroraRuntimeWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraRuntimeBlankDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraEditorWorldDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),AuroraEditorBlankDataCfg=(Low_FPS=30,Middle_FPS=45,High_FPS=60),CaptureFlagFPSDataCfg=(Low_FPS=30,Middle_FPS=30,High_FPS=45))\nPreSFXVolume=0.000000\nPreBGMVolume=0.000000\nPreEngineVolume=0.000000\nPreVoiceVolume=0.000000\nAllVolumeScale=1.000000\nfOpenAllVolume=1.000000\nfOpenBGMVolume=1.000000\nfOpenSFXVolume=1.000000\nfOpenEngineVolume=1.000000\nfOpenShake=0.000000\nfOpenVoiceVolume=1.000000\nEditorFPS=60.000000\nbCacheFile=True\nbAutoRecord=False\nbStudyVideo=False\nbCacheChat=False\nIsNeedHighFPS=False\nfDefaultMobileContentScaleFactor=0.000000\nDefaultMSAA=0\nfAdapter=0.000000\nUserDolbyState=1\nVioceAutoListen=1\nVioceAutoMute=0\niOpenRecord=0\nfGuideLineIndex=1\nIsOpenQuality=False\nIsLinkChangeSetting=False\nIsOpenAtmosphereActor=True\nIsOpenVoice=1\nVoiceReservedInTheBackground=0\niOpenAuxiliary=1\niOpenWXGameLive=1\niOpenNavigationResetTips=-1\niOpenMostWantedChasingAuxiliary=1\nBGMPercent=0.800000\nSFXPercent=0.800000\nEnginePercent=0.800000\nVoicePercent=0.500000\nbQuicklyCutSceneLevel=True\nPIELevelID=0\nbEnablePieLevelIDCached=True\nbIsVoiceBroadcast=True\nbFVAutoListen=True\nbFVAutoMute=False\nbFVNavigationAudio=True\nbCarFriendsAutoListen=True\nbCarFriendsAutoMute=False\nbAutoSaveVideo=False\nTimeStampRecord=0\nbCheckLoginAgreement=False\nbConfidentialityAgreeShowed=False\nStartRecord=0.000000\nTutorialIndex=0\nbMissionEnable=True\nbTutorialPrecache=True\nbPermissionStart=True\nFakeLoginId=\nbHaveCheckBirth=False\nChatVoiceSize=0\nShowRoomVehicleCount=3\nbRPCProfilingLightMode=True\nbReplayRecordingEnabledInRacingGame=True\nServerCurPageIdx=0\nReplayPageIdx=1\nbIgnoreQueryBeforeLoad=False\nbFirstMostWantedGuide=True\nEnterTheMostWantedNum=0\nMostWantedUnLockSafeHouseNum=0\nMostWantedPlayedCnt=0\nTrackTaskID=0\nModuleLockOn=False\nDrivingLiencesLevel=0\nNpcGameInfoPanelRecord=0.000000\nbKingOfTrackGuide=True\nbOpenDriftTips=True\nBWChallengeRestartBtnTipsShowTimes=5\nBallonTipsShowTime=0\nBallonFocusTime=0\nbEnableNFS22Effect=1\nbResourcesDownloadBubble=False\nbResourcesDownloadEntrance=False\nbSelectedWiFiNetwork=True\nbAssetDownloadFinish=False\nBattlePassFirstInFlag=()\nShowShortCutInfoOnUnlock=True\nbEnableGameKeyDisplay=True\nbHideControllBtn=False\nbWeeklyTaskGuideShowed=False\niDateFormat=0\niDateSeparate=0\nAuroraCameraMoveSpeed=-1.000000\nAuroraCameraFollowItem=-1\nbAuroraGridMeshAdsorption=True\nbIsStackItemOpen=True\nbEnableAdsorption=True\nAuroraGridMeshLineSize=1.000000\nbAuroraGridMeshCustomAdaptSize=False\nbAuroraGridMeshHide=False\nbEnableAbilityCameraEffect=True\nbAuroraEnableAttachLayers=True\nIsOpenQuickLogin=False\nAuroraCenterUISelectTab=0\nSettingStyle=-1\nbCarCDN=True\nbUGCCDN=True\nbOtherCDN=False\nbUGCPlayCache=False\nbUGCCreateCache=False\nLastCleanResVersion=\nbDynamicPerformanceAdapter=0\nIsFirstPlayGame=False\nbIsUserAdult=True\nCurrentDirServerType=0\n\n\n",
+     "FifoUiDisabled": "true",
+     "GLHostInfo": "disableVIF=0",
+     "GLMBRH": "true",
+     "GLShaderWorkaround": "::2::#extension GL_EXT_texture_buffer : require:: ::2::#extension GL_OES_shader_image_atomic : require:: ::",
+     "GLUBPerf": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.nikke",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "small": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.rmos",
+   "rules": [
+    {
+     "countries": "*",
+     "extractNativeLibs": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vk_device_ext_ignore": "VK_KHR_sampler_ycbcr_conversion"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.sqsd",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.stc.cfl",
    "rules": [
     {
      "countries": "*",
@@ -3031,7 +2595,81 @@
    ]
   },
   {
-   "pkgname": "com.com2us.thestarlight.android.google.kr.normal",
+   "pkgname": "com.tencent.tmgp.kr.codm",
+   "rules": [
+    {
+     "EnableImageDetection": "true",
+     "XperfMode": "2",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "pbhl": "true",
+     "prodversion_gte": "5.12.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tencent.tmgp.supercell.clashofclans",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tg.rydts.tw",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.10.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tgc.sky.android",
+   "rules": [
+    {
+     "VkHostInfo": "2::apiver=110",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "nxt",
+     "prodversion_gte": "5.22.70.4505",
+     "vulkan": "true"
+    },
+    {
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "hotfix": "true",
+     "oems": "nxt,nxt_mac2",
+     "prodversion_gte": "5.10.150.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.tw.mf.uamo",
+   "rules": [
+    {
+     "AngleDisabled": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.ubisoft.princeofpersia.thelostcrown.mobile.action.adventure.platform",
    "rules": [
     {
      "countries": "*",
@@ -3042,12 +2680,11 @@
    ]
   },
   {
-   "pkgname": "com.ponesea.gp",
+   "pkgname": "com.ubisoft.rainbowsixmobile.r6.fps.pvp.shooter",
    "rules": [
     {
-     "DialerDetect": "true",
+     "android_images": "Pie64",
      "countries": "*",
-     "gameSettingDefault": "path=com.ponesea.gp.v2.playerprefs.xml,value=<int:PREFIX_MACHINEFPS_STATE:1><int:PREFIX_MACHINEFPS_LEVEL:4>",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
@@ -3055,7 +2692,7 @@
    ]
   },
   {
-   "pkgname": "jp.co.goodroid.fairy",
+   "pkgname": "com.vng.codmvn",
    "rules": [
     {
      "countries": "*",
@@ -3077,111 +2714,111 @@
    ]
   },
   {
-   "pkgname": "jp.pokemon.pokemonchampions",
+   "pkgname": "com.vnggames.cfl.crossfirelegends",
    "rules": [
     {
-     "XperfMode": "1",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.vnggames.ghoststory",
+   "rules": [
+    {
+     "countries": "*",
+     "gameSettingDefault": "path=com.vnggames.ghoststory.v2.playerprefs.xml,value=<int:mumu_outchat_open:-1>",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wazzapps.idle.streamer",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wemade.nightcrows",
+   "rules": [
+    {
+     "AgaGlVersion": "3.2",
+     "GLPB": "true",
+     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
+     "abilist": "true",
+     "android_images": "Pie64,Rvc64,Tiramisu64",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0",
-     "vk_device_ext_ignore": "VK_KHR_sampler_ycbcr_conversion",
+     "vulkan": "false"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wemade.nightcrowsglobal",
+   "rules": [
+    {
+     "GLPB": "true",
+     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
+     "abilist": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "nxt_mac2",
+     "prodversion_gte": "5.0.0.0",
      "vulkan": "true"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.seasun.snowbreak.google",
-   "rules": [
+    },
     {
-     "UE4GLFlush": "true",
+     "GLPB": "true",
+     "GLShaderWorkaround": "::2::, rgba32f) uniform::) uniform::",
+     "abilist": "true",
      "countries": "*",
      "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.kakaogames.rom",
-   "rules": [
-    {
-     "countries": "*",
-     "extractNativeLibs": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.co.level5.inazumacross",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.devsisters.crg",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.bhk.newslgkr",
-   "rules": [
-    {
-     "countries": "*",
-     "full": "true",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.riotgames.league.teamfighttactics.pbe",
-   "rules": [
-    {
-     "VkHostInfo": "4::frag=12272,4::frag=18372,4::frag=22892,4::frag=24444,4::frag=10720,4::frag=18424,4::frag=15404,4::frag=16676,4::frag=18512,4::frag=19484,4::frag=11068,4::frag=15872,4::frag=5808,4::frag=9236,4::frag=10240",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.nexon.devcat.mm.tw",
-   "rules": [
-    {
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "com.klab.heroaca.united.survival",
-   "rules": [
-    {
-     "android_images": "Pie64,Tiramisu64",
-     "countries": "*",
-     "hotfix": "true",
-     "modelProp": "TM105A",
      "oems": "*",
      "prodversion_gte": "5.0.0.0",
-     "xprop": "true"
+     "vulkan": "false"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wemade.ymir",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wemade.ymirglobal",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.wemadeconnect.aos.mir2destiny",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
     }
    ]
   },
@@ -3197,23 +2834,124 @@
    ]
   },
   {
-   "pkgname": "com.tencent.rmos",
+   "pkgname": "com.wwyy.youlongand",
    "rules": [
     {
      "countries": "*",
-     "extractNativeLibs": "true",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.15.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.xd.etheria.gp.asia",
+   "rules": [
+    {
+     "DefaultProfile": "path=/data/data/com.xd.etheria.gp.asia/files/UE4Game/GameUE_cpp/GameUE_cpp/Saved/Config/Android/GameUserSettings.ini,value=[ScalabilityGroups]sg.ResolutionQuality=72.000000sg.ViewDistanceQuality=3sg.AntiAliasingQuality=2sg.ShadowQuality=2sg.PostProcessQuality=4sg.TextureQuality=2sg.EffectsQuality=4sg.FoliageQuality=3sg.ShadingQuality=4[/Script/GameUE.GameUEUserSettings]GameSoundLevel=1GameSoundMainValue=100GameSoundBGMValue=100GameSoundFXValue=100GameSoundVoiceValue=100GameInputPresetKeyboard=0GameInputPresetGamepad=0GameInputPresetTouch=0GameInputCustomKeyboard=(InputType=MouseAndKeyboard,RemapInputInfo=())GameInputCustomGamepad=(InputType=Gamepad,RemapInputInfo=())GameInputCustomTouch=(InputType=Touch,RemapInputInfo=())GameConfigVersion=1GameQualityLevel=-1GameResolutionQuality=4GameResolutionScale=100GameAntiAliasingMethod=3GameModelQuality=2GameParticleQuality=2GameMaterialQuality=4GameAntiAliasingQuality=1GamePostprocessQuality=2GameShadowQuality=2GameUpsamplingMethod=0GameSharpenStrength=10GameEnableVRS=FalseGameTargetFPS=60GameEnableDOF=1GameEnableOutline=1GameMovieMode=0ContentScaleFactor=1.500000GameEnableMobileSSR=FalseOldDefaultQualityLevel=4bUseVSync=TruebUseDynamicResolution=FalseResolutionSizeX=1280ResolutionSizeY=720LastUserConfirmedResolutionSizeX=1280LastUserConfirmedResolutionSizeY=720WindowPosX=-1WindowPosY=-1FullscreenMode=1LastConfirmedFullscreenMode=1PreferredFullscreenMode=0Version=5AudioQualityLevel=0LastConfirmedAudioQualityLevel=0FrameRateLimit=0.000000DesiredScreenWidth=1152DesiredScreenHeight=645LastUserConfirmedDesiredScreenWidth=1152LastUserConfirmedDesiredScreenHeight=645LastRecommendedScreenWidth=-1.000000LastRecommendedScreenHeight=-1.000000LastCPUBenchmarkResult=-1.000000LastGPUBenchmarkResult=-1.000000LastGPUBenchmarkMultiplier=1.000000bUseHDRDisplayOutput=FalseHDRDisplayOutputNits=1000[/Script/Engine.GameUserSettings]bUseDesiredScreenHeight=False",
+     "GLPB": "true",
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.xd.etheria.gp.glb",
+   "rules": [
+    {
+     "GLPB": "true",
+     "Gl_renderer": "Adreno (TM) 640",
+     "Gl_vendor": "Qualcomm",
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.xd.TLglobal",
+   "rules": [
+    {
+     "UE4GLFlush": "true",
+     "android_images": "Nougat64,Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "true",
+     "prodversion_gte": "5.11.100.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.YostarJP.BlueArchive",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.YostarJP.BlueArchive/files/DeviceOption,value={\"BGM\":{\"Mute\":1,\"Volume\":0.72},\"FXS\":{\"Mute\":1,\"Volume\":0.85},\"Voice\":{\"Mute\":1,\"Volume\":1.0},\"Master\":{\"Mute\":1,\"Volume\":1.0},\"Resolution\":0,\"FPS\":0,\"DrawcallMode\":1,\"AllowPostProcess\":1,\"AntiAliasing\":0,\"LetterBoxInBattle\":1,\"TitleVideoAudioId\":1,\"IsInitialized\":true}",
+     "countries": "*",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0",
-     "vk_device_ext_ignore": "VK_KHR_sampler_ycbcr_conversion"
+     "shs": "128",
+     "zmpw": "true"
     }
    ]
   },
   {
-   "pkgname": "jp.konami.prospia",
+   "pkgname": "com.youzu.bs",
    "rules": [
     {
      "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.10.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.zhiliaoapp.musically",
+   "rules": [
+    {
+     "android_images": "Tiramisu64",
+     "cameraSensor": "90",
+     "countries": "*",
+     "hotfix": "true",
+     "modifyDispRotationVal": "true",
+     "mouseCursorStyle": "default",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "5.0.0.0",
+     "soft": "*"
+    }
+   ]
+  },
+  {
+   "pkgname": "com.zynga.starwars.hunters",
+   "rules": [
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.zynga.starwars.hunters/files/UE4Game/HuntersGame/HuntersGame/Saved/Config/Android/Game.ini,value=[/Script/HuntersMisc.HuntersDevicePreferences]FrontendSettings=(FrameRate=FPS_30,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)BattleSettings=(FrameRate=FPS_60,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)",
+     "EnableImageDetection": "true",
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "enableNativeGamePad": "true",
+     "gl_extensions_ignore": "GL_EXT_shader_framebuffer_fetch",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.21.300.0"
+    },
+    {
+     "DefaultProfile": "path=/sdcard/Android/data/com.zynga.starwars.hunters/files/UE4Game/HuntersGame/HuntersGame/Saved/Config/Android/Game.ini,value=[/Script/HuntersMisc.HuntersDevicePreferences]FrontendSettings=(FrameRate=FPS_30,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)BattleSettings=(FrameRate=FPS_60,QualityLevel=Ultra,AntiAliasing=Off,DynamicResolution=Off,ScreenPercentage=100.000000,AccessibilityContrastOverride=HiContrast_Off,AccessibilityColorDeficiency=ColorDef_Normal)",
+     "EnableImageDetection": "true",
+     "UE4GLFlush": "true",
+     "countries": "*",
+     "enableNativeGamePad": "true",
      "hotfix": "true",
      "oems": "*",
      "prodversion_gte": "5.0.0.0"
@@ -3221,55 +2959,69 @@
    ]
   },
   {
-   "pkgname": "com.com2us.es.android.google.kr.normal",
+   "pkgname": "jp.co.atm.vcon.jp",
    "rules": [
     {
-     "Gl_renderer": "Mali-G725",
-     "Gl_vendor": "Arm",
+     "android_images": "Pie64,Rvc64",
      "countries": "*",
      "hotfix": "true",
+     "modelProp": "TM105A",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.5.100.0",
+     "xprop": "true"
     }
    ]
   },
   {
-   "pkgname": "com.bethsoft.falloutshelter",
+   "pkgname": "jp.co.atm.vcon.ww",
    "rules": [
     {
+     "android_images": "Pie64,Rvc64",
+     "arch": "arm",
      "countries": "*",
      "hotfix": "true",
+     "modelProp": "TM105A",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.5.100.0",
+     "xprop": "true"
     }
    ]
   },
   {
-   "pkgname": "com.gamespark.topking.gp",
+   "pkgname": "jp.co.cygames.princessconnectredive",
    "rules": [
     {
+     "android_images": "Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.11.0.0",
+     "xprop": "true"
+    },
+    {
+     "android_images": "Pie64",
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.5.100.0",
+     "xprop": "true"
+    },
+    {
+     "arch": "arm",
      "countries": "*",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "oh": "false",
+     "prodversion_gte": "4.250.0.0",
+     "xprop": "true"
     }
    ]
   },
   {
-   "pkgname": "com.smilegate.eclipse.stove.google",
-   "rules": [
-    {
-     "Gl_renderer": "Mali-G725",
-     "Gl_vendor": "Arm",
-     "countries": "*",
-     "hotfix": "true",
-     "oems": "*",
-     "prodversion_gte": "5.0.0.0"
-    }
-   ]
-  },
-  {
-   "pkgname": "jp.coconefk.purenista",
+   "pkgname": "jp.co.goodroid.fairy",
    "rules": [
     {
      "countries": "*",
@@ -3300,7 +3052,63 @@
    ]
   },
   {
-   "pkgname": "com.hortor.juliancysj",
+   "pkgname": "jp.co.gu3.oradora",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.co.happyelements.boysm",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.co.happyelements.helios",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.co.happyelements.rxr",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.co.level5.inazumacross",
    "rules": [
     {
      "countries": "*",
@@ -3311,7 +3119,7 @@
    ]
   },
   {
-   "pkgname": "com.ryzmedia.tatasky",
+   "pkgname": "jp.co.mixi.monsterstrike",
    "rules": [
     {
      "countries": "*",
@@ -3322,7 +3130,7 @@
    ]
   },
   {
-   "pkgname": "com.wazzapps.idle.streamer",
+   "pkgname": "jp.co.mixi.monsterstrikeTW",
    "rules": [
     {
      "countries": "*",
@@ -3333,7 +3141,20 @@
    ]
   },
   {
-   "pkgname": "com.tencent.igfit",
+   "pkgname": "jp.co.nextninja.dimensions",
+   "rules": [
+    {
+     "GlNativeSyncDisabled": "true",
+     "IntelDCFlush": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.14.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.coconefk.purenista",
    "rules": [
     {
      "countries": "*",
@@ -3344,18 +3165,221 @@
    ]
   },
   {
-   "pkgname": "com.hidea.cat",
+   "pkgname": "jp.colopl.isekai",
    "rules": [
     {
-     "android_images": "Tiramisu64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.goodsmile.nekoconne",
+   "rules": [
+    {
+     "GLIFBFilter": "true",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.goodsmile.paradisebattle",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.goodsmile.touhoulostword_android",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.bm",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.pad",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.padEN",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.padHT",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "oh": "false",
+     "prodversion_gte": "0.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.padKO",
+   "rules": [
+    {
+     "android_images": "Pie64,Rvc64",
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.gungho.padRadar",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "modelProp": "TM105A",
+     "oems": "*",
+     "prodversion_gte": "0.0.0.0",
+     "swappy": "true",
+     "xprop": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.kakao.piccoma",
+   "rules": [
+    {
+     "arch": "arm",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.konami.prospia",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.pokemon.pokemonchampions",
+   "rules": [
+    {
+     "XperfMode": "1",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vk_device_ext_ignore": "VK_KHR_sampler_ycbcr_conversion",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "jp.pokemon.pokemontcgp",
+   "rules": [
+    {
+     "android_images": "Rvc64,Tiramisu64",
      "countries": "*",
      "extractNativeLibs": "true",
      "hotfix": "true",
      "oems": "*",
-     "prodversion_gte": "5.0.0.0"
+     "prodversion_gte": "5.22.60.0",
+     "vulkan": "true"
     },
     {
-     "android_images": "Pie64",
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0",
+     "vulkan": "true"
+    }
+   ]
+  },
+  {
+   "pkgname": "kr.co.millie.millieshelf",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "kr.co.psynet",
+   "rules": [
+    {
+     "countries": "*",
+     "hotfix": "true",
+     "oems": "*",
+     "prodversion_gte": "5.0.0.0"
+    }
+   ]
+  },
+  {
+   "pkgname": "net.wooga.junes_journey_hidden_object_mystery_game",
+   "rules": [
+    {
      "countries": "*",
      "hotfix": "true",
      "oems": "*",

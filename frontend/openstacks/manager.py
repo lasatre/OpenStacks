@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QProgressDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
@@ -46,6 +47,11 @@ def run_app() -> QApplication:
     brand.apply_theme(app, store.global_settings.theme)
     from . import clipboard
     clipboard.install_hook()           # tells text copied before we started from newer copies
+    try:                               # frame files of QEMUs stopped while no front-end ran
+        from .qemu_engine import ENGINE, sweep_stale_camera_shm
+        sweep_stale_camera_shm(ENGINE.is_running)
+    except Exception:                  # noqa: BLE001 - housekeeping never blocks the start
+        pass
     return app
 
 
@@ -75,26 +81,48 @@ def make_thumb_placeholder(inst: Instance, running: bool,
     return pm
 
 
+# Running instances' thumbnails (NOTES 10af.2): a raw `adb exec-out screencap` (works with
+# the native display, where QEMU has no frame of its own: GR_READBACK=0), at most one fetch in
+# flight per instance and one every THUMB_INTERVAL seconds, only while the manager is visible.
+THUMB_INTERVAL = 5.0
+THUMB_W = 256                 # 2x the list's 128x72 icon, for high-DPI screens
+
+
+def thumb_from_raw(w: int, h: int, fmt: int, pixels: bytes, max_w: int = THUMB_W):
+    """Scaled-down QImage of a raw screencap, or None for a frame not worth showing (an
+    unknown pixel format, or an all-dark frame: the boot screen or a screen that is off).
+    QImage only: this runs in a worker thread, where QPixmap must not be used."""
+    qfmt = {1: QImage.Format_RGBA8888, 2: QImage.Format_RGBX8888,
+            5: QImage.Format_ARGB32}.get(fmt)       # 5 = BGRA bytes = ARGB32 little-endian
+    if qfmt is None:
+        return None
+    img = QImage(pixels, w, h, w * 4, qfmt)
+    small = img.scaled(max_w, max_w * 9 // 16, Qt.KeepAspectRatio,     # fits the 16:9 box
+                       Qt.SmoothTransformation).convertToFormat(QImage.Format_RGB32)
+    gray = small.convertToFormat(QImage.Format_Grayscale8)
+    bits = gray.constBits()
+    lum = bytes(bits)[:gray.bytesPerLine() * gray.height()]
+    if not lum or max(lum) < 16:
+        return None
+    return small
+
+
 class _ThumbThread(QThread):
-    """Fetches a real screenshot thumbnail as PNG bytes via adb."""
-    done = Signal(str, object)          # instance name, QPixmap|None
+    """Fetches one screenshot thumbnail via adb (raw screencap, scaled here)."""
+    done = Signal(str, object)          # instance name, QImage|None
 
     def __init__(self, inst: Instance, adb: Adb, parent=None):
         super().__init__(parent)
         self.inst, self.adb = inst, adb
 
     def run(self) -> None:
-        import tempfile
-        pm = None
-        with tempfile.TemporaryDirectory(prefix="ostthumb_") as tmp:
-            png = Path(tmp) / "t.png"
-            try:
-                self.adb.screencap(str(png), timeout=30)
-                pm = QPixmap()
-                pm.loadFromData(png.read_bytes())
-            except Exception:               # adb offline etc. -> keep placeholder
-                pm = None
-        self.done.emit(self.inst.name, pm)
+        img = None
+        try:
+            w, h, fmt, px = self.adb.screencap_raw(timeout=10)
+            img = thumb_from_raw(w, h, fmt, px)
+        except Exception:                   # adb offline, booting etc. -> keep what we have
+            img = None
+        self.done.emit(self.inst.name, img)
 
 
 # -- dialogs ------------------------------------------------------------------------
@@ -163,6 +191,31 @@ class InstanceEditDialog(QDialog):
         else:
             self.cb_renderer.hide()
 
+        self.cb_cpu = QComboBox()
+        self.cb_cpu.addItem("Compatible (default)", "compatible")
+        self.cb_cpu.addItem("Host CPU (AVX-512 etc.)", "host")
+        self.cb_cpu.setCurrentIndex(max(0, self.cb_cpu.findData(i.cpu_model)))
+        self.cb_cpu.setToolTip(
+            "Compatible: a fixed feature set (SSE4, AVX2, ...) that boots the same on every PC. "
+            "Host: the guest sees your CPU's own features (AVX-512, VAES, ...). Tested on AMD "
+            "Zen 4 with Android 9 and 13; try it if a game wants more instructions, and go back "
+            "to Compatible if anything misbehaves. Takes effect at the next start.")
+        form.addRow("CPU model", self.cb_cpu)
+
+        self.cb_bstver = QComboBox()
+        self.cb_bstver.addItem("BlueStacks 5.21.550 (default)", "")
+        self.cb_bstver.addItem("BlueStacks 5.22.296 (newer game rules)", "5.22.296.1002")
+        k = self.cb_bstver.findData(i.bst_version)
+        if k < 0 and i.bst_version:
+            self.cb_bstver.addItem(i.bst_version, i.bst_version)
+            k = self.cb_bstver.count() - 1
+        self.cb_bstver.setCurrentIndex(max(0, k))
+        self.cb_bstver.setToolTip(
+            "The BlueStacks version the guest is told it runs on. BlueStacks' per-game rules "
+            "(game fixes, hotfix list) are switched on by version; 5.22 enables the newer ones, "
+            "including Vulkan settings this emulator has no support for. Takes effect at the next start.")
+        form.addRow("Reported version", self.cb_bstver)
+
         self.ck_notes = QCheckBox("Show Android notifications on the desktop")
         self.ck_notes.setChecked(bool(getattr(i, "notifications", True)))
         form.addRow("Notifications", self.ck_notes)
@@ -221,6 +274,19 @@ class InstanceEditDialog(QDialog):
             "are working in. Needs the native display.")
         form.addRow("Clipboard", self.cb_clip)
 
+        # links an Android app asks to open in the host's browser (hcall 26, NOTES 10ah.5)
+        self.cb_links = QComboBox()
+        self.cb_links.addItem("Ask me each time", "ask")
+        self.cb_links.addItem("Never", "never")
+        self.cb_links.setCurrentIndex(max(0, self.cb_links.findData(
+            getattr(i, "guest_links", "ask"))))
+        self.cb_links.setToolTip(
+            "What happens when an Android app asks to open a web address in your browser. "
+            "Ask shows the site and the address first (http and https only, never a local or "
+            "private network address); Never ignores the request. Links you open yourself from "
+            "the player (Ctrl+L, dropping a link) are not affected.")
+        form.addRow("Links from Android", self.cb_links)
+
         # shared folder (NOTES 10ab): a host folder (removable drives too) that Android
         # mounts at /mnt/windows/BstSharedFolder; also speeds up Import / Files transfers
         self.ed_share = QLineEdit(getattr(i, "shared_folder", "") or "")
@@ -274,6 +340,8 @@ class InstanceEditDialog(QDialog):
         inst.devices = self.ed_devices.text().strip()
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
+        inst.cpu_model = self.cb_cpu.currentData()
+        inst.bst_version = self.cb_bstver.currentData() or ""
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
         cam = self.cb_camera.currentData()
@@ -282,6 +350,7 @@ class InstanceEditDialog(QDialog):
             inst.camera_device = cam
         inst.gamepad = self.cb_gamepad.currentData() or "auto"
         inst.clipboard = self.cb_clip.currentData() or "both"
+        inst.guest_links = self.cb_links.currentData() or "ask"
         share = self.ed_share.text().strip()
         inst.shared_folder = os.path.normpath(share) if share else ""
         inst.shared_folder_ro = self.ck_share_ro.isChecked()
@@ -293,16 +362,26 @@ class InstanceEditDialog(QDialog):
 
 class ManagerWindow(QMainWindow):
     micFailed = Signal(str)             # set-microphone worker -> GUI thread
+    updateFound = Signal(object)        # update-check thread -> GUI thread (NOTES 10aj.3)
+    statusMsg = Signal(str)             # launch worker (hotfix refresh) -> status bar
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.store = Store()
+        # the shutdown's guest sync uses the configured adb (NOTES 10af.1)
+        qemu_engine.adb_path = self.store.global_settings.resolved_adb_path() or None
+        from . import hotfix
+        hotfix.configure(self.store.global_settings)    # online_refresh etc. for image installs too
+        self.statusMsg.connect(lambda m: self.statusBar().showMessage(m, 15000))
+        qemu_engine.status = self.statusMsg.emit
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 
         central = QWidget(self)
         lay = QVBoxLayout(central)
         lay.addLayout(self._build_header(central))
+        self._update_bar = self._build_update_bar(central)
+        lay.addWidget(self._update_bar)
 
         self.list = QListWidget(central)
         self.list.setIconSize(self._icon_size())
@@ -326,13 +405,57 @@ class ManagerWindow(QMainWindow):
         self._thumbs: dict[str, QPixmap] = {}
         self._thumb_pending: set[str] = set()
         self._thumb_threads: list[_ThumbThread] = []
+        self._thumb_due: dict[str, float] = {}     # instance -> monotonic time of next fetch
         self._threads: list[QThread] = []
 
         self.refresh()
         QTimer.singleShot(400, self._preflight)
+        QTimer.singleShot(2500, self._start_update_check)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2000)      # gentle running-state refresh
+
+    # -- update notice ---------------------------------------------------------------------
+    def _build_update_bar(self, parent) -> QWidget:
+        bar = QWidget(parent)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 2, 6, 2)
+        self._update_label = QLabel(bar)
+        self._update_label.setOpenExternalLinks(True)
+        self._update_label.setTextFormat(Qt.RichText)
+        row.addWidget(self._update_label, 1)
+        close = QPushButton("Dismiss", bar)
+        close.setFlat(True)
+        close.clicked.connect(self._dismiss_update)
+        row.addWidget(close)
+        bar.setVisible(False)
+        self._update_tag = ""
+        self.updateFound.connect(self._show_update)
+        return bar
+
+    def _start_update_check(self) -> None:
+        g = self.store.global_settings
+        if not g.update_check:
+            return
+        import threading
+        from . import updatecheck
+        threading.Thread(target=lambda: self.updateFound.emit(updatecheck.check(g)),
+                         name="update-check", daemon=True).start()
+
+    def _show_update(self, rel) -> None:
+        if not rel:
+            return
+        import html
+        self._update_tag = rel["tag"]
+        self._update_label.setText(
+            f"OpenStacks {html.escape(rel['tag'])} is available - "
+            f"<a href=\"{html.escape(rel['url'])}\">release page</a>")
+        self._update_bar.setVisible(True)
+
+    def _dismiss_update(self) -> None:
+        from . import updatecheck
+        updatecheck.dismiss(self._update_tag)
+        self._update_bar.setVisible(False)
 
     # -- header / about --------------------------------------------------------------------
     def _build_header(self, parent) -> QHBoxLayout:
@@ -472,6 +595,9 @@ class ManagerWindow(QMainWindow):
                      f" · adb {inst.adb_port} · vnc {inst.vnc_port}"
                      + (f" · {state.upper()}" if running else "")
                      + (f" · {err}" if err else ""))
+            if not running:                 # a stopped instance shows its placeholder again
+                self._thumbs.pop(inst.name, None)
+                self._thumb_due.pop(inst.name, None)
             pm = self._thumbs.get(inst.name)
             if pm is None:
                 pm = make_thumb_placeholder(inst, running)
@@ -492,20 +618,37 @@ class ManagerWindow(QMainWindow):
                 self.list.addItem(item)
                 if inst.name == keep:
                     self.list.setCurrentItem(item)
-            # fetch a real screenshot thumbnail for running instances (once)
-            if running and inst.name not in self._thumbs \
-                    and inst.name not in self._thumb_pending:
-                self._thumb_pending.add(inst.name)
-                adb = Adb(port=inst.adb_port,
-                          adb_path=self.store.global_settings.resolved_adb_path() or None)
-                th = _ThumbThread(inst, adb, self)
-                th.done.connect(self._thumb_ready)
-                th.start()
-                self._thumb_threads.append(th)
+            if state == "running":
+                self._maybe_fetch_thumb(inst)
 
-    def _thumb_ready(self, name: str, pm) -> None:
+    def _maybe_fetch_thumb(self, inst: Instance) -> None:
+        """Start a thumbnail fetch for a running instance when one is due (throttled, see
+        THUMB_INTERVAL; it used to be fetched once, right after launch, i.e. the black boot
+        screen, and kept)."""
+        import time
+        now = time.monotonic()
+        if inst.name in self._thumb_pending or now < self._thumb_due.get(inst.name, 0.0) \
+                or not self.isVisible() or self.isMinimized():
+            return
+        self._thumb_pending.add(inst.name)
+        self._thumb_due[inst.name] = now + THUMB_INTERVAL
+        adb = Adb(port=inst.adb_port,
+                  adb_path=self.store.global_settings.resolved_adb_path() or None)
+        th = _ThumbThread(inst, adb, self)
+        th.done.connect(self._thumb_ready)
+        # one QThread per fetch (every 5 s per instance): freed when it ends, not kept
+        # as a child of the window for the session (NOTES 10af.9)
+        th.finished.connect(lambda t=th: self._thumb_threads.remove(t)
+                            if t in self._thumb_threads else None)
+        th.finished.connect(th.deleteLater)
+        th.start()
+        self._thumb_threads.append(th)
+
+    def _thumb_ready(self, name: str, img) -> None:
         self._thumb_pending.discard(name)
-        if pm is not None and not pm.isNull():
+        if img is not None and not img.isNull() and qemu_engine.state(name) == "running":
+            pm = QPixmap.fromImage(img)
+            pm.setDevicePixelRatio(THUMB_W / 128)           # draws in the 128x72 icon box
             self._thumbs[name] = pm
             self.refresh()
 
@@ -541,6 +684,24 @@ class ManagerWindow(QMainWindow):
         if res.ok:
             self._open_player()
 
+    def handle_request(self, req: dict) -> None:
+        """A second OpenStacks start forwarded its request (single.py, NOTES 10am.3)."""
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        name = req.get("launch")
+        if isinstance(name, str) and name:
+            self.launch_by_name(name)
+
+    def terminate_app(self) -> None:
+        """SIGTERM / SIGINT (Linux): leave cleanly - windows closed, threads joined by Qt's exit -
+        but do not stop the instances: a QEMU is its own session and keeps running (the next
+        start adopts it), exactly as when the app is killed. Closing the manager through its X
+        button is what stops them."""
+        self._terminating = True
+        self.close()
+
     def launch_by_name(self, name: str) -> None:
         """Select an instance and launch it (OpenStacks.exe --launch <name>)."""
         for i in range(self.list.count()):
@@ -555,7 +716,7 @@ class ManagerWindow(QMainWindow):
         if not name or not self._is_running(name):
             return
         def job():
-            return qemu_engine.shutdown(self.store.get_instance(name), timeout=10)
+            return qemu_engine.shutdown(self.store.get_instance(name))
 
         def done(ok):
             self.statusBar().showMessage("stopped" if ok else "still running (check QEMU)", 5000)
@@ -614,7 +775,8 @@ class ManagerWindow(QMainWindow):
                               dpi=inst.dpi, resolution=inst.resolution,
                               adb_port=inst.adb_port, devices=inst.devices,
                               extra_append=inst.extra_append, image=inst.image,
-                              data_disk="")
+                              data_disk="", cpu_model=inst.cpu_model,
+                              bst_version=inst.bst_version)
         except ValueError as e:
             QMessageBox.critical(self, "Create failed", str(e))
         self.refresh()
@@ -776,7 +938,7 @@ class ManagerWindow(QMainWindow):
         running = [i.name for i in self.store.instances() if self._is_running(i.name)]
         if self._player is not None:
             self._player.close_quietly()          # the manager decides: stop everything
-        if running:
+        if running and not getattr(self, "_terminating", False):
             self.statusBar().showMessage(f"Shutting down {', '.join(running)}...")
             QApplication.processEvents()
             _shutdown_all(self.store)
@@ -831,20 +993,65 @@ class _LaunchThread(QThread):
 
 
 def _shutdown_all(store: Store) -> None:
-    """Instance manager closed: no UI is left to use the VMs, stop them all."""
-    for inst in store.instances():
+    """Instance manager closed: no UI is left to use the VMs, stop them all, in parallel
+    (each one's guest sync and quit takes a moment; NOTES 10af.9)."""
+    import threading
+
+    def one(inst):
         try:
             if qemu_engine.is_running(inst):
-                qemu_engine.shutdown(inst, timeout=6.0)
+                qemu_engine.shutdown(inst)
         except Exception:                      # never block the exit
+            pass
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in store.instances()]
+    for t in threads:
+        t.start()
+    from .qemu_engine import SHUTDOWN_ALL_WAIT
+    t_end = time.monotonic() + SHUTDOWN_ALL_WAIT        # all in parallel: one budget
+    for t in threads:
+        t.join(max(0.0, t_end - time.monotonic()))
+    # still there (a hung adb or monitor): QEMUs this process launched are killed rather
+    # than left running without a front-end (NOTES 10af.11)
+    for obj in list(qemu_engine.instances.values()):
+        try:
+            if obj.is_running():
+                obj.proc.kill()
+        except OSError:
             pass
 
 
-def main() -> None:
+def run_manager(launch: str = "") -> int:
+    """The app: one per user. A second start forwards `launch` (or just "show the window") to the
+    running one and returns at once. SIGTERM/SIGINT end the app cleanly (not the instances)."""
+    import signal
+    from PySide6.QtCore import QTimer
+    from . import single
     app = run_app()
+    req = {"launch": launch} if launch else {"show": True}
+    if single.forward(req):
+        return 0
     win = ManagerWindow()
+    listener = single.Listener(win.handle_request, parent=app)
+    if not listener.listen():
+        print("[openstacks] single-instance socket unavailable; running without it",
+              file=sys.stderr, flush=True)
     win.show()
-    raise SystemExit(app.exec())
+    if launch:
+        QTimer.singleShot(600, lambda: win.launch_by_name(launch))
+    stop = {"flag": False}
+    if not sys.platform.startswith("win"):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda *_: stop.__setitem__("flag", True))
+    tick = QTimer(app)                  # lets Python run its signal handlers in Qt's event loop
+    tick.timeout.connect(lambda: win.terminate_app() if stop["flag"] else None)
+    tick.start(200)
+    code = app.exec()
+    listener.close()
+    return code
+
+
+def main() -> None:
+    raise SystemExit(run_manager())
 
 
 if __name__ == "__main__":

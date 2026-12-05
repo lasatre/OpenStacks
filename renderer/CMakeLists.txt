@@ -22,9 +22,12 @@ add_library(ost_renderer SHARED
     "${GFXSTREAM_SRC}/host/render_api.cpp")   # initLibrary(), outside the static lib
 target_compile_definitions(ost_renderer PRIVATE
     OST_RENDERER_BUILD=1 GFXSTREAM_ENABLE_HOST_GLES=1 EMUGL_BUILD)
-# common/imgd.h: image detection core, in gfxstream's GLcommon (gfxstream-patches/0009)
+# common/imgd.h: image detection core, in gfxstream's GLcommon (gfxstream-patches/0009);
+# frame_buffer.h: FrameBuffer::getFB(), for the settle read in ost_renderer.cpp (NOTES 10al)
 target_include_directories(ost_renderer PRIVATE
-    "${GFXSTREAM_SRC}/host/gl/glestranslator/common/include")
+    "${GFXSTREAM_SRC}/host/gl/glestranslator/common/include"
+    "${GFXSTREAM_SRC}/host" "${GFXSTREAM_SRC}/host/include" "${GFXSTREAM_SRC}/host/common/include"
+    "${GFXSTREAM_SRC}/common/utils/include")
 if(WIN32)
     target_compile_definitions(ost_renderer PRIVATE
         UNICODE _UNICODE NOMINMAX VK_USE_PLATFORM_WIN32_KHR)

@@ -36,6 +36,9 @@ static void gx_repaint(void);
 /* optional: held keys repeat as presses only (no synthetic KeyRelease); see KeyRelease */
 typedef Bool (*grx_XkbSetDetectableAutoRepeat_t)(Display *, Bool, Bool *);
 static grx_XkbSetDetectableAutoRepeat_t grx_XkbSetDetectableAutoRepeat;
+static bool g_xDetectable;                 /* the server sends held-key repeats as presses only */
+static Time g_xPressTime[256];             /* last KeyPress time per keycode (repeat fallback) */
+#define GRX_REPEAT_MIN_MS 100
 
 static struct {
 #define GRX_PTR(n) __typeof__(n) *n;
@@ -247,8 +250,16 @@ static void grx_event(XEvent *e)
         if (b == Button1) {
             g_xMouseDown = down;
             grx_pointer(e->xbutton.x, e->xbutton.y, down);
-        } else if (b == Button4 || b == Button5) {          /* wheel: presses only */
-            if (down) grx_button(4, e->xbutton.x, e->xbutton.y, b == Button4 ? 120 : -120, 0);
+        } else if (b == Button4 || b == Button5 || b == 6 || b == 7) {
+            /* wheel (6/7: horizontal, 7 = right): presses only, with the modifiers */
+            unsigned st = e->xbutton.state;
+            int mods = ((st & ControlMask) ? OST_WHEEL_CTRL : 0) |
+                       ((st & ShiftMask) ? OST_WHEEL_SHIFT : 0) |
+                       (b >= 6 ? OST_WHEEL_HORIZ : 0);
+            if (down) {
+                grx_button(4, e->xbutton.x, e->xbutton.y,
+                           (b == Button4 || b == 7) ? 120 : -120, mods);
+            }
         } else if (b == Button2 || b == Button3 || b == 8 || b == 9) {
             grx_button(3, e->xbutton.x, e->xbutton.y,
                        b == Button3 ? OST_BTN_RIGHT : b == Button2 ? OST_BTN_MIDDLE
@@ -279,14 +290,26 @@ static void grx_event(XEvent *e)
         break;
     case KeyPress:
     case KeyRelease: {
-        if (e->type == KeyRelease && x11.XEventsQueued(g_xdpy, QueuedAfterReading)) {
-            /* auto-repeat without detectable auto-repeat: the release is followed at
-             * once by a press of the same key with the same timestamp. Drop both (the
-             * key stays down; the engine ignores repeated presses anyway). */
+        if (e->xkey.keycode < 256 && e->type == KeyPress) {
+            g_xPressTime[e->xkey.keycode] = e->xkey.time;
+        }
+        if (!g_xDetectable && e->type == KeyRelease &&
+            x11.XEventsQueued(g_xdpy, QueuedAfterReading)) {
+            /* Only without detectable auto-repeat: X then sends a held key's repeats as a
+             * release followed at once by a press of the same key with the same timestamp.
+             * Drop both (the key stays down; the engine ignores repeated presses anyway).
+             * With detectable auto-repeat (the normal case) every pair is real: a typist or
+             * an injector (xdotool, XTest, a Wayland compositor's virtual keyboard) can
+             * release and press the same key within one timestamp, and dropping that pair
+             * lost one of every doubled letter ("ii" -> "i", NOTES 10ak.6). Even without
+             * it, a key held for under REPEAT_MIN_MS cannot be repeating yet (the delay is
+             * 200+ ms), so that pair is kept as well. */
             XEvent nx;
             x11.XPeekEvent(g_xdpy, &nx);
             if (nx.type == KeyPress && nx.xkey.window == e->xkey.window &&
-                nx.xkey.keycode == e->xkey.keycode && nx.xkey.time == e->xkey.time) {
+                nx.xkey.keycode == e->xkey.keycode && nx.xkey.time == e->xkey.time &&
+                e->xkey.keycode < 256 &&
+                ((uint32_t)e->xkey.time - (uint32_t)g_xPressTime[e->xkey.keycode]) >= GRX_REPEAT_MIN_MS) {
                 x11.XNextEvent(g_xdpy, &nx);
                 break;
             }
@@ -395,6 +418,7 @@ static bool grd_start(void)
         if (grx_XkbSetDetectableAutoRepeat) {
             grx_XkbSetDetectableAutoRepeat(g_xdpy, True, &ok);
         }
+        g_xDetectable = ok != False;
         gr_log("display: detectable key auto-repeat %s", ok ? "on" : "unavailable (filtered)");
     }
     g_xWmDelete = x11.XInternAtom(g_xdpy, "WM_DELETE_WINDOW", False);

@@ -139,3 +139,14 @@ bst.guid / machine_id / install_id / account id; none are needed.
 - Exact resume semantics of the client downloader; exact Data.vhdx -> Data_orig.vhdx step.
 - The work files (decompiled FUN_140023740 / FUN_140031dc0, sparse 7z listings) were local
   scratch and are not kept.
+
+## 7. Newer client builds (2026-12)
+
+- 5.22.290.1031 key `b3b8c6d5d7f2ef642075595e7aa5754c`; 5.22.296.1002 (what the download page serves
+  now: `GET https://cloud.bluestacks.com/api/getdownloadnow?platform=win&win_version=&mac_version=&client_uuid=&app_pkg=&platform_cloud=`
+  -> 302 to `.../windows/nxt/5.22.296.1002/3de000da711e8c12d50d59d87dce73a8/BlueStacksMicroInstaller_..._native.exe`)
+  key `3de000da711e8c12d50d59d87dce73a8` = the guid in that path = the only 32-hex string in the build's
+  HD-MultiInstanceManager.exe. Sizes/md5s: NOTES 10aj.1. Tiramisu32/Hirsute64: 404.
+- The offline installer `.../3de000da.../FullInstaller/x64/BlueStacksFullInstaller_5.22.296.1002_amd64_native.exe`
+  (2.25 GB) is a PE stub + 7z holding the installer exe (PF.zip etc.) and the Nougat32, Pie64 and Tiramisu64
+  image downloads, md5-identical to the CDN files. It can be taken apart with 7-Zip alone.

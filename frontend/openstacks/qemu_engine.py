@@ -17,8 +17,8 @@ Responsibilities:
   * start/stop/poll a QEMU process (QemuInstance wrapper).
   * per-instance log files (serial log via -serial file:, stdout/stderr into
     logs/<name>.qemu.log).
-  * graceful shutdown through the telnet monitor ("quit"), with terminate()
-    and kill() fallbacks.
+  * shutdown: guest `sync` over adb, then "quit" on the telnet monitor, with
+    terminate() and kill() fallbacks (NOTES 10af.1).
   * detect whether the QEMU binary supports the bst* devices and transparently
     fall back to a bst-less stock-QEMU argv (with a warning).
 
@@ -31,7 +31,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -86,6 +88,9 @@ def host_cpu_name() -> str:
     return ""
 
 
+# -cpu host (instance setting cpu_model=host, NOTES 10aj.4): everything the host CPU has (AVX-512,
+# VAES, ...). The same clock flags as the compatible model; the 0xD fix in apply_to_tree.py is needed.
+HOST_CPU = "host,+invtsc,vmware-cpuid-freq=on"
 QEMU_CPU = ("qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+invtsc,vmware-cpuid-freq=on,+xsave,+avx,"
             "+avx2,+fma,+f16c,+bmi1,+bmi2,+movbe,+aes,+pclmulqdq,+sha-ni,+rdrand,+rdseed,+adx,"
             "+abm")
@@ -138,6 +143,72 @@ def remove_stale_camera_shm(inst: Instance) -> None:
             pass
 
 
+_CAM_FILE_RE = re.compile(r"openstacks-cam-(\d+)-(.+)-[0-9a-f]{16}")
+
+
+def _files_open_by_anyone(paths_: set[str]) -> set[str]:
+    """Linux: which of these files some process (of this user) has open, from /proc/*/fd.
+    A live QEMU holds its frame file open for its whole life."""
+    held: set[str] = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return held
+    for p in pids:
+        d = f"/proc/{p}/fd"
+        try:
+            for fd in os.listdir(d):
+                try:
+                    t = os.readlink(f"{d}/{fd}")
+                except OSError:
+                    continue
+                if t in paths_:
+                    held.add(t)
+        except OSError:
+            continue
+    return held
+
+
+def sweep_stale_camera_shm(is_running) -> list[str]:
+    """Linux: remove every `openstacks-cam-<uid>-<instance>-<nonce>` frame file of this user whose
+    instance is not running (`is_running(name) -> bool`) and that no process has open. QEMU leaves
+    its file behind whenever it is stopped other than through this front-end (killed, `quit` from
+    a tool, the guest powering off while no app ran; NOTES 10am.2). Returns the names removed.
+    A live instance's file is never touched: running by name or open by a process."""
+    if paths.WINDOWS:
+        return []
+    base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    cand: dict[str, str] = {}
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    for fn in names:
+        m = _CAM_FILE_RE.fullmatch(fn)
+        if not m or int(m.group(1)) != os.getuid():
+            continue
+        f = os.path.join(base, fn)
+        try:
+            st = os.lstat(f)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            cand[f] = m.group(2)
+    if not cand:
+        return []
+    held = _files_open_by_anyone(set(cand))
+    removed = []
+    for f, inst in cand.items():
+        try:
+            if f in held or is_running(inst):
+                continue
+            os.unlink(f)
+            removed.append(os.path.basename(f))
+        except OSError:
+            pass
+    return removed
+
+
 def disk_format(path: Path) -> str:
     return {".qcow2": "qcow2", ".vhdx": "vhdx", ".vhd": "vpc",
             ".vdi": "vdi"}.get(path.suffix.lower(), "raw")
@@ -159,6 +230,21 @@ def resolve_data_disk(inst: Instance, g: GlobalSettings, create: bool = True) ->
             shutil.copy2(tmpl, p)
     return p
 
+
+# PCI slots decide the interrupt sharing (NOTES 10ai.3). QEMU's i440FX wires INTx to the PIRQ
+# link (slot - 1 + pin) & 3 (pin A = 0); the guest kernel's ACPI link driver then gives each
+# link in use an IRQ (10 or 11 on every image; which link gets which varies per boot and per
+# device set, so only "which devices share a link" is controlled here). bstaudio's ISR logs
+# "Unknown cmd = 0" for every interrupt that is not its own, so it sits alone on link D (slot
+# 0x0c) and every other INTx device on link A (slots 5, 9, 0x0d, 0x11, 0x15: slot - 1 = 0 mod 4).
+# Two links in use means two IRQs. Unpinned devices would take the first free slot (2: link B).
+SLOT_AUDIO = "0x0c"
+SLOT_PGAIPC = "0x05"
+SLOT_VMSG = "0x09"
+SLOT_CAMERA = "0x0d"
+SLOT_NET = "0x11"
+SLOT_VMMDEV = "0x15"
+SLOT_HVMEM = "0x04"            # no INTx
 
 DEFAULT_BST_DEVICES = ("bstvmsg", "bstpgaipc", "bstaudio", "hvmem", "vbox-vmmdev")
 
@@ -281,8 +367,9 @@ def qemu_device_props(qemu_path: str, dev: str, timeout: float = 30.0) -> str:
         out = (proc.stdout or "") + (proc.stderr or "")
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    if proc.returncode == 0 and out.strip():
-        _DEVICE_PROPS[key] = out
+    if proc.returncode != 0 or not out.strip():
+        return ""        # an error text is not an answer ("no tokenfile" etc., NOTES 10af.11)
+    _DEVICE_PROPS[key] = out
     return out
 
 
@@ -314,6 +401,52 @@ def hmp_value(out: str):
         return None if ("qom-" in v or "(qemu)" in v) else v
 
 
+# Shutdown (NOTES 10af.1): QEMU exits ~0.3 s after `quit`; past this it is killed.
+SHUTDOWN_EXIT_WAIT = 5.0
+SYNC_REACH_TIMEOUT = 4.0     # adb connect + get-state: an unreachable guest is skipped fast
+SYNC_FLUSH_TIMEOUT = 20.0    # `shell sync` of a reachable guest (its flush must finish)
+QUIT_TRIES = 3               # `quit` attempts, 1 s apart, before waiting for the exit
+# worst case of one shutdown(): reach + flush, the monitor lock, the quit tries, the exit
+# wait, the kill (the manager's exit joins its parallel shutdowns for this long)
+SHUTDOWN_ALL_WAIT = (SYNC_REACH_TIMEOUT + SYNC_FLUSH_TIMEOUT + 6.0 + QUIT_TRIES * 3.0
+                     + SHUTDOWN_EXIT_WAIT + 3.0)
+
+
+def hmp_many(port: int, commands: list[str], timeout: float = 3.0) -> list[str]:
+    """Run HMP commands on a telnet monitor, each after QEMU's prompt. A command sent before
+    the banner's prompt can be lost: QemuInstance.stop() used to send `quit` right after
+    the telnet negotiation and close, QEMU never ran it and every in-app "Shut down" fell
+    through to the kill after the full timeout (NOTES 10af.1). `quit` ends with the
+    connection closing instead of a prompt."""
+    res = []
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        s.settimeout(timeout)
+        buf = b""
+        while b"(qemu)" not in buf:          # banner + first prompt
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        for command in commands:
+            s.sendall(command.encode() + b"\r\n")
+            out = b""
+            try:
+                # the prompt is redrawn while the command is echoed: wait for the one
+                # that follows the whole command (and its reply)
+                while True:
+                    txt = _hmp_clean(out.decode(errors="replace"))
+                    if command in txt and txt.rstrip().endswith("(qemu)"):
+                        break
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    out += chunk
+            except (socket.timeout, ConnectionError):
+                pass
+            res.append(out.decode(errors="replace"))
+    return res
+
+
 class QemuEngine:
     """Builds argv and owns the running QemuInstance objects."""
 
@@ -324,7 +457,9 @@ class QemuEngine:
         self._mic_lock = threading.Lock()
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
         self.instances: dict[str, "QemuInstance"] = {}
+        self.adb_path: str | None = None  # for the shutdown sync; None = adb.find_adb()
         self.stopping: set[str] = set()   # names being shut down (manager: STOPPING)
+        self.status = None   # optional callable(str): progress text for the front-end's status bar
 
     # -- argv ----------------------------------------------------------------
     def build_argv(self, inst: Instance, g: GlobalSettings) -> tuple[list[str], list[str]]:
@@ -374,7 +509,7 @@ class QemuEngine:
         argv += ["-machine", "pc", "-accel", accel]
         # Phase-73: QEMU's default qemu64 model has no SSSE3/SSE4/POPCNT/AVX;
         # libhoudini (ARM translation) and games abort without them.
-        cpu = getattr(g, "cpu_model", "") or os.environ.get("OST_CPU", QEMU_CPU)
+        cpu = os.environ.get("OST_CPU") or (HOST_CPU if inst.cpu_model == "host" else QEMU_CPU)
         name = host_cpu_name()
         if name and "model-id=" not in cpu:
             cpu += ",model-id=" + name.replace(",", ",,")
@@ -396,8 +531,10 @@ class QemuEngine:
             argv += disk_args(str(root), str(data) if has_data else None,
                               disk_format(data) if has_data else "vhdx")
 
-        argv += ["-nic", f"user,model=virtio-net-pci,mac={guest_mac(inst.name)},"
-                         f"hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555"]
+        # the network card sits at a pinned PCI slot (SLOT_NET): see the SLOT_* comment, NOTES 10ai.3
+        argv += ["-netdev", f"user,id=ostnet0,hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555",
+                 "-device", f"virtio-net-pci,netdev=ostnet0,mac={guest_mac(inst.name)},"
+                            f"addr={SLOT_NET}"]
 
         # bst* paravirt devices, with stock-QEMU fallback. Device options match
         # the proven shapes: bstpgaipc gets gr=on when inst.pgaipc_gr, and
@@ -418,25 +555,28 @@ class QemuEngine:
             opts = f",id={BST_DEVICE_IDS.get(dev, 'ost-' + dev)}"
             if dev == "bstpgaipc" and inst.pgaipc_gr:
                 opts += ",gr=on"
-            # Phase-76: pin the slots so bstaudio (PIRQ via slot 12 -> IRQ 11) never
-            # shares bstpgaipc's line (slot 5 -> IRQ 10): its ISR printk()s on every
-            # foreign IRQ, flooding dmesg and the serial console.
+            # Phase-76, corrected in 10ai.3: pin the slots so bstaudio has an IRQ line to
+            # itself (see SLOT_* below): its ISR printk()s on every foreign interrupt.
             if dev == "bstpgaipc":
                 from .images import pgaipc_opts
-                opts += ",addr=0x05" + pgaipc_opts(kernel)
+                opts += f",addr={SLOT_PGAIPC}" + pgaipc_opts(kernel)
             if dev == "bstaudio":
-                opts += ",addr=0x0c"
-            if dev == "hvmem":
-                opts += f",ram_size_mib={int(inst.hvmem_mb)}"
+                opts += f",addr={SLOT_AUDIO}"
+            if dev == "vbox-vmmdev":
+                opts += f",addr={SLOT_VMMDEV}"
             if dev == "bstvmsg":
-                from .images import kernel_version
-                if kernel_version(kernel)[0] >= 5:
-                    opts += ",touch-mt=on"      # Phase-80: kernel 5.x bstinput (type 5)
+                opts += f",addr={SLOT_VMSG}"      # not "first free slot": that is 2 (link B)
+            if dev == "hvmem":
+                opts += f",ram_size_mib={int(inst.hvmem_mb)},addr={SLOT_HVMEM}"
+            if dev == "bstvmsg":
+                from .images import uses_mt_touch
+                if uses_mt_touch(kernel):
+                    opts += ",touch-mt=on"      # Phase-80: bstinput with type 5 (10aj.1)
                 # game controls channel (docs/keymapping_plan.md): the player's key
                 # mapping engine connects here to inject touches / receive mapped keys
                 argv += ["-chardev", f"socket,id=ostin,host=127.0.0.1,"
                                      f"port={controls_port(inst)},server=on,wait=off,nodelay=on"]
-                opts += ",input=ostin"
+                opts += ",input=ostin" + self._tokenfile_opt(inst, qemu, "bstvmsg", warnings)
                 # HD-Player-style bst.* host props (oem/version/abi_list/adb gate,
                 # graphics, locale...) from bluestacks.conf (dev/NOTES.md 10h/10i)
                 try:
@@ -469,14 +609,14 @@ class QemuEngine:
         # camera (NOTES 10ad): bstcamera is not part of the `devices` list (older configs list
         # their devices explicitly); it is attached whenever the build has it, whatever the
         # setting, and the setting gates the host camera at run time (`camera` property).
-        # Slot 0x0d: its INTx shares bstpgaipc's line (slot 5), never bstaudio's (slot 0x0c,
-        # whose ISR logs every foreign IRQ).
+        # Slot 0x0d: link A with bstpgaipc, never bstaudio's link D.
         if "bstcamera" in supported:
             from .images import kernel_is_64bit
             argv += ["-chardev", f"socket,id=ostcam,host=127.0.0.1,port={camera_port(inst)},"
                                  "server=on,wait=off,nodelay=on"]
-            argv += ["-device", "bstcamera,id=bstcam0,addr=0x0d,chardev=ostcam"
-                                f",shm={qemu_opt_escape(camera_shm_name(inst))}"
+            argv += ["-device", f"bstcamera,id=bstcam0,addr={SLOT_CAMERA},chardev=ostcam"
+                                + self._tokenfile_opt(inst, qemu, "bstcamera", warnings)
+                                + f",shm={qemu_opt_escape(camera_shm_name(inst))}"
                                 f",camera={'on' if self.camera_effective(inst) else 'off'}"
                                 + ("" if kernel_is_64bit(kernel) else ",bar2-64=off")]
 
@@ -498,6 +638,19 @@ class QemuEngine:
         if g.priority == "high":
             warnings.append("global priority=high not wired yet (needs ProcessPriorityClass)")
         return argv, warnings
+
+    def _tokenfile_opt(self, inst: Instance, qemu: str, dev: str, warnings: list[str]) -> str:
+        """`,tokenfile=<path>` for a device whose front-end channel authenticates (NOTES
+        10af.4), or "" for a QEMU build without the property (the channel then stays open to
+        every local process, as before). Fails closed: only an answer from the build that
+        lists the device's properties without `tokenfile` omits it; a probe that failed or
+        timed out ("") keeps it (a build without it then refuses to start, visibly)."""
+        props = qemu_device_props(qemu, dev)
+        if props and "tokenfile" not in props:
+            warnings.append(f"this QEMU build's {dev} has no channel authentication "
+                            "(tokenfile): any local process can use its channel")
+            return ""
+        return ",tokenfile=" + qemu_opt_escape(str(self.token_path(inst.name)))
 
     @staticmethod
     def share_to_attach(inst: Instance, qemu: str, supported: set, devices: list[str],
@@ -531,6 +684,8 @@ class QemuEngine:
               "ram": inst.ram_mb, "status.adb_port": inst.adb_port}
         if inst.android_id:
             ov["android_id"] = inst.android_id
+        if inst.bst_version:
+            ov["version"] = inst.bst_version      # per-instance opt-in (NOTES 10aj.5)
         if inst.magisk:
             # Magisk root: BlueStacks' own setuid su must not hand out silent root
             ov["enable_root_access"] = "0"
@@ -569,6 +724,30 @@ class QemuEngine:
     def pid_path(self, name: str) -> Path:
         return self.logs_dir / f"{name}.pid"
 
+    def token_path(self, name: str) -> Path:
+        """Next to the pidfile: the per-launch secret of the controls and camera channels
+        (NOTES 10af.4). Owner-only; kept while QEMU runs so a restarted front-end can adopt
+        it."""
+        return self.logs_dir / f"{name}.token"
+
+    def channel_token(self, name: str) -> str | None:
+        """The running QEMU's channel token, None when there is none (a QEMU started by an
+        older front-end: its channels take no `auth` line)."""
+        try:
+            tok = self.token_path(name).read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return tok if re.fullmatch(r"[0-9a-f]{32,64}", tok) else None
+
+    def _write_token(self, name: str) -> None:
+        write_private(self.token_path(name), secrets.token_hex(16) + "\n")
+
+    def _remove_token(self, name: str) -> None:
+        try:
+            self.token_path(name).unlink()
+        except OSError:
+            pass
+
     def audio_path(self, name: str) -> Path:
         """Next to the pidfile: the -audiodev driver the running QEMU was launched with."""
         return self.logs_dir / f"{name}.audiodrv"
@@ -597,6 +776,13 @@ class QemuEngine:
                                 f"{inst.name} looks already running: port(s) in use "
                                 f"({', '.join(busy)}). Stop the other QEMU first.")
         remove_stale_camera_shm(inst)
+        sweep_stale_camera_shm(self.is_running)        # other instances' leftovers too
+        if any(",tokenfile=" in a for a in argv):
+            try:
+                self._write_token(inst.name)        # new per launch (NOTES 10af.4)
+            except OSError as e:
+                return LaunchResult(False, argv, warnings,
+                                    f"cannot write the channel token file: {e}")
         env = os.environ.copy()
         # Phase-80: the root disk is snapshot=on; QEMU's overlay ("vl.XXXXXX", can grow to
         # GBs) lives in TEMP and is left behind when QEMU is killed. Keep it per instance
@@ -672,8 +858,7 @@ class QemuEngine:
             pass
         return LaunchResult(True, argv, warnings)
 
-    @staticmethod
-    def _refresh_patches(inst: Instance, g: GlobalSettings) -> list[str]:
+    def _refresh_patches(self, inst: Instance, g: GlobalSettings) -> list[str]:
         """Re-patch the image's boot ramdisk when this OpenStacks patches it differently from
         the version that installed it (images.ensure_patched). Fails soft: e.g. another
         instance of the same image keeps initramfs.bin open on Windows."""
@@ -682,17 +867,23 @@ class QemuEngine:
         asset_dir = Path(g.resolved_assets_dir(inst.image))
         if asset_dir.name != inst.image:
             return []
+        notes = []
         try:
-            from . import images
+            from . import hotfix, images
+            notes = hotfix.refresh_if_due(inst.image, g, self.status)   # daily, off by setting
             done = images.ensure_patched(inst.image, out_root=asset_dir.parent)
         except Exception as e:      # noqa: BLE001 - the old ramdisk still boots
-            return [f"{inst.image}: could not apply updated image patches ({e})"]
-        return [f"{inst.image}: image patches updated"] if done is not None else []
+            return notes + [f"{inst.image}: could not apply updated image patches ({e})"]
+        return notes + ([f"{inst.image}: image patches updated"] if done is not None else [])
 
     def get(self, name: str) -> "QemuInstance | None":
         return self.instances.get(name)
 
-    def stop(self, name: str, timeout: float = 12.0, force: bool = False) -> bool:
+    def _stop_launched(self, name: str, timeout: float = SHUTDOWN_EXIT_WAIT,
+                       force: bool = False) -> bool:
+        """`quit` (or with force a kill) on a QEMU this process launched, through its handle.
+        No guest sync: internal to shutdown(), which syncs first. Callers use shutdown()
+        (NOTES 10af.9; this was the public stop() and lost the guest's last writes)."""
         obj = self.instances.get(name)
         if obj is None:
             return False
@@ -709,6 +900,7 @@ class QemuEngine:
                 self.pid_path(name).unlink()
             except OSError:
                 pass
+            self._remove_token(name)
             # Linux: QEMU's own unlink of its frame file never runs (gr_render leaves through
             # _exit before QEMU's exit notifiers), so the 7 MB /dev/shm file goes here
             remove_stale_camera_shm(Instance(name=name))
@@ -769,6 +961,7 @@ class QemuEngine:
                 self.pid_path(name).unlink()
             except OSError:
                 pass
+            self._remove_token(name)
             remove_stale_camera_shm(Instance(name=name))
         return notes
 
@@ -785,34 +978,7 @@ class QemuEngine:
     def monitor_many(self, inst: Instance, commands: list[str],
                      timeout: float = 3.0) -> list[str]:
         """Run several HMP commands over one monitor connection (QEMU serves one client)."""
-        res = []
-        with socket.create_connection(("127.0.0.1", int(inst.monitor_port)),
-                                      timeout=timeout) as s:
-            s.settimeout(timeout)
-            buf = b""
-            while b"(qemu)" not in buf:          # banner + first prompt
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-            for command in commands:
-                s.sendall(command.encode() + b"\r\n")
-                out = b""
-                try:
-                    # the prompt is redrawn while the command is echoed: wait for the one
-                    # that follows the whole command (and its reply)
-                    while True:
-                        txt = _hmp_clean(out.decode(errors="replace"))
-                        if command in txt and txt.rstrip().endswith("(qemu)"):
-                            break
-                        chunk = s.recv(4096)
-                        if not chunk:
-                            break
-                        out += chunk
-                except socket.timeout:
-                    pass
-                res.append(out.decode(errors="replace"))
-        return res
+        return hmp_many(int(inst.monitor_port), commands, timeout)
 
     # -- microphone (bstaudio `mic` / `capture-active` / `capture-sessions`, NOTES 10aa) -----
     # One serialized worker per instance: the monitor takes a single client, the latest
@@ -982,16 +1148,28 @@ class QemuEngine:
         audionext (163) APP_SWITCH."""
         self.monitor(inst, f"sendkey {qcode}")
 
-    def shutdown(self, inst: Instance, timeout: float = 8.0) -> bool:
-        """Stop an instance whether or not this process launched it: QEMU
-        launched here is stopped via its handle; otherwise the pid file's
-        process (verified to be qemu-system-x86_64) gets the monitor `quit`,
-        then a kill."""
+    def shutdown(self, inst: Instance, timeout: float = SHUTDOWN_EXIT_WAIT) -> bool:
+        """Stop an instance whether or not this process launched it (NOTES 10af.1): `sync`
+        in the guest over adb (bounded, skipped when adb does not answer), then `quit` on the
+        monitor (QEMU flushes and closes its disks), then a kill if QEMU has not exited
+        within `timeout` seconds. QEMU launched here is stopped via its handle; otherwise the
+        pid file's process (verified to be qemu-system-x86_64)."""
         self.stopping.add(inst.name)
         try:
+            t0 = time.monotonic()
+            synced = self._sync_guest(inst)         # "done" | "unreachable" | ... | None
+            t1 = time.monotonic()
             ok = self._shutdown(inst, timeout)
+            t2 = time.monotonic()
         finally:
             self.stopping.discard(inst.name)
+        if synced is not None:
+            # appended only now: lines written while QEMU runs are overwritten by its own
+            # output (its inherited handle writes at its own offset, not at the end)
+            self._log(inst.name, f"shutdown: guest sync {synced} "
+                                 f"in {t1 - t0:.2f}s, QEMU "
+                                 + (f"gone {t2 - t1:.2f}s after quit" if t2 - t1 < timeout
+                                    else f"killed after {timeout:.0f}s"))
         # leftovers: any other QEMU still tagged with this instance (crashed players,
         # double launches) would hold its ports and disks
         for extra in procs.instance_pids(inst.name):
@@ -1001,20 +1179,59 @@ class QemuEngine:
                 pass
         return ok
 
+    def _mon_lock(self, name: str) -> threading.Lock:
+        with self._mic_lock:
+            return self._mon_locks.setdefault(name, threading.Lock())
+
+    def _send_quit(self, name: str, port: int, alive) -> None:
+        """`quit` on the monitor, which serves one client at a time: hold the per-instance
+        monitor lock (the microphone/camera setters and pollers take it), so their connection
+        cannot be the reason `quit` never arrives, and try again (QUIT_TRIES, 1 s apart)
+        while QEMU is still there (NOTES 10af.9)."""
+        lock = self._mon_lock(name)
+        got = lock.acquire(timeout=6.0)           # a setter holds it for one 5 s exchange at most
+        try:
+            for _ in range(QUIT_TRIES):
+                try:
+                    hmp_many(port, ["quit"], timeout=2.0)
+                except OSError:
+                    pass
+                for _ in range(20):
+                    if not alive():
+                        return
+                    time.sleep(0.05)
+        finally:
+            if got:
+                lock.release()
+
+    def _sync_guest(self, inst: Instance) -> str | None:
+        """The guest ignores system_powerdown, and `quit` alone drops whatever the guest has
+        not written back yet (a file written a second before `quit` was gone after the next
+        boot, with a journal recovery). Flush its page cache first."""
+        if self.pid(inst.name) is None:
+            return None
+        from .adb import Adb
+        return Adb(port=int(inst.adb_port), adb_path=self.adb_path).sync_guest(
+            SYNC_REACH_TIMEOUT, SYNC_FLUSH_TIMEOUT)
+
+    def _log(self, name: str, line: str) -> None:
+        try:
+            with open(self.qemu_log_path(name), "ab") as f:
+                f.write(f"[openstacks] {line}\n".encode())
+        except OSError:
+            pass
+
     def _shutdown(self, inst: Instance, timeout: float) -> bool:
         if inst.name in self.instances:
-            return self.stop(inst.name, timeout=timeout)
+            return self._stop_launched(inst.name, timeout=timeout)
         pid = self.pid(inst.name)
         if pid is None or not _is_qemu(pid):
             return True
-        try:
-            self.monitor(inst, "quit", timeout=2.0)
-        except OSError:
-            pass
-        for _ in range(int(timeout * 10)):
+        self._send_quit(inst.name, int(inst.monitor_port), lambda: _pid_alive(pid))
+        for _ in range(int(timeout * 20)):
             if not _pid_alive(pid):
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         if _pid_alive(pid) and _is_qemu(pid):
             try:
                 os.kill(pid, 9)          # TerminateProcess on Windows
@@ -1025,6 +1242,7 @@ class QemuEngine:
         except OSError:
             pass
         if not _pid_alive(pid):
+            self._remove_token(inst.name)
             remove_stale_camera_shm(inst)
             return True
         return False
@@ -1041,6 +1259,55 @@ class QemuEngine:
 
 
 _STRANDED: set[tuple[int, str]] = set()     # (pid, exe): a gone mount does not come back
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a small secret file only this user can read, replacing any old one. POSIX: mode
+    0600 from the start (O_EXCL after removing the old file, so a file someone else made
+    there is never reused). Windows: created with a protected DACL granting only the owner
+    and SYSTEM (inheriting the folder's ACL would let other accounts read it when the app
+    lives outside the user profile, e.g. D:\\Games\\OpenStacks). The DACL is set at creation
+    (CreateFileW's security attributes), so there is no window with a wider ACL."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    data = text.encode("ascii")
+    if sys.platform != "win32":
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        return
+    import ctypes
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class SA(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+    sd = ctypes.c_void_p()
+    # P = protected (no inheritance); OW = OWNER RIGHTS, SY = SYSTEM; FA = full access
+    if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)", 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        sa = SA(ctypes.sizeof(SA), sd, False)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        h = k32.CreateFileW(str(path), 0x40000000, 0, ctypes.byref(sa), 1, 0x80, None)
+        if h == wintypes.HANDLE(-1).value or not h:     # GENERIC_WRITE, CREATE_NEW
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            n = wintypes.DWORD()
+            if not k32.WriteFile(h, data, len(data), ctypes.byref(n), None) or n.value != len(data):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            k32.CloseHandle(h)
+    finally:
+        k32.LocalFree(sd)
 
 
 def _path_exists(path: str, timeout: float = 1.0) -> bool | None:
@@ -1201,18 +1468,17 @@ class QemuInstance:
             return []
 
     # -- shutdown ------------------------------------------------------------
-    def stop(self, timeout: float = 12.0, force: bool = False) -> bool:
+    def stop(self, timeout: float = SHUTDOWN_EXIT_WAIT, force: bool = False) -> bool:
         if not self.is_running():
             return True
         if not force:
-            try:
-                self.monitor_command("quit")
-                for _ in range(int(timeout * 10)):
-                    if self.poll() is not None:
-                        return True
-                    time.sleep(0.1)
-            except OSError:
-                pass
+            port = self.monitor_port
+            if port is not None:
+                self.engine._send_quit(self.name, port, lambda: self.poll() is None)
+            for _ in range(int(timeout * 20)):
+                if self.poll() is not None:
+                    return True
+                time.sleep(0.05)
         try:
             self.proc.terminate()
             self.proc.wait(timeout=max(1.0, timeout))
@@ -1241,19 +1507,7 @@ class QemuInstance:
         port = self.monitor_port
         if port is None:
             raise OSError("no monitor port in argv")
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-            s.settimeout(timeout)
-            try:
-                s.recv(4096)          # banner / negotiation junk
-            except OSError:
-                pass
-            s.sendall((command + "\n").encode())
-            reply = b""
-            try:
-                reply = s.recv(65536)
-            except socket.timeout:
-                pass
-            return reply.decode(errors="replace")
+        return hmp_many(port, [command], timeout)[0]
 
     def system_powerdown(self) -> None:
         self.monitor_command("system_powerdown")
@@ -1282,7 +1536,7 @@ if __name__ == "__main__":  # pragma: no cover
                 while eng.is_running(inst):
                     time.sleep(1)
             except KeyboardInterrupt:
-                eng.stop(name)
+                eng.shutdown(inst)
     else:
         argv, warn = eng.build_argv(inst, store.global_settings)
         print(subprocess.list2cmdline(argv))

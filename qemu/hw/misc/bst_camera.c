@@ -25,6 +25,8 @@
  *     QEMU -> front-end   hello 1 [<mapping name>] | start <w> <h> | stop | a <k> (half k
  *                         consumed) | blocked
  *     front-end -> QEMU   f <k> <w> <h>   (BGRA w*h, stride 4w, in half k) | e <text>
+ *     With `tokenfile`, the front-end's first line must be `auth <token>` and nothing
+ *     else flows until it is (ost_chan_auth.h, NOTES 10af.4).
  * The wanted state (start w h / stop) is sent coalesced (20 ms), again whenever the socket
  * was full, every 2 s while connected, and at once when a frame arrives that is not wanted,
  * so a lost line never leaves the webcam on.
@@ -67,6 +69,7 @@
 #endif
 
 #include "bst_camera_conv.h"
+#include "ost_chan_auth.h"
 
 #define TYPE_BST_CAMERA "bstcamera"
 OBJECT_DECLARE_SIMPLE_TYPE(BstCameraState, BST_CAMERA)
@@ -138,7 +141,11 @@ struct BstCameraState {
     unsigned log_n, log_dropped;
 
     CharFrontend chr;
-    bool fe_open;
+    bool fe_open;               /* connected AND authenticated */
+    bool fe_conn;               /* connected, waiting for "auth <token>" (NOTES 10af.4) */
+    char *tokenfile;
+    char *token;                /* NULL: no tokenfile, the channel is open to all */
+    QEMUTimer *auth_timer;
     char line[128];
     unsigned linelen;
     bool line_drop;
@@ -588,12 +595,62 @@ static int cam_can_read(void *opaque)
     return 1024;
 }
 
+static void cam_opened(BstCameraState *s);
+
+static void cam_auth_reject(BstCameraState *s, const char *why)
+{
+    s->fe_conn = false;
+    cam_log(s, "front-end connection refused: %s", why);
+    timer_mod(s->auth_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+}
+
+static void cam_auth_expire(void *opaque)
+{
+    BstCameraState *s = opaque;
+
+    if (s->fe_open) {
+        return;
+    }
+    if (s->fe_conn) {
+        s->fe_conn = false;
+        cam_log(s, "front-end connection refused: no auth within %d ms", OST_AUTH_TIMEOUT_MS);
+    }
+    qemu_chr_fe_disconnect(&s->chr);
+}
+
 static void cam_read(void *opaque, const uint8_t *buf, int size)
 {
     BstCameraState *s = opaque;
 
     for (int i = 0; i < size; i++) {
         char c = (char)buf[i];
+        if (!s->fe_open) {                  /* the first line must be "auth <token>" */
+            if (!s->fe_conn) {
+                return;
+            }
+            if (c == '\n') {
+                s->line[s->linelen] = 0;
+                if (ost_auth_check(s->token, s->line)) {
+                    timer_del(s->auth_timer);
+                    s->linelen = 0;
+                    cam_opened(s);
+                } else {
+                    cam_auth_reject(s, "wrong first line");
+                    return;
+                }
+            } else if (c != '\r') {
+                if (!ost_auth_byte_ok((unsigned char)c)) {
+                    cam_auth_reject(s, "control character in the first line");
+                    return;
+                }
+                if (s->linelen >= sizeof(s->line) - 1) {
+                    cam_auth_reject(s, "overlong first line");
+                    return;
+                }
+                s->line[s->linelen++] = c;
+            }
+            continue;
+        }
         if (c == '\n') {
             s->line[s->linelen] = 0;
             if (!s->line_drop) {
@@ -616,22 +673,22 @@ static void cam_event(void *opaque, QEMUChrEvent ev)
     BstCameraState *s = opaque;
 
     if (ev == CHR_EVENT_OPENED) {
-        s->fe_open = true;
         s->linelen = 0;
         s->line_drop = false;
-        s->sent = SENT_UNKNOWN;
-        cam_log(s, "front-end connected");
-        s->partial = false;
-        /* the mapping's name is per launch (a nonce in it): the front-end opens what is
-         * announced here, never a stale view of the previous QEMU's mapping */
-        if (s->shm && s->shm_name) {
-            cam_send(s, "hello 1 %s", s->shm_name);
-        } else {
-            cam_send(s, "hello 1");
+        if (s->token) {                     /* nothing in or out until it authenticates */
+            s->fe_open = false;
+            s->fe_conn = true;
+            timer_mod(s->auth_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + OST_AUTH_TIMEOUT_MS);
+            return;
         }
-        cam_sync(s, true);                  /* start (it missed it while away) or stop */
-        timer_mod(s->sync_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SYNC_PERIOD_NS);
+        cam_opened(s);
     } else if (ev == CHR_EVENT_CLOSED) {
+        s->fe_conn = false;
+        timer_del(s->auth_timer);
+        if (!s->fe_open) {
+            return;                         /* never authenticated */
+        }
         s->fe_open = false;
         s->sent = SENT_UNKNOWN;
         if (s->watch) {
@@ -640,6 +697,26 @@ static void cam_event(void *opaque, QEMUChrEvent ev)
         }
         cam_log(s, "front-end disconnected");
     }
+}
+
+static void cam_opened(BstCameraState *s)
+{
+    s->fe_open = true;
+    s->fe_conn = false;
+    s->linelen = 0;
+    s->line_drop = false;
+    s->sent = SENT_UNKNOWN;
+    cam_log(s, "front-end connected%s", s->token ? " (authenticated)" : "");
+    s->partial = false;
+    /* the mapping's name is per launch (a nonce in it): the front-end opens what is
+     * announced here, never a stale view of the previous QEMU's mapping */
+    if (s->shm && s->shm_name) {
+        cam_send(s, "hello 1 %s", s->shm_name);
+    } else {
+        cam_send(s, "hello 1");
+    }
+    cam_sync(s, true);                  /* start (it missed it while away) or stop */
+    timer_mod(s->sync_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + SYNC_PERIOD_NS);
 }
 
 /* ------------------------------------------------------------ frame mapping */
@@ -879,6 +956,13 @@ static void cam_realize(PCIDevice *pdev, Error **errp)
 
     s->black_timer = timer_new_ns(QEMU_CLOCK_REALTIME, cam_black_tick, s);
     s->sync_timer = timer_new_ns(QEMU_CLOCK_REALTIME, cam_sync_tick, s);
+    s->auth_timer = timer_new_ms(QEMU_CLOCK_REALTIME, cam_auth_expire, s);
+    if (s->tokenfile && *s->tokenfile) {
+        s->token = ost_auth_load(s->tokenfile, "bstcamera", errp);
+        if (!s->token) {
+            return;
+        }
+    }
 
     if (s->shm_name && *s->shm_name) {
         cam_map_shm(s);
@@ -911,6 +995,10 @@ static void cam_exit(PCIDevice *pdev)
         timer_free(s->sync_timer);
         s->sync_timer = NULL;
     }
+    if (s->auth_timer) {
+        timer_free(s->auth_timer);
+        s->auth_timer = NULL;
+    }
     cam_unmap_shm(s);
 }
 
@@ -922,6 +1010,7 @@ static const VMStateDescription vmstate_bst_camera = {
 static const Property cam_props[] = {
     DEFINE_PROP_CHR("chardev", BstCameraState, chr),
     DEFINE_PROP_STRING("shm", BstCameraState, shm_name),
+    DEFINE_PROP_STRING("tokenfile", BstCameraState, tokenfile),
     DEFINE_PROP_BOOL("bar2-64", BstCameraState, bar2_64, true),
 };
 

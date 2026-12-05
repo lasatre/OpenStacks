@@ -39,9 +39,9 @@ from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence
-from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QFileDialog, QInputDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QSlider,
-                               QPushButton, QTabWidget, QToolButton,
+                               QPushButton, QScrollArea, QTabWidget, QToolButton,
                                QToolBar, QVBoxLayout, QWidget)
 
 from .adb import Adb, AdbError, BootState
@@ -134,8 +134,15 @@ def _dropped_paths(msg) -> Optional[list[str]]:
     return [p for p in ctypes.wstring_at(cds.lpData, cds.cbData // 2).split("\n") if p]
 
 
-def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
-    """WM_SIZING: adjust the dragged window rect so its client area stays aw:ah."""
+def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: int = 0,
+                 min_ch: int = 0, min_cw: int = 0) -> bool:
+    """WM_SIZING: adjust the dragged window rect so its client area minus extra_w x extra_h
+    (physical px of tabs, side bar, status bar around the Android screen) stays aw:ah. min_ch:
+    the smallest height that area can get (the window's minimum size), physical px; a width
+    that would need less becomes height-driven at that height, so the aspect still holds.
+    min_cw: the smallest width of that area; its height at the guest's aspect counts as a
+    minimum height too, so a portrait screen is never narrower than the window allows (which
+    would pillarbox it)."""
     if msg is None or msg.message != _WM_SIZING or aw <= 0 or ah <= 0:
         return False
     from ctypes import wintypes
@@ -143,8 +150,8 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
     wr, cr = wintypes.RECT(), wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(wr))
     u32.GetClientRect(hwnd, ctypes.byref(cr))
-    fw = (wr.right - wr.left) - cr.right               # frame + caption, physical px
-    fh = (wr.bottom - wr.top) - cr.bottom
+    fw = (wr.right - wr.left) - cr.right + extra_w     # frame + caption (+ chrome), physical px
+    fh = (wr.bottom - wr.top) - cr.bottom + extra_h
     r = wintypes.RECT.from_address(msg.lParam)
     cw, ch = (r.right - r.left) - fw, (r.bottom - r.top) - fh
     edge = msg.wParam                                  # WMSZ_LEFT=1 .. BOTTOMRIGHT=8
@@ -156,20 +163,27 @@ def _keep_aspect(msg, hwnd: int, aw: int, ah: int) -> bool:
     u32.MonitorFromWindow.restype = ctypes.c_void_p
     u32.GetMonitorInfoW(ctypes.c_void_p(u32.MonitorFromWindow(hwnd, 2)), ctypes.byref(mi))
     max_ch = (mi.rcWork.bottom - mi.rcWork.top) - fh   # client may not outgrow the desktop
+    if min_cw > 0:
+        min_ch = max(min_ch, round(min_cw * ah / aw))
+    if max_ch > 0:
+        min_ch = min(min_ch, max_ch)                   # never more than the desktop holds
     capped = edge not in (3, 6) and max_ch > 0 and round(cw * ah / aw) > max_ch
-    if edge in (3, 6) or capped:
+    floor = 0 < max_ch and min_ch > 0 and round((cw if edge not in (3, 6) else ch * aw / ah)
+                                                 * ah / aw) < min_ch
+    if edge in (3, 6) or capped or floor:
         # height-driven: top/bottom edges, or a width that would outgrow the desktop
         ch = max_ch if capped else (min(ch, max_ch) if max_ch > 0 else ch)
+        if floor:                                      # or one below the window's minimum
+            ch = min_ch
         nw = round(ch * aw / ah) + fw
         if edge in (1, 4, 7):                          # dragging a left edge: keep the right
             r.left = r.right - nw
         else:
             r.right = r.left + nw
-        if edge not in (3, 6):
-            if edge in (4, 5):
-                r.top = r.bottom - (ch + fh)
-            else:
-                r.bottom = r.top + ch + fh
+        if edge in (3, 4, 5):                          # a top edge moves the top, else the bottom
+            r.top = r.bottom - (ch + fh)
+        else:
+            r.bottom = r.top + ch + fh
     else:                                              # sides and corners: height follows
         nh = round(cw * ah / aw) + fh
         if edge in (4, 5):                             # top corners move the top edge
@@ -271,8 +285,9 @@ class PlayerPane(QWidget):
         self.tabs.addTab(self.display, "Screen")
         self.screen_window: Optional[ScreenWindow] = None
         self._screen_placeholder: Optional[QWidget] = None
-        if self.native:
-            self.display.rotationChanged = self._on_rotation
+        if not self.native:
+            self.display.set_panel(*inst.res_wh())      # its rotation follows the frames
+        self.display.rotationChanged = self._on_rotation
         self.console = ConsolePane(
             qemu_engine.serial_log_path(self.inst),
             title_hint=f"serial console: logs/{self.inst.name}.serial.log "
@@ -311,18 +326,57 @@ class PlayerPane(QWidget):
             self.controls.status.connect(self.flash)
             self.controls.editor_requested.connect(self.open_controls_editor)
             self.controls.gamepad_chosen.connect(self._gamepad_chosen)
+            # Guide -> Android Home, the side bar's path (NOTES 10af.5); game-controls mode
+            # leaves Guide unbound (gamepad.py has no name for it)
+            self.controls.home_requested.connect(self.nav_home)
             self.controls.engine.routing.connect(lambda _t: self.gamepadChanged.emit())
 
-        # shared clipboard (NOTES 10ae): rides the controls channel, so native display only
-        self.clipboard = None
+        # VNC display: no game controls, but the same authenticated controls channel for the
+        # clipboard, the rotation ("O" lines, gcall 0x3ed) and the home rotation (NOTES 10ag.6)
+        self.chan = None
+        self.home_watch = None
+        self._home_rotation = None
         if self.controls is not None:
+            self._home_rotation = self.controls.home_rotation
+        else:
+            from .controls.channel import InputChannel
+            from .controls.session import PackageWatch
+            from .qemu_engine import controls_port
+            from .rotation import HomeRotation
+            self.chan = InputChannel(controls_port(inst), self,
+                                     token=lambda: qemu_engine.channel_token(inst.name))
+            self.chan.line.connect(self._on_chan_line)
+            self._home_rotation = HomeRotation(
+                self._chan_send, enabled=not str(getattr(inst, "image", "")).startswith("Nougat"))
+            self.home_watch = PackageWatch(self.adb, lambda: qemu_engine.is_running(inst), self)
+            self.home_watch.polled.connect(self._home_rotation.on_poll)
+            self.home_watch.home.connect(self._home_rotation.on_home_package)
+
+        # shared clipboard (NOTES 10ae): rides the controls channel (the VNC display opens
+        # it for this too, 10ag.6)
+        self.clipboard = None
+        ch = self.controls.engine.ch if self.controls is not None else self.chan
+        if ch is not None:
             from .clipboard import ClipboardBridge
-            self.clipboard = ClipboardBridge(
-                inst, self.controls.engine.ch, self._clip_active, parent=self)
+            self.clipboard = ClipboardBridge(inst, ch, self._clip_active, parent=self)
+        # host <-> guest calls (NOTES 10ah): the host time zone, URLs an app asks to open
+        self.guestlink = None
+        self._vib_checked = 0.0            # last read of bst.enable_gamepad_vibration (hcall 30)
+        self._vib_on = True
+        if ch is not None:
+            from .guestlink import GuestLink
+            self.guestlink = GuestLink(inst, ch, parent=self,
+                                       flash=lambda t: self.flash(t, guest=True),
+                                       widget=lambda: self.window(),
+                                       on_block=self._save_guest_links)
+            if self.controls is not None:
+                from .guestlink import HC_VIBRATE
+                self.guestlink.on_hcall(HC_VIBRATE, self._on_vibrate)
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
         self._vol_pid = 0                 # QEMU process the saved volume was applied to
+        self._locale_pid = 0              # QEMU process the guest language was checked for
 
         # control-plane watchdog: stopped -> starting -> adb-online -> ready
         self.boot_watch = BootStateWatch(
@@ -348,7 +402,7 @@ class PlayerPane(QWidget):
         self._cam_hold_until = 0.0
         self._camResult.connect(self._cam_done)
         from .camera import CameraBridge
-        self.camera = CameraBridge(inst, parent=self)
+        self.camera = CameraBridge(inst, parent=self, rotation=self._guest_rotation)
         self.camera.message.connect(self.flash)
         # the dot follows the webcam really being open too, not only the device's report
         self.camera.captureChanged.connect(lambda _on: self.camChanged.emit())
@@ -373,6 +427,9 @@ class PlayerPane(QWidget):
                 self._controls_started = True
                 self.controls.start()
         elif self.vnc_thread is None:
+            if self.chan is not None:
+                self.chan.start()
+                self.home_watch.start()
             self.input_worker.start()
             self.vnc_thread = VncClientThread("127.0.0.1", self.inst.vnc_port,
                                               on_send_error=self._on_send_error)
@@ -381,6 +438,19 @@ class PlayerPane(QWidget):
             self.vnc_thread.failed.connect(self._on_vnc_failed)
             self.vnc_thread.start()
         self._emit_status()
+
+    def _chan_send(self, line: str) -> bool:
+        """VNC display: one controls-channel line, written at once (False = channel closed)."""
+        if self.chan is None or not self.chan.is_open:
+            return False
+        self.chan.send(line)
+        self.chan.flush()
+        return True
+
+    def _on_chan_line(self, line: str) -> None:
+        """VNC display: QEMU's lines on the controls channel (C lines go to the clipboard)."""
+        if line.startswith("O ") and line[2:].strip() in ("0", "1", "2", "3"):
+            self.display.set_rotation_hint(int(line[2:].strip()))
 
     def _clip_active(self) -> bool:
         """This instance is the one the user is working in: its tab is in front of the active
@@ -399,6 +469,9 @@ class PlayerPane(QWidget):
             self.clipboard.set_mode(getattr(self.inst, "clipboard", "both"))
 
     def shutdown(self) -> None:
+        if self.guestlink is not None:
+            self.guestlink.stop()
+            self.guestlink = None
         if self.clipboard is not None:
             self.clipboard.stop()
             self.clipboard = None
@@ -414,6 +487,12 @@ class PlayerPane(QWidget):
         if self.controls is not None:
             self.controls.stop()
             self.controls = None
+        if self.home_watch is not None:
+            self.home_watch.stop()
+            self.home_watch = None
+        if self.chan is not None:
+            self.chan.stop()
+            self.chan = None
         if self.native:
             self.display.stop()      # stop polling + hand the renderer window back first
         if self.screen_window is not None:
@@ -455,6 +534,10 @@ class PlayerPane(QWidget):
         if state == BootState.READY.value:
             self.flash(f"{self.inst.name}: Android boot complete - adb/{port}"
                        " ready (input + install now live)")
+            pid = qemu_engine.pid(self.inst) or 0
+            if pid and pid != self._locale_pid:
+                self._locale_pid = pid
+                self.apply_locale()
         elif state == BootState.UNAUTHORIZED.value:
             self.flash(f"adb {port}: unauthorized - accept the RSA prompt")
         elif state == BootState.OFFLINE.value:
@@ -469,7 +552,11 @@ class PlayerPane(QWidget):
 
     # -- VNC thread callbacks ------------------------------------------------------
     def _on_frame(self, w: int, h: int, data: object) -> None:
-        self.display.set_frame(w, h, data)
+        try:
+            self.display.set_frame(w, h, data)
+        finally:
+            if self.vnc_thread is not None:
+                self.vnc_thread.ack()
 
     def _on_vnc_state(self, state: str) -> None:
         port = self.inst.vnc_port
@@ -654,10 +741,15 @@ class PlayerPane(QWidget):
     def nav_recents(self) -> None:
         self._nav("audionext", "recent apps")
 
+    def _guest_rotation(self) -> int:
+        """The guest display's rotation 0..3 as this pane knows it (camera frames turn with
+        it, camera.frame_angle)."""
+        return self.display.rotation() if hasattr(self.display, "rotation") else 0
+
     # -- screen pop-out ----------------------------------------------------------
     def _screen_size(self) -> tuple[int, int]:
         w, h = self.inst.res_wh()
-        if self.native and self.display.rotation() & 1:
+        if self.display.rotation() & 1:
             w, h = h, w
         return w, h
 
@@ -723,8 +815,15 @@ class PlayerPane(QWidget):
         """Toggle Android between its natural orientation and 90 degrees.
         Android then reports the rotation (hcal 7) and the display follows;
         apps that lock their orientation keep it, as on a phone."""
-        cur = self.display.rotation() if self.native else 0
+        cur = self.display.rotation()
         target = 0 if cur & 1 else 1
+        # HD-Player's own command, gcall 0x3ed over the controls channel (no adb needed);
+        # pressed on the home screen it also sets the home rotation (rotation.py)
+        if self._home_rotation is not None and self._home_rotation.rotate_pressed(target):
+            self.flash(f"rotate: {('landscape', 'portrait')[target]} (gcall 0x3ed)"
+                       if self.inst.res_wh()[0] >= self.inst.res_wh()[1] else
+                       f"rotate: rotation {target} (gcall 0x3ed)")
+            return
         def job():
             self.adb.ensure_connected()
             self.adb.shell("settings", "put", "system", "accelerometer_rotation", "0")
@@ -799,6 +898,13 @@ class PlayerPane(QWidget):
         if not path:
             return
         paths = [path] if isinstance(path, str) else list(path)
+        if len(paths) == 1 and self._install_via_share(paths[0]):
+            return
+        self._install_adb(paths)
+
+    def _install_adb(self, paths: list) -> None:
+        """adb install (several files = base + splits): the route for splits, no shared folder
+        or a guest that is not reachable through the controls channel."""
         self.flash(f"installing {Path(paths[0]).name}"
                    + (f" + {len(paths) - 1} splits" if len(paths) > 1 else "") + "...")
         def job():
@@ -811,6 +917,246 @@ class PlayerPane(QWidget):
         th.start()
         self._adb_threads.append(th)
 
+    # -- host -> guest commands through the guest's own agent (NOTES 10ah.3) ---------------
+    def _save_guest_links(self) -> None:
+        """The box's "Never for this instance": remember it in instances.conf."""
+        for i in self.store.instances():
+            if i.name == self.inst.name:
+                i.guest_links = "never"
+        try:
+            self.store.save()
+        except OSError:
+            pass
+
+    def _on_vibrate(self, raw: bytes) -> None:
+        """hcall 30: the guest's Vibrator -> rumble on the pads of this tab, as HD-Player does
+        when `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are set (NOTES 10ai.2).
+        Every call restarts the pads' rumble (SDL replaces the running one), so a flood of calls
+        costs one SDL call each and never queues."""
+        from .guestlink import props_flag, vibrate_ms
+        ms = vibrate_ms(raw)
+        if ms is None or self.controls is None or getattr(self.inst, "gamepad", "auto") == "off":
+            return
+        now = time.monotonic()
+        if now - self._vib_checked > 5.0:               # the props file is tiny, but not per call
+            self._vib_checked = now
+            try:
+                f = qemu_engine.serial_log_path(self.inst).with_name(f"{self.inst.name}.bst.props")
+                text = f.read_text(encoding="utf-8", errors="replace")
+                self._vib_on = (props_flag(text, "bst.enable_gamepad_vibration") and
+                                props_flag(text, "bst.enable_gamepad_detection"))
+            except OSError:
+                self._vib_on = True
+        if self._vib_on:
+            self.controls.engine.vibrate(ms)
+
+    def _agent(self):
+        """The guest's own file agent (Android 13's BstCommandProcessor, gcall 0x419/0x41a) as a
+        blocking callable for transfer.py, or None (other images, no channel yet)."""
+        if str(getattr(self.inst, "image", "")).startswith("Tiramisu") and self._guest_ready():
+            return self.guestlink.agent_blocking
+        return None
+
+    def _guest_ready(self) -> bool:
+        gl = self.guestlink
+        return gl is not None and gl.ch.is_open and qemu_engine.is_running(self.inst)
+
+    def _install_via_share(self, apk: str) -> bool:
+        """One .apk through the shared folder and gcall 0x3ef (the guest installs it itself,
+        no adb transfer); False = not possible here, the caller installs over adb. The result
+        is the guest's own (hcall 38)."""
+        share = self._shared_folder()
+        if not (share and self._guest_ready() and apk.lower().endswith(".apk")):
+            return False
+        if self.inst.shared_folder_ro:      # the guest's agent writes an icon into the share
+            return False
+        from . import activity, transfer
+        name, inst = Path(apk).name, self.inst.name
+        box: dict = {}
+
+        def job():
+            box["hdir"], box["rel"] = transfer.stage_apk(
+                self.adb, share, apk, log=lambda t: activity.append(inst, "install: " + t))
+            return "staged"
+
+        def staged(_s: str) -> None:
+            hdir = box["hdir"]
+
+            t0 = time.time()
+
+            def result(st, err, pkg) -> None:
+                from .guestlink import NOT_SENT
+                # With no answer (timeout, a reply too long to read) the guest may still be
+                # reading the APK: leave the folder to the stale-staging sweep. Removed when the
+                # guest answered, or when QEMU never sent the request.
+                if st is not None or err == NOT_SENT:
+                    transfer.rmtree(hdir)
+                if st == 0:        # the agent writes the icon just after it answers
+                    for ms in (0, 1500, 6000):
+                        QTimer.singleShot(ms, lambda: transfer.remove_install_icon(share, pkg, t0))
+                if st is None:
+                    self.flash(f"install: {name}: the guest did not answer (shared folder)")
+                elif st == 0:
+                    self.flash(f"install: {name}: installed{' as ' + pkg if pkg else ''} "
+                               "(by the guest, through the shared folder)")
+                else:
+                    self.flash(f"install: {name}: the guest could not install it "
+                               f"(status {st}{': ' + err if err else ''})")
+            if self.guestlink is None or not self.guestlink.install_apk(box["rel"], result):
+                transfer.rmtree(hdir)
+                self.flash(f"install: {name}: no channel to the guest, using adb")
+                self._install_adb([apk])
+        th = _CallThread(job, self)
+        th.done.connect(staged)
+        th.failed.connect(lambda e: (self.flash(f"install: shared folder not used ({e}), using adb"),
+                                     self._install_adb([apk])))
+        self.flash(f"installing {name} through the shared folder...")
+        th.start()
+        self._adb_threads.append(th)
+        return True
+
+    def open_url_in_guest(self, url: str = "") -> None:
+        """Open a web address in Android's browser (gcall 0x3f4)."""
+        if not url:
+            url, ok = QInputDialog.getText(self.window(), "Open in Android",
+                                           "Web address to open in Android (http or https):")
+            if not ok:
+                return
+        url = url.strip()
+        from .guestlink import url_check
+        info, why = url_check(url, allow_private=True)
+        if info is None:
+            self.flash(f"open in Android: not sent ({why})")
+        elif not self._guest_ready() or not self.guestlink.open_url(url):
+            self.flash("open in Android: the game-controls channel is not connected yet")
+        else:
+            self.flash("sent the address to Android's browser")
+
+    def launch_app(self, pkg: str = "") -> None:
+        """Launch an app by package name (gcall 0x3f3); its launcher activity comes from adb."""
+        from .guestlink import PKG_RE, parse_launcher_activity
+        if not pkg:
+            pkg, ok = QInputDialog.getText(self.window(), "Launch app",
+                                           "Package name (e.g. com.android.settings):")
+            if not ok:
+                return
+        pkg = pkg.strip()
+        if not PKG_RE.fullmatch(pkg) or len(pkg) > 200:
+            self.flash("launch: not a package name")
+            return
+        if not self._guest_ready():
+            self.flash("launch: the game-controls channel is not connected yet")
+            return
+
+        def job():
+            out = self.adb.shell("cmd", "package", "resolve-activity", "--brief", "-c",
+                                 "android.intent.category.LAUNCHER", pkg, timeout=30)
+            act = parse_launcher_activity(out, pkg)
+            if not act:
+                raise AdbError(f"{pkg} has no launcher activity")
+            return act
+
+        def go(act: str) -> None:
+            if self.guestlink is None or not self.guestlink.launch(
+                    pkg, act, lambda st: self.flash(
+                        f"launch: {pkg}: " + ("started" if st == 0 else
+                                              "no answer" if st is None else f"failed ({st})"))):
+                self.flash("launch: the game-controls channel is not connected")
+        th = _CallThread(job, self)
+        th.done.connect(go)
+        th.failed.connect(lambda e: self.flash(f"launch: {e}"))
+        th.start()
+        self._adb_threads.append(th)
+
+    def stop_app(self, pkg: str = "") -> None:
+        """Force-stop an app by package name (gcall 0x409)."""
+        from .guestlink import PKG_RE
+        if not pkg:
+            pkg, ok = QInputDialog.getText(self.window(), "Stop app",
+                                           "Package name to force-stop:")
+            if not ok:
+                return
+        pkg = pkg.strip()
+        if not PKG_RE.fullmatch(pkg) or len(pkg) > 200:
+            self.flash("stop: not a package name")
+        elif not self._guest_ready() or not self.guestlink.stop_app(
+                pkg, lambda st: self._stop_check(pkg, st)):
+            self.flash("stop: the game-controls channel is not connected yet")
+
+    def _stop_check(self, pkg: str, st) -> None:
+        """The 0x409 answer is not proof (Android 11 says 0 and keeps the process, NOTES
+        10ak.3): look for the package's process over adb and `am force-stop` it when it is
+        still there. Also when the call failed or got no answer."""
+        def job() -> str:
+            try:
+                return self.adb.ensure_stopped(pkg)
+            except AdbError:
+                if st == 0:
+                    raise
+                return "failed" if st is not None else "no answer"
+
+        th = _CallThread(job, self)
+        th.done.connect(lambda r: self.flash(f"stop: {pkg}: {r}"))
+        th.failed.connect(lambda e: self.flash(f"stop: {pkg}: {e}"))
+        th.start()
+        self._adb_threads.append(th)
+
+    # -- the guest's language follows the global setting (NOTES 10ah.3) -------------------
+    def _locale_marker(self) -> Path:
+        from . import paths
+        return paths.LOGS_DIR / f"{self.inst.name}.locale"
+
+    def _disk_stamp(self) -> str:
+        """Identifies this instance's /data disk, so a re-created disk gets the language again."""
+        try:
+            from .qemu_engine import resolve_data_disk
+            d = resolve_data_disk(self.inst, self.store.global_settings, create=False)
+            return str(d.stat().st_ctime_ns) if d is not None else ""
+        except OSError:
+            return ""
+
+    def apply_locale(self, retries: int = 20) -> None:
+        """After boot: when the global `locale` setting differs from what was applied to this
+        instance's /data last (marker file), send gcall 0x3ea SetLocale. A setting that never
+        left the default is only recorded, so an Android-side language choice is not undone."""
+        from .guestlink import normalize_locale
+        want = normalize_locale(self.store.global_settings.locale)
+        if not want:
+            return
+        marker = self._locale_marker()
+        stamp = self._disk_stamp()
+        try:
+            had = marker.read_text(encoding="ascii").strip()
+        except OSError:
+            had = ""
+        have = had.split("|")[0] if had.endswith("|" + stamp) else ""
+        if have == want:
+            return
+        if not have and want == "en-US":
+            self._write_locale_marker(marker, want, stamp)
+            return
+        if not self._guest_ready():
+            if retries > 0:
+                QTimer.singleShot(3000, lambda: self.apply_locale(retries - 1))
+            return
+
+        def done(st) -> None:
+            if st == 0:
+                self._write_locale_marker(marker, want, stamp)
+                self.flash(f"Android language set to {want}")
+            else:
+                self.flash(f"Android language {want}: " + ("no answer" if st is None
+                                                           else f"failed ({st})"))
+        self.guestlink.set_locale(want, done)
+
+    @staticmethod
+    def _write_locale_marker(marker: Path, want: str, stamp: str) -> None:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{want}|{stamp}", encoding="ascii")
+        except OSError:
+            pass
+
     def files(self) -> None:
         """File transfer window for this instance (one per pane, re-raised if open)."""
         from .files import FileTransferDialog
@@ -821,7 +1167,8 @@ class PlayerPane(QWidget):
             return
         self._files_dlg = FileTransferDialog(self.adb, self.inst.name, self.window(),
                                              shared_folder=self._shared_folder(),
-                                             shared_folder_ro=bool(self.inst.shared_folder_ro))
+                                             shared_folder_ro=bool(self.inst.shared_folder_ro),
+                                             agent=self._agent)
         self._files_dlg.setAttribute(Qt.WA_DeleteOnClose)
         self._files_dlg.destroyed.connect(lambda *_: setattr(self, "_files_dlg", None))
         self._files_dlg.show()
@@ -843,11 +1190,13 @@ class PlayerPane(QWidget):
         from . import activity, transfer
         share = self._shared_folder()
         name = self.inst.name
+        agent = self._agent() if share else None          # decided here, on the GUI thread
         self.flash(f"importing {len(paths)} item(s)...")
 
         def job():
             return transfer.import_files(self.adb, share, paths,
-                                         log=lambda t: activity.append(name, "import: " + t))
+                                         log=lambda t: activity.append(name, "import: " + t),
+                                         agent=agent)
         th = _CallThread(job, self)
         th.done.connect(lambda s: self.flash(s))
         th.failed.connect(lambda e: self.flash(f"import failed: {e}"))
@@ -961,12 +1310,14 @@ class PlayerPane(QWidget):
         what = " - ".join(p for p in (str(n.get("appName") or n.get("packageName") or "?"),
                                       body.replace("\n", ": ")) if p)
         activity.append(self.inst.name, f"notification: {what}"
-                        + ("" if shown else " (repeat, not shown again)"))
+                        + ("" if shown else " (repeat, not shown again)"), guest=True)
 
-    def flash(self, text: str) -> None:
+    def flash(self, text: str, guest: bool = False) -> None:
+        """Status bar + activity log. guest=True: caused by something in Android (a link an app
+        asked for...): rate-limited apart from what the user did."""
         self.statusChanged.emit(text)
         from . import activity
-        activity.append(self.inst.name, text)
+        activity.append(self.inst.name, text, guest=guest)
         QTimer.singleShot(4000, self._emit_status)   # fade back to standard text
 
 
@@ -993,6 +1344,8 @@ class PlayerWindow(QMainWindow):
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
+        from . import hotfix
+        hotfix.configure(store.global_settings)      # online_refresh / follow_lib_updates (10aj.6)
         self.setWindowTitle("OpenStacks Player")
         self.resize(1280, 760)
 
@@ -1004,6 +1357,26 @@ class PlayerWindow(QMainWindow):
         self._bg_threads: list[_CallThread] = []
         self._build_sidebar()
         self.setAcceptDrops(True)       # files dropped anywhere on the player -> the VM
+        # Android helpers without rail buttons (the rail's height is already at its limit,
+        # NOTES 10ag.3): right-click a tab, or the shortcuts (NOTES 10ah.3)
+        bar = self.tabs.tabBar()
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._tab_menu)
+        for key, method, tip in (("Ctrl+L", "open_url_in_guest", "Open a web address in Android"),
+                                 ("Ctrl+Shift+L", "launch_app", "Launch an app by package name")):
+            act = QAction(tip, self)
+            act.setShortcut(QKeySequence(key))
+            act.triggered.connect(lambda _=False, m=method: self._with_pane(m))
+            self.addAction(act)
+        # size/position per instance (winstate.py, NOTES 10ag.3): saved a moment after the
+        # last move/resize; Linux has no WM_SIZING, the aspect is corrected after a resize
+        self._geo_save = QTimer(self, singleShot=True, interval=600)
+        self._geo_save.timeout.connect(self._save_geometry)
+        self._snap = QTimer(self, singleShot=True, interval=300)
+        self._snap.timeout.connect(self._snap_aspect)
+        self._snap_size = None
+        self._own_resize = False
+        self._geo_pane = None
         notifier().clicked.connect(self._bring_to_front)     # an Android notification
         self.statusBar().showMessage("OpenStacks player ready - launch an instance from the manager.")
 
@@ -1015,8 +1388,19 @@ class PlayerWindow(QMainWindow):
         self.activateWindow()
 
     # -- drag & drop: Explorer -> current instance -------------------------------------
+    @staticmethod
+    def _dropped_web_url(md) -> str:
+        """An http(s) address dragged from a browser (a link or the address bar), "" if none."""
+        from .guestlink import safe_url
+        for u in md.urls():
+            if not u.isLocalFile() and safe_url(u.toString(), allow_private=True):
+                return u.toString()
+        t = md.text().strip() if md.hasText() else ""
+        return t if "\n" not in t and safe_url(t, allow_private=True) else ""
+
     def dragEnterEvent(self, ev) -> None:
-        if ev.mimeData().hasUrls() and self.current_pane() is not None:
+        md = ev.mimeData()
+        if (md.hasUrls() or md.hasText()) and self.current_pane() is not None:
             ev.acceptProposedAction()
 
     def dragMoveEvent(self, ev) -> None:
@@ -1028,6 +1412,11 @@ class PlayerWindow(QMainWindow):
         if pane is not None and paths:
             ev.acceptProposedAction()
             pane.drop_files(paths)
+            return
+        url = self._dropped_web_url(ev.mimeData())
+        if pane is not None and url:
+            ev.acceptProposedAction()
+            pane.open_url_in_guest(url)           # the user dropped it themselves: no prompt
 
     # -- sidebar ---------------------------------------------------------------------
     # tools (top of the rail) and Android navigation (anchored to the bottom),
@@ -1060,13 +1449,33 @@ class PlayerWindow(QMainWindow):
         rail.setObjectName("sideRail")
         rail.setFixedWidth(46)
         # native look: the window background + the style's flat tool buttons
-        col = QVBoxLayout(rail)
-        col.setContentsMargins(4, 8, 4, 8)
+        outer = QVBoxLayout(rail)
+        outer.setContentsMargins(4, 8, 4, 8)
+        outer.setSpacing(4)
+        # The tools sit in a scroll area: the 13 of them stacked (38 px each) used to be the
+        # window's minimum height (~960 px at 1.45x on a laptop), so a window narrower than
+        # ~1560 px could not keep the guest's aspect. Now the window can be as short as the
+        # Android buttons plus a few tools; the tools scroll with the wheel (NOTES 10ak.5).
+        tools = QWidget(rail)
+        col = QVBoxLayout(tools)
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(4)
+        scroll = QScrollArea(rail)
+        scroll.setObjectName("sideRailScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumHeight(3 * 38 + 2 * 4)
+        scroll.setWidget(tools)
+        scroll.viewport().setAutoFillBackground(False)      # native look: the window's own background
+        tools.setAutoFillBackground(False)
+        outer.addWidget(scroll, 1)
+        self._rail_scroll = scroll
         self._rail_buttons: dict[str, QToolButton] = {}
 
         def button(method: str, icon_name: str, tip: str, key: str,
-                   slot=None) -> QToolButton:
+                   slot=None, into=None) -> QToolButton:
             act = QAction(icon(icon_name), tip, self)
             act.setProperty("ostIcon", icon_name)   # redrawn on a theme change
             if key:
@@ -1075,13 +1484,13 @@ class PlayerWindow(QMainWindow):
             act.setToolTip(tip)
             act.triggered.connect(slot or (lambda _=False, m=method: self._with_pane(m)))
             self.addAction(act)                 # shortcuts work even without focus
-            b = QToolButton(rail)
+            b = QToolButton(rail if into is not None else tools)
             b.setDefaultAction(act)
             b.setIconSize(QSize(22, 22))
             b.setFixedSize(38, 38)
             b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             b.setAutoRaise(True)
-            col.addWidget(b, 0, Qt.AlignHCenter)
+            (into if into is not None else col).addWidget(b, 0, Qt.AlignHCenter)
             self._rail_buttons[method] = b
             return b
 
@@ -1098,8 +1507,8 @@ class PlayerWindow(QMainWindow):
                    lambda _=False: self._toggle_input_mode())
         self.act_input_mode = b.defaultAction()
         col.addStretch(1)
-        for method, ic, tip, key in self._NAV:
-            button(method, ic, tip, key)
+        for method, ic, tip, key in self._NAV:      # Android navigation: always visible
+            button(method, ic, tip, key, into=outer)
 
         # tabs + rail side by side
         holder = QWidget(self)
@@ -1138,6 +1547,20 @@ class PlayerWindow(QMainWindow):
     def current_pane(self) -> Optional[PlayerPane]:
         w = self.tabs.currentWidget()
         return w if isinstance(w, PlayerPane) else None
+
+    def _tab_menu(self, pos) -> None:
+        from PySide6.QtWidgets import QMenu
+        bar = self.tabs.tabBar()
+        i = bar.tabAt(pos)
+        w = self.tabs.widget(i) if i >= 0 else None
+        if not isinstance(w, PlayerPane):
+            return
+        m = QMenu(self)
+        for text, method in (("Open web address in Android...\tCtrl+L", "open_url_in_guest"),
+                             ("Launch app by package name...\tCtrl+Shift+L", "launch_app"),
+                             ("Force-stop app by package name...", "stop_app")):
+            m.addAction(text, lambda meth=method, pane=w: getattr(pane, meth)())
+        m.exec(bar.mapToGlobal(pos))
 
     def _with_pane(self, method: str) -> None:
         pane = self.current_pane()
@@ -1290,6 +1713,10 @@ class PlayerWindow(QMainWindow):
         pane.flash(f"input pipeline switched to {new}")
 
     def _on_current_tab(self, idx: int) -> None:
+        if self._geo_save.isActive() and self._geo_pane is not None:
+            # a move/resize still waiting to be saved belongs to the tab that was in front
+            self._geo_save.stop()
+            self._save_geometry(self._geo_pane)
         self._with_pane("refresh_adb")
         pane = self.current_pane()
         self._show_mic()
@@ -1304,7 +1731,8 @@ class PlayerWindow(QMainWindow):
             self._rail_buttons["input_mode"].setVisible(not pane.native)
             self._vol_btn.defaultAction().setIcon(
                 icon("volume_muted" if pane.inst.muted else "volume"))
-            QTimer.singleShot(0, lambda: self.fit_to_screen(pane))
+            QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=False)
+                              or self.fit_to_screen(pane))
 
     def _close_tab(self, idx: int) -> None:
         w = self.tabs.widget(idx)
@@ -1349,7 +1777,177 @@ class PlayerWindow(QMainWindow):
             if target is not None:
                 target.drop_files(paths)
             return True, 1
+        if msg is not None and msg.message == _WM_SIZING:
+            # dragging an edge keeps the Android screen at the guest's aspect (no letterbox
+            # strips growing on one side); never touch winId() here, see ScreenWindow
+            a = self._aspect_chrome()
+            if a is not None and _keep_aspect(msg, int(msg.hWnd), *a):
+                return True, 1
         return super().nativeEvent(event_type, message)
+
+    # -- window size: aspect while resizing, per-instance memory (NOTES 10ag.3) ------------
+    def _screen_area(self, pane: Optional["PlayerPane"]):
+        """The widget the Android screen fills (the instance tab's page), or None when the
+        window size does not follow the screen (popped out, maximized, full screen)."""
+        if pane is None or pane.screen_window is not None or self.isMaximized() \
+                or self.isFullScreen() or self.isMinimized():
+            return None
+        area = pane.tabs.currentWidget()
+        if area is None or area.width() < 10 or area.height() < 10:
+            return None
+        return area
+
+    def _aspect_chrome(self):
+        """(guest w, guest h, chrome w, chrome h) for WM_SIZING; chrome in physical px."""
+        pane = self.current_pane()
+        area = self._screen_area(pane)
+        if area is None:
+            return None
+        gw, gh = pane._screen_size()
+        dpr = self.devicePixelRatioF()
+        chrome_h = self.height() - area.height()
+        chrome_w = self.width() - area.width()
+        min_h = max(self.minimumSizeHint().height(), self.minimumHeight()) - chrome_h
+        min_w = max(self.minimumSizeHint().width(), self.minimumWidth()) - chrome_w
+        return (gw, gh, round(chrome_w * dpr), round(chrome_h * dpr),
+                round(max(0, min_h) * dpr), round(max(0, min_w) * dpr))
+
+    def _geo_changed(self) -> None:
+        """Remember whose geometry changed: the tab in front when it did, not when the timer
+        fires (a tab switch inside the 600 ms must not save one instance's size for another)."""
+        pane = self.current_pane()
+        if pane is not None and not self._geo_save.isActive():
+            self._geo_pane = pane
+        self._geo_save.start()
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        if self.isVisible():
+            self._geo_changed()
+            if sys.platform != "win32" and not self._own_resize:
+                self._snap.start()
+
+    def moveEvent(self, ev) -> None:
+        super().moveEvent(ev)
+        if self.isVisible():
+            self._geo_changed()
+
+    def _snap_aspect(self) -> None:
+        """Linux (no WM_SIZING): after a hand resize settles, bring the other side in line
+        with the one the user changed most."""
+        pane = self.current_pane()
+        area = self._screen_area(pane)
+        if area is None:
+            return
+        gw, gh = pane._screen_size()
+        aw, ah = area.width(), area.height()
+        last = self._snap_size or (aw, ah)
+        if abs(aw - last[0]) >= abs(ah - last[1]):
+            tw, th = aw, round(aw * gh / gw)
+        else:
+            tw, th = round(ah * gw / gh), ah
+        self._snap_size = (tw, th)
+        if (tw, th) != (aw, ah):
+            self._resize_area(area, tw, th)
+
+    def _resize_area(self, area, tw: int, th: int) -> None:
+        self._own_resize = True
+        try:
+            self.resize(self.width() - area.width() + int(tw),
+                        self.height() - area.height() + int(th))
+        finally:
+            self._own_resize = False
+
+    def _save_geometry(self, pane: Optional["PlayerPane"] = None) -> None:
+        from . import winstate
+        if pane is None:
+            pane = self.current_pane()
+        from shiboken6 import isValid
+        if pane is None or pane is not self._geo_pane or not isValid(pane):
+            return                       # the tab changed meanwhile: not this one's size
+        if pane.screen_window is not None or self.isMinimized() or not self.isVisible():
+            return
+        old = winstate.get(pane.inst.name)
+        if self.isMaximized() or self.isFullScreen():
+            if old is not None:
+                winstate.put(pane.inst.name, old["x"], old["y"], old["h"], True)
+            return
+        area = self._screen_area(pane)
+        if area is None:
+            return
+        fg = self.frameGeometry()
+        winstate.put(pane.inst.name, fg.x(), fg.y(), area.height(), False)
+
+    def _restore_geometry(self, pane: "PlayerPane", move: bool, tries: int = 0) -> bool:
+        """Size (and with move, position) from the instance's saved entry. False = none
+        saved; the caller fits the window instead."""
+        from PySide6.QtGui import QGuiApplication
+        from . import winstate
+        from shiboken6 import isValid
+        if not isValid(pane) or not isValid(self):
+            return True                     # closed while a retry was waiting
+        entry = winstate.get(pane.inst.name)
+        if entry is None:
+            return False
+        if pane.screen_window is not None or self.isFullScreen():
+            return True
+        want_max = bool(entry["max"] and move)
+        if self.isMaximized():
+            return True
+        area = pane.tabs.currentWidget()
+        if area is None or area.width() < 10 or area.height() < 10:
+            if tries < 10:                  # not laid out yet
+                QTimer.singleShot(50, lambda: self._restore_geometry(pane, move, tries + 1))
+            return True
+        gw, gh = pane._screen_size()
+        fg, g = self.frameGeometry(), self.geometry()
+        cw, ch = self.width() - area.width(), self.height() - area.height()
+        screens = QGuiApplication.screens()
+        avail = [(r.x(), r.y(), r.width(), r.height())
+                 for r in (sc.availableGeometry() for sc in screens)]
+        prim = screens.index(QGuiApplication.primaryScreen()) \
+            if QGuiApplication.primaryScreen() in screens else 0
+        if not move:                      # a tab switch: size only, from where it is now
+            entry = dict(entry, x=fg.x(), y=fg.y())
+        x, y, sw, sh = winstate.place(entry, gw, gh,
+                                      (cw + fg.width() - g.width(), ch + fg.height() - g.height()),
+                                      avail, prim)
+        self._resize_area(area, sw, sh)
+        self._snap_size = (sw, sh)
+        if move or (x, y) != (fg.x(), fg.y()):
+            self._move_frame_to(x, y)
+        if want_max:                        # the normal geometry first: un-maximizing returns to it
+            self.showMaximized()
+        return True
+
+    def _move_frame_to(self, x: int, y: int, tries: int = 0, last=None, expect=None) -> None:
+        """Put the window's FRAME at (x, y). On Windows move() does that; on X11 it places the
+        client area, and every restart then crept up by a title bar (the saved position is the
+        frame's). So after the move, once the window manager has decorated the window, the
+        frame is measured and the move repeated with the difference (winstate.corrected_move).
+        `expect` is where the frame should be after our last correction; a frame somewhere
+        else means the user dragged the window meanwhile, and the correcting stops."""
+        from . import winstate
+        from shiboken6 import isValid
+        if not isValid(self):
+            return
+        if last is None:
+            last = (x, y)
+            self.move(x, y)
+        if sys.platform == "win32" or self.isMaximized() or self.isFullScreen():
+            return
+        fg, g = self.frameGeometry(), self.geometry()
+        decorated = fg.height() > g.height() or fg.width() > g.width() or fg.y() < g.y()
+        if not decorated and tries < 12:        # the manager has not framed the window yet
+            QTimer.singleShot(100, lambda: self._move_frame_to(x, y, tries + 1, last))
+            return
+        if expect is not None and (abs(fg.x() - expect[0]) > 4 or abs(fg.y() - expect[1]) > 4):
+            return                              # the user moved the window: leave it
+        nxt = winstate.corrected_move((x, y), (fg.x(), fg.y()), last)
+        if nxt is not None and tries < 12 and abs(nxt[0] - x) < 300 and abs(nxt[1] - y) < 300:
+            self.move(*nxt)
+            exp = (fg.x() + nxt[0] - last[0], fg.y() + nxt[1] - last[1])
+            QTimer.singleShot(150, lambda: self._move_frame_to(x, y, tries + 1, nxt, exp))
 
     def fit_to_screen(self, pane: Optional["PlayerPane"] = None) -> None:
         """Resize the window so the Screen tab has exactly the guest's aspect ratio (no
@@ -1386,7 +1984,7 @@ class PlayerWindow(QMainWindow):
         self.statusBar().showMessage(f"restarting {inst.name}...")
 
         def job():
-            qemu_engine.shutdown(inst, timeout=10)
+            qemu_engine.shutdown(inst)
             res = qemu_engine.start(inst, self.store.global_settings)
             if not res.ok:
                 raise RuntimeError(res.error or "; ".join(res.warnings) or "start failed")
@@ -1422,7 +2020,11 @@ class PlayerWindow(QMainWindow):
         self.tabs.setCurrentIndex(i)
         pane.start()
         pane.refresh_adb()
-        QTimer.singleShot(0, lambda: self.fit_to_screen(pane))   # after the layout settles
+        # after the layout settles: the instance's saved size (and position, for the window's
+        # first tab), else fitted to the guest's aspect
+        first = self.tabs.count() == 1
+        QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=first)
+                          or self.fit_to_screen(pane))
         return pane
 
     def apply_microphone(self, inst: Instance) -> None:
@@ -1445,6 +2047,7 @@ class PlayerWindow(QMainWindow):
         for p in self._panes():
             if p.inst.name == inst.name:
                 p.inst.clipboard = inst.clipboard
+                p.inst.guest_links = getattr(inst, "guest_links", "ask")
                 p.apply_clipboard()
 
     def apply_gamepad(self, inst: Instance) -> None:
@@ -1474,6 +2077,9 @@ class PlayerWindow(QMainWindow):
                 if isinstance(w, PlayerPane)]
 
     def closeEvent(self, ev) -> None:
+        if self._geo_save.isActive():
+            self._geo_save.stop()
+            self._save_geometry()
         panes = self._panes()
         running = [p.inst for p in panes if qemu_engine.is_running(p.inst)]
         stop = False
@@ -1513,12 +2119,8 @@ class PlayerWindow(QMainWindow):
 
 def main() -> None:
     """python -m openstacks.player - opens the manager which can spawn players."""
-    from .manager import ManagerWindow, run_app     # late import: avoid cycle
-
-    app = run_app()
-    win = ManagerWindow()
-    win.show()
-    raise SystemExit(app.exec())
+    from .manager import run_manager     # late import: avoid cycle
+    raise SystemExit(run_manager())
 
 
 if __name__ == "__main__":

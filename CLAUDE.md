@@ -50,7 +50,8 @@ lists the corrections. Don't build on it without checking.
 Per-instance logs: `logs/<name>.qemu.log` (devices, renderer, `bstvmsg`/`gr_render` lines),
 `<name>.serial.log` (guest kernel), `<name>.activity.log`, `<name>.bst.props`. Each instance has an
 adb port (5555+) and a QEMU monitor port (`monitor_port`, e.g. 4446); `quit` on the monitor stops
-it cleanly (the guest ignores `system_powerdown`).
+it (the guest ignores `system_powerdown`). Run `adb shell sync` first, or the guest's last
+seconds of writes are lost; the app's Shut down does both (NOTES 10af.1).
 
 The dev box's source instances (`frontend/instances.conf`): Pie64 5555, Android11 (Rvc64) 5556,
 Android13 (Tiramisu64) 5557, Android7 (Nougat64) 5558. The maintainer also keeps an extracted

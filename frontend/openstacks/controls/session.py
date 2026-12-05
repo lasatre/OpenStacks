@@ -34,6 +34,8 @@ class PackageWatch(QThread):
     1.5 s."""
     package = Signal(str)
     rotation = Signal(int)           # the guest's display rotation, every poll
+    home = Signal(str)               # the guest's HOME activity's package (once)
+    polled = Signal(str, int)        # every poll: foreground package, rotation (-1 = unknown)
 
     def __init__(self, adb, is_running, parent=None):
         super().__init__(parent)
@@ -41,11 +43,27 @@ class PackageWatch(QThread):
         self.is_running = is_running
         self._stop = False
         self._last = None
+        self._home_known = False
+
+    def _resolve_home(self) -> None:
+        """The package the guest resolves HOME to (rotation.py), once per watch."""
+        try:
+            out = self.adb.shell("cmd", "package", "resolve-activity", "--brief", "-a",
+                                 "android.intent.action.MAIN", "-c",
+                                 "android.intent.category.HOME", timeout=5) or ""
+        except Exception:
+            return
+        self._home_known = True
+        m = re.search(r"^([\w.]+)/", out.strip().splitlines()[-1] if out.strip() else "", re.M)
+        if m:
+            self.home.emit(m.group(1))
 
     def run(self) -> None:
         while not self._stop:
             pkg = None
             if self.is_running():
+                if not self._home_known and self._last is not None:
+                    self._resolve_home()
                 try:
                     out = self.adb.shell("sh", "-c", "dumpsys activity activities | grep -E "
                                          "'mResumedActivity|topResumedActivity'; "
@@ -57,6 +75,8 @@ class PackageWatch(QThread):
                     r = _ROTATION.search(out or "")
                     if r:
                         self.rotation.emit(int(r.group(1)))
+                    if pkg:
+                        self.polled.emit(pkg, int(r.group(1)) if r else -1)
                 except Exception:
                     pkg = None
             if pkg and pkg != self._last:
@@ -77,6 +97,7 @@ class ControlsSession(QObject):
     editor_requested = Signal()
     _fetch_done = Signal(str, str)       # package, cloud.fetch result (from a worker thread)
     gamepad_chosen = Signal(str)         # the menu picked a gamepad routing setting
+    home_requested = Signal()            # gamepad Guide while the pads go to Android
 
     def __init__(self, inst, adb, display, parent=None, download=lambda: True):
         super().__init__(parent)
@@ -87,15 +108,23 @@ class ControlsSession(QObject):
         self.display = display
         self.package = ""
         self.cfg_path = None
-        self.engine = Engine(controls_port(inst), self)
+        self.engine = Engine(controls_port(inst), self,
+                             token=lambda: ENGINE.channel_token(inst.name))
         self.engine.status.connect(self.status)
         self.engine.text.connect(self._type_text)
+        self.engine.home.connect(self.home_requested)
         self.engine.changed.connect(lambda: self.overlay.update())
         self.engine.gamepad_setting = self._gamepad_setting()
         self.watch = PackageWatch(adb, lambda: ENGINE.is_running(inst), self)
         self.watch.package.connect(self._on_package)
         self.watch.rotation.connect(self._on_guest_rotation)
         self._rot_mismatch = 0
+        # home screen back to its rotation after a portrait app (rotation.py, NOTES 10ag.1)
+        from ..rotation import HomeRotation
+        self.home_rotation = HomeRotation(
+            self._send_now, enabled=not str(getattr(inst, "image", "")).startswith("Nougat"))
+        self.watch.polled.connect(self.home_rotation.on_poll)
+        self.watch.home.connect(self.home_rotation.on_home_package)
         self._fetch_done.connect(self._fetched)
         self.overlay = Overlay(self._screen_rect, self._overlay_controls, self._aiming,
                                lambda: self.display.window())
@@ -120,6 +149,14 @@ class ControlsSession(QObject):
         self.overlay.stop()
         self.overlay.deleteLater()
         self.engine.stop()
+
+    def _send_now(self, line: str) -> bool:
+        """One controls-channel line, written at once; False when the channel is closed."""
+        if not self.engine.ch.is_open:
+            return False
+        self.engine.ch.send(line)
+        self.engine.ch.flush()
+        return True
 
     # -- gamepad routing (padnative.py)
     def _gamepad_setting(self) -> str:

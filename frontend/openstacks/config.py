@@ -45,7 +45,7 @@ import secrets
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from . import paths
+from . import __version__, paths, qemucopy
 
 REPO_ROOT = paths.CONF_DIR                           # <repo>/frontend | <data>
 PROJECT_ROOT = paths.APP_DIR                         # <repo> | <app>
@@ -108,11 +108,19 @@ class GlobalSettings:
     screenshots_dir: str = ""          # default: <repo>/screenshots
     theme: str = "system"              # system | light | dark (Settings > Appearance)
     controls_download: bool = True     # fetch BlueStacks' controls for a game with none
+    online_refresh: bool = True        # refresh app-hotfix rules + lib from BlueStacks (NOTES 10aj.2)
+    follow_lib_updates: bool = False   # ship a libhpp version that is not on the known list (10aj.6)
+    update_check: bool = True          # look for a newer OpenStacks release on GitHub (10aj.3)
 
-    def resolved_qemu_path(self) -> str:
+    def resolved_qemu_path(self, block: bool = True) -> str:
+        """block=False: for the GUI thread, never wait for the AppImage's QEMU copy (10ai.4)."""
         if self.qemu_path:
             return self.qemu_path
-        return _first_existing(DEFAULT_QEMU_CANDIDATES)
+        found = _first_existing(DEFAULT_QEMU_CANDIDATES)
+        if found and Path(found) == paths.QEMU_EXE and qemucopy.active():
+            # the AppImage's mount goes away with its runtime: QEMU runs from a copy (10ai.4)
+            return str(qemucopy.ensure(paths.QEMU_EXE, __version__, block))
+        return found
 
     def resolved_adb_path(self) -> str:
         if self.adb_path:
@@ -169,9 +177,12 @@ class Instance:
     shared_folder: str = ""            # host folder at /mnt/windows/BstSharedFolder ("" = off)
     shared_folder_ro: bool = False     # the guest may only read the shared folder
     clipboard: str = "both"            # shared clipboard: both | to_android | to_host | off (NOTES 10ae)
+    guest_links: str = "ask"           # links an Android app asks to open on the host: ask | never (NOTES 10ah.5)
     gamepad: str = "auto"              # where gamepads go: auto | controls (game controls) | android
     notifications: bool = True         # show Android notifications on the desktop
     image: str = "Pie64"               # engine image: Pie64 (Android 9), Rvc64 (11), Nougat*
+    cpu_model: str = "compatible"      # guest CPU: compatible (qemu64 + a fixed feature set) | host (-cpu host; 10aj.4)
+    bst_version: str = ""              # bst.version the guest sees: "" = the installed/default 5.21.550.1031 (10aj.5)
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)
     is_default: bool = False
 
@@ -207,6 +218,10 @@ class Instance:
             errs.append("cpus too small")
         if self.android_id and not re.match(r"^[0-9a-fA-F]{8,32}$", self.android_id):
             errs.append("android_id should be hex")
+        if self.cpu_model not in ("compatible", "host"):
+            errs.append(f"bad cpu_model {self.cpu_model!r} (compatible | host)")
+        if self.bst_version and not re.match(r"^\d{1,3}(\.\d{1,5}){3}$", self.bst_version):
+            errs.append(f"bad bst_version {self.bst_version!r} (want a.b.c.d)")
         known = set(KNOWN_DEVICES)
         unknown = [d for d in self.device_list() if d not in known]
         if unknown:

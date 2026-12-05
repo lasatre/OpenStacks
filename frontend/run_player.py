@@ -35,7 +35,8 @@ def smoke(report: str = "") -> int:
     import importlib
     lines, ok = [], True
     for m in ("config", "paths", "brand", "checks", "images", "magisk", "adb", "files",
-              "qemu_engine", "native", "notify", "manager", "player", "settings", "camera"):
+              "qemu_engine", "native", "notify", "manager", "player", "settings", "camera", "rotation", "winstate",
+              "controls.wheel"):
         try:
             importlib.import_module("openstacks." + m)
             lines.append(f"ok   import openstacks.{m}")
@@ -51,6 +52,14 @@ def smoke(report: str = "") -> int:
     for k, p in need.items():
         ok &= p.exists()
         lines.append(f"{'ok  ' if p.exists() else 'FAIL'} {k}: {p}")
+    if paths.FROZEN and sys.platform.startswith("linux"):
+        # QEMU runs from a verified copy outside the AppImage's mount (NOTES 10ai.4); the smoke
+        # test's OPENSTACKS_HOME holds the cache, so nothing is left in the user's ~/.cache
+        from openstacks import qemucopy
+        exe = qemucopy.ensure(paths.QEMU_EXE, __version__)
+        good = exe != paths.QEMU_EXE and exe.exists() and (exe.parent / "pc-bios").is_dir()
+        ok &= good
+        lines.append(f"{'ok  ' if good else 'FAIL'} qemu copy: {exe} ({qemucopy.last_note})")
     try:
         import truststore
         lines.append(f"ok   truststore {truststore.__version__} (OS certificate verification)")
@@ -147,15 +156,10 @@ def main() -> int:
             print(f"FAILED: {e!r}", file=log, flush=True)
             return 1
     if len(sys.argv) > 2 and sys.argv[1] == "--launch":
-        # OpenStacks.exe --launch <instance>: manager + start that instance (shortcuts)
-        from PySide6.QtCore import QTimer
-        from openstacks.manager import ManagerWindow, run_app
-        app = run_app()
-        win = ManagerWindow()
-        win.show()
-        name = " ".join(sys.argv[2:])          # unquoted names with spaces still work
-        QTimer.singleShot(600, lambda: win.launch_by_name(name))
-        return app.exec()
+        # OpenStacks.exe --launch <instance>: manager + start that instance (shortcuts); when the
+        # app already runs, the request goes to it and this process ends (NOTES 10am.3)
+        from openstacks.manager import run_manager
+        return run_manager(" ".join(sys.argv[2:]))     # unquoted names with spaces still work
     from openstacks.player import main as player_main
     player_main()
     return 0

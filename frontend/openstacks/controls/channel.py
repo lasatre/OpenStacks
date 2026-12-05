@@ -1,7 +1,9 @@
 """The game-controls channel to QEMU (bstvmsg "input" chardev, docs/keymapping_plan.md).
 
 The channel is a persistent localhost TCP connection carrying one ASCII line per event.
-QEMU is the server, and this side reconnects whenever the instance restarts.
+QEMU is the server, and this side reconnects whenever the instance restarts. The first line
+of every connection is `auth <token>` (the per-launch secret QEMU read from its tokenfile,
+NOTES 10af.4); QEMU drops a connection that starts with anything else.
 """
 from __future__ import annotations
 
@@ -15,14 +17,26 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 _DEBUG = bool(os.environ.get("OST_CONTROLS_DEBUG"))
 
 
+def _redact(t: str) -> str:
+    """Debug output must not carry what the user copied or typed: clipboard text and the
+    strings of typed gcalls (URLs, paths, package names)."""
+    if t.startswith("clip "):
+        return f"clip <{len(t) - 5} base64 chars>"
+    if t.startswith("gm "):
+        p = t.split(" ")
+        return f"gm {p[1] if len(p) > 1 else ''} <{max(0, len(p) - 2)} tokens, {len(t)} chars>"
+    return t
+
+
 class InputChannel(QObject):
     connected = Signal()
     disconnected = Signal()
     line = Signal(str)               # one event line from QEMU, without the newline
 
-    def __init__(self, port: int, parent=None):
+    def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
         self.port = int(port)
+        self._token = token or (lambda: None)     # read at each connect: a new QEMU, a new one
         self._sock = QTcpSocket(self)
         self._sock.connected.connect(self._on_connected)
         self._sock.disconnected.connect(self._on_disconnected)
@@ -58,6 +72,9 @@ class InputChannel(QObject):
     def _on_connected(self) -> None:
         self._sock.setSocketOption(QAbstractSocket.SocketOption.LowDelayOption, 1)
         self._buf = b""
+        tok = self._token()
+        if tok:                              # before anything else; never logged
+            self._sock.write(f"auth {tok}\n".encode("ascii"))
         self.connected.emit()
 
     def _on_disconnected(self) -> None:
@@ -85,9 +102,8 @@ class InputChannel(QObject):
             self._out.append("s")
         if self.is_open:
             if _DEBUG:
-                print("[controls] -> " + " | ".join(
-                    f"clip <{len(t) - 5} base64 chars>" if t.startswith("clip ") else t
-                    for t in self._out), file=sys.stderr, flush=True)
+                print("[controls] -> " + " | ".join(_redact(t) for t in self._out),
+                      file=sys.stderr, flush=True)
             self._sock.write(("\n".join(self._out) + "\n").encode("ascii"))
             self._sock.flush()
         self._out.clear()

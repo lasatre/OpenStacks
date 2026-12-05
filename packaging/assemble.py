@@ -9,6 +9,8 @@ Layout of release/OpenStacks/ (Linux: release/OpenStacks.AppDir/OpenStacks/):
     OpenStacks[.exe], _internal/    front-end (PyInstaller, dist/OpenStacks)
     qemu/                           qemu-system-x86_64[.exe] + runtime libraries + pc-bios/
                                     + the open renderer (ost_renderer / shader translator)
+                                    (Linux: + MANIFEST, the front-end runs QEMU from a
+                                    verified copy of this folder in ~/.cache/OpenStacks)
     patches/                        image patches (run when an image is installed)
     licenses/                       license texts of the open renderer (gfxstream, ANGLE,
                                     LLVM libc++ on Linux)
@@ -52,12 +54,14 @@ HERE="$(dirname "$(readlink -f "$0")")"
 trap ':' INT HUP TERM
 "$HERE/OpenStacks/OpenStacks" "$@"
 rc=$?
-# QEMU outlives the front-end by design (a restarted front-end adopts it), but it runs from
-# this AppImage's mount, which the runtime removes as soon as this script exits: QEMU would
-# then die with SIGBUS on the first code page it had not used yet (NOTES 10ad). So stay until
-# every QEMU started from this mount has exited: one find over the /proc/<pid>/exe links per
-# pass, every 5 s (about 8 ms per pass with 520 processes; a readlink per process was 28% of
-# a core at 2 s).
+# QEMU outlives the front-end by design (a restarted front-end adopts it). Normally it runs
+# from a verified copy in ~/.cache/OpenStacks (frontend/openstacks/qemucopy.py, NOTES 10ai.4),
+# which needs nothing from this mount. If no copy could be made (full or read-only cache) it
+# runs from this AppImage's mount, which the runtime removes as soon as this script exits:
+# QEMU would then die with SIGBUS on the first code page it had not used yet (NOTES 10ad). So
+# stay until every QEMU started from this mount has exited (none, with the copy): one find
+# over the /proc/<pid>/exe links per pass, every 5 s (about 8 ms per pass with 520 processes;
+# a readlink per process was 28% of a core at 2 s).
 q="$HERE/OpenStacks/qemu/qemu-system-x86_64"
 qemus() { find /proc/[0-9]*/exe -maxdepth 0 -lname "$q" -print $1 2>/dev/null; }
 n=$(qemus | wc -l)
@@ -234,6 +238,15 @@ def main() -> int:
         qemu_windows(q, qbuild, exe, a.strip)
     elif not qemu_linux(q, qbuild, exe, a.strip):
         return 1
+    if not WINDOWS:
+        # the front-end copies qemu/ out of the AppImage's mount and verifies the copy against
+        # this list (frontend/openstacks/qemucopy.py, NOTES 10ai.4)
+        sys.path.insert(0, str(ROOT / "frontend"))
+        from openstacks import qemucopy
+        manifest = qemucopy.build_manifest(q)
+        (q / qemucopy.MANIFEST).write_text(manifest, encoding="utf-8")
+        print(f"qemu/MANIFEST: {manifest.count(chr(10))} files, build id "
+              f"{qemucopy.build_id(manifest)}")
     if not licenses(app, q):
         return 1
 

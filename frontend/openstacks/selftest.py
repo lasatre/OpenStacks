@@ -29,6 +29,7 @@ What is covered:
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
@@ -130,7 +131,7 @@ def check_argv_shape(store: Store | None = None) -> None:
     expect = [
         "-machine", "pc", "-accel", store.global_settings.acceleration or "whpx",
         "-kernel", "-initrd",
-        "-nic", "-serial", "-monitor", "-vnc", "-no-reboot", "-no-shutdown",
+        "-netdev", "-serial", "-monitor", "-vnc", "-no-reboot", "-no-shutdown",
         "-display", "none",
     ]
     joined = " ".join(argv)
@@ -158,6 +159,40 @@ def check_argv_shape(store: Store | None = None) -> None:
     # serial-log alignment with the player's Console pane
     _record(PASS, "serial path alignment",
             f"-serial -> {eng.serial_log_path(inst)}")
+
+
+def check_irq_slots(store: Store | None = None) -> None:
+    """bstaudio has an interrupt line to itself (NOTES 10ai.3): QEMU wires INTx (pin A) to PIRQ
+    link (slot - 1) & 3 and the guest gives each link its own IRQ, so bstaudio's link must carry
+    no other device. Every device's slot is pinned (an unpinned one would take slot 2)."""
+    import re
+    store = store or Store()
+    inst = (store.get_instance(store.default_name()) if store.default_name()
+            else (store.instances()[0] if store.instances() else None))
+    if inst is None:
+        _record(SKIP, "irq slots", "no instances in conf")
+        return
+    try:
+        argv, _w = QemuEngine().build_argv(inst, store.global_settings)
+    except Exception as e:
+        _record(SKIP, "irq slots", f"cannot build argv: {e}")
+        return
+    seen: dict[str, int] = {}
+    for i, a in enumerate(argv):
+        if a == "-device" and i + 1 < len(argv):
+            name = argv[i + 1].split(",")[0]
+            m = re.search(r",addr=(0x[0-9a-fA-F]+)", argv[i + 1])
+            seen[name] = int(m.group(1), 16) if m else -1
+    if "bstaudio" not in seen:           # this QEMU build lacks the OpenStacks devices
+        _record(SKIP, "irq slots", "QEMU build without the bst devices")
+        return
+    unpinned = [n for n, s in seen.items() if s < 0]
+    link = {n: (s - 1) & 3 for n, s in seen.items() if s >= 0}
+    others = {n: v for n, v in link.items() if n not in ("bstaudio", "hvmem")}
+    ok = (not unpinned and "bstaudio" in link and len(set(seen.values())) == len(seen)
+          and len(set(others.values())) == 1 and link["bstaudio"] not in others.values())
+    _record(PASS if ok else FAIL, "irq slots: bstaudio alone on its PIRQ link",
+            f"bstaudio link {link.get('bstaudio')}, others {others}, unpinned {unpinned}")
 
 
 def check_microphone_argv(store: Store | None = None) -> None:
@@ -586,6 +621,7 @@ def check_camera_bridge_offline() -> None:
                 br._last = 0.0
                 br._busy = [0.0, 0.0]
                 br._on_frame(Frm(None))
+                pump(0.15)                     # the frame worker reports back (NOTES 10af.7)
             pump()
             bad_ok = not br.capturing and any("cannot read" in m for m in msgs)
             fatal_ok = fatal_ok and frame_ok and bad_ok
@@ -599,6 +635,130 @@ def check_camera_bridge_offline() -> None:
         br.stop()
         srv.close()
         cammod.find_device = orig_find
+
+
+def check_camera_worker() -> None:
+    """Camera frames are converted off the GUI thread (NOTES 10af.7): the conversion and the
+    shared-memory write run in the bridge's worker thread, the `f` line is sent from the GUI
+    thread only after the write, frames that arrive while the worker is busy are dropped
+    (not queued), and a result for a closed mapping is ignored."""
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtGui import QImage
+    except ImportError as e:
+        _record(SKIP, "camera frame worker", f"no Qt: {e}")
+        return
+    import threading
+    from . import camera as cammod
+    app = QCoreApplication.instance() or QCoreApplication([])
+    main = threading.get_ident()
+    events: list = []
+
+    class Map:
+        def write(self, k, data):
+            events.append(("write", k, len(data), threading.get_ident() != main))
+
+        def close(self):
+            pass
+
+    class SlowFrame:
+        def __init__(self, delay):
+            self.delay = delay
+
+        def toImage(self):
+            time.sleep(self.delay)
+            img = QImage(160, 120, QImage.Format.Format_RGB32)
+            img.fill(0x204060)
+            return img
+
+    br = cammod.CameraBridge(Instance(name="selftest_camw", camera=True))
+    br._send = lambda text: events.append(("send", text, threading.get_ident() == main))
+    br._map, br._want, br._cam = Map(), (64, 48), object()
+
+    def pump(sec):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.005)
+
+    try:
+        t0 = time.monotonic()
+        for _ in range(4):                       # a burst while the first one converts
+            br._last = 0.0
+            br._busy = [0.0, 0.0]
+            br._on_frame(SlowFrame(0.2))
+        gui_ms = 1000 * (time.monotonic() - t0)
+        pump(0.6)
+        writes = [e for e in events if e[0] == "write"]
+        sends = [e for e in events if e[0] == "send"]
+        order_ok = bool(writes) and events.index(writes[0]) < events.index(sends[0]) \
+            if sends else False
+        worker_ok = all(w[3] for w in writes) and all(s_[2] for s_ in sends)
+        drop_ok = len(writes) == 1 and len(sends) == 1 and br.busy_drops == 3
+        # a result for a mapping closed meanwhile: no `f` line
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.1))
+        br._close_map()
+        br._map = Map()
+        pump(0.4)
+        stale_ok = not [e for e in events if e[0] == "send"]
+
+        # null pictures from the worker (GPU frames off the GUI thread): after NULL_FALLBACK
+        # in a row the bridge converts on the GUI thread (NOTES 10af.9)
+        class NullFrame:
+            def toImage(self):
+                return QImage()
+        msgs: list = []
+        br.message.connect(msgs.append)
+        for _ in range(cammod.NULL_FALLBACK):
+            br._last = 0.0
+            br._busy = [0.0, 0.0]
+            br._on_frame(NullFrame())
+            pump(0.05)
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.0))
+        pump(0.1)
+        fb_writes = [e for e in events if e[0] == "write"]
+        fallback_ok = br._convert_here and any("GUI thread" in m for m in msgs) and \
+            len(fb_writes) == 1 and not fb_writes[0][3]
+        # a conversion stuck past WORKER_STUCK_S gives the camera up instead of dropping
+        # every later frame
+        br._convert_here = False
+        gave_up: list = []
+        br._give_up = lambda text: gave_up.append(text)
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(cammod.WORKER_STUCK_S + 0.6))
+        pump(cammod.WORKER_STUCK_S + 0.1)
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(0.0))
+        stuck_ok = bool(gave_up) and "stuck" in gave_up[0] and br._pending == 0
+        # reopened: frames go to a new worker; the stuck one's late result (it ends 0.5 s
+        # from here) must not touch the new bookkeeping (NOTES 10af.11)
+        events.clear()
+        br._last = 0.0
+        br._busy = [0.0, 0.0]
+        br._on_frame(SlowFrame(1.0))
+        pump(0.75)
+        isolated = br._pending == 1 and not [e for e in events if e[0] == "send"]
+        pump(0.6)
+        stuck_ok = stuck_ok and isolated and br._pending == 0 and \
+            len([e for e in events if e[0] == "send"]) == 1
+    finally:
+        br._cam = None
+        br.stop()
+    ok = (order_ok and worker_ok and drop_ok and stale_ok and gui_ms < 100 and fallback_ok
+          and stuck_ok)
+    _record(PASS if ok else FAIL, "camera frames converted in a worker thread (drop when busy, "
+            "null fallback, stuck)",
+            f"write-before-f={order_ok} threads={worker_ok} drops=3/3:{drop_ok} "
+            f"stale-ignored={stale_ok} null-fallback={fallback_ok} stuck={stuck_ok} "
+            f"burst on GUI {gui_ms:.1f} ms")
 
 
 def check_camera_qtest() -> None:
@@ -624,6 +784,87 @@ def check_camera_qtest() -> None:
     fails = [l for l in out if l.startswith("[FAIL]")]
     _record(PASS if r.returncode == 0 else FAIL,
             "camera qtest (registers, protocol, YUYV bytes, black frames, hostile input)",
+            f"{sum(l.startswith('[PASS]') for l in out)} passed" + (f"; {fails[:3]}" if fails else "")
+            + ("" if out else f"; {r.stderr[-200:]}"))
+
+
+def check_channel_token() -> None:
+    """Controls/camera channel token (NOTES 10af.4), front-end side: the token file is
+    private (POSIX 0600; Windows a protected owner+SYSTEM DACL), replaced per launch,
+    parsed strictly, and named in argv only by its path (never the token itself)."""
+    import os
+    from . import qemu_engine as qe
+    bad = []
+    with tempfile.TemporaryDirectory(prefix="osttok_") as d:
+        eng = QemuEngine(logs_dir=d)
+        eng._write_token("Tok")
+        t1 = eng.channel_token("Tok")
+        eng._write_token("Tok")
+        t2 = eng.channel_token("Tok")
+        if not t1 or not t2 or t1 == t2 or len(t1) != 32:
+            bad.append(f"tokens {t1!r} {t2!r}")
+        path = eng.token_path("Tok")
+        if sys.platform == "win32":
+            out = subprocess.run(["icacls", str(path)], capture_output=True, text=True,
+                                 errors="replace").stdout
+            body = out.replace(str(path), "")
+            aces = [l.strip() for l in body.splitlines() if ":(" in l]
+            if sorted(aces) != ["NT AUTHORITY\\SYSTEM:(F)", "OWNER RIGHTS:(F)"]:
+                bad.append(f"ACL {aces}")       # exactly these two, nothing inherited
+        elif os.stat(path).st_mode & 0o077:
+            bad.append(f"mode {oct(os.stat(path).st_mode)}")
+        for junk in ("", "XYZ", "ab" * 8, "A" * 32, "0" * 65):
+            path.write_text(junk)
+            if eng.channel_token("Tok") is not None:
+                bad.append(f"accepted {junk!r}")
+        eng._remove_token("Tok")
+        if path.exists() or eng.channel_token("Tok") is not None:
+            bad.append("not removed")
+    # fails closed: a failed probe ("") keeps tokenfile; only a real answer without it drops it
+    orig_props = qe.qemu_device_props
+    try:
+        for answer, want in (("", True), ("bstvmsg options:\n  input=<str>\n", False),
+                             ("bstvmsg options:\n  tokenfile=<str>\n", True)):
+            qe.qemu_device_props = lambda _q, _d, _a=answer: _a
+            w: list = []
+            got = bool(QemuEngine()._tokenfile_opt(Instance(name="T"), "q", "bstvmsg", w))
+            if got != want:
+                bad.append(f"probe {answer[:20]!r}: tokenfile={got}")
+    finally:
+        qe.qemu_device_props = orig_props
+    qemu = Store().global_settings.resolved_qemu_path()
+    if qemu and "tokenfile" in qe.qemu_device_props(qemu, "bstvmsg"):
+        argv, _ = QemuEngine().build_argv(Instance(name="TokArgv"), GlobalSettings())
+        dev = [a for a in argv if a.startswith("bstvmsg")]
+        if not dev or ",tokenfile=" not in dev[0] or "TokArgv.token" not in dev[0]:
+            bad.append(f"argv {dev}")
+    _record(FAIL if bad else PASS, "channel token file (private, per launch, strict parse, argv)",
+            "; ".join(bad) if bad else "ok")
+
+
+def check_chan_auth_qtest() -> None:
+    """qemu/tests/chan_auth_qtest.py against the configured QEMU when its devices take a
+    tokenfile: raw-socket clients without the token get nothing and are dropped."""
+    from . import qemu_engine as qe
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / "qemu" / "tests" / "chan_auth_qtest.py"
+    qemu = Store().global_settings.resolved_qemu_path()
+    if not script.exists():
+        _record(SKIP, "channel auth qtest", "not a source checkout")
+        return
+    if not qemu or "tokenfile" not in qe.qemu_device_props(qemu, "bstvmsg"):
+        _record(SKIP, "channel auth qtest", "no QEMU build with channel authentication")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), qemu], capture_output=True, text=True,
+                           errors="replace", timeout=180)
+    except subprocess.TimeoutExpired:
+        _record(FAIL, "channel auth qtest", "timed out")
+        return
+    out = r.stdout.splitlines()
+    fails = [l for l in out if l.startswith("[FAIL]")]
+    _record(PASS if r.returncode == 0 else FAIL,
+            "channel auth qtest (controls + camera: no token, wrong token, silent, overlong)",
             f"{sum(l.startswith('[PASS]') for l in out)} passed" + (f"; {fails[:3]}" if fails else "")
             + ("" if out else f"; {r.stderr[-200:]}"))
 
@@ -791,6 +1032,12 @@ def check_export_hostile_names() -> None:
         def pull(self, r, local):
             pass
 
+        def exec_out(self, *cmd, timeout=0):
+            return b""                                   # find: nothing there
+
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(b"OST_NO_TAR")              # no tar: the find route
+
     with tempfile.TemporaryDirectory(prefix="ostpoc_") as d:
         prof = Path(d) / "Users" / "victim"
         docs = prof / "Documents"
@@ -820,6 +1067,546 @@ def check_export_hostile_names() -> None:
             f"share leftovers={leftovers}; {r1[:70]}")
 
 
+def check_agent_transfer() -> None:
+    """Import/export through the guest's own agent (Android 13, gcall 0x419/0x41a, NOTES 10ah.4)
+    with a fake adb and a fake agent: the request carries the staging folder, a free guest name
+    chosen first (the agent would overwrite), only validated names; failure or no answer falls
+    back to adb; staging folders are removed; export never overwrites on the host and never
+    sends a hostile name to the agent."""
+    import re as _re
+    from . import transfer
+
+    class FakeAdb:
+        def __init__(self):
+            self.pushed, self.shells = [], []
+
+        def shell(self, *cmd, timeout=0):
+            text = " ".join(cmd)
+            self.shells.append(text)
+            if cmd[:2] == ("cat", "/proc/mounts"):
+                return f"BstSharedFolder {transfer.GUEST_SHARE} vboxsf rw,nosuid 0 0\n"
+            m = _re.findall(r"(OST_[0-9a-f]+:)", text)
+            if "while [ -e" in text and m:            # the free-name script (no such file yet)
+                t = _re.search(r"t=\"\$d\"/(\S+); i=1", text)
+                d = _re.search(r"d='?(/[^';]*)'?;", text)
+                return f"{m[0]}{d.group(1)}/{t.group(1).strip(chr(39))}\n"
+            if "test -e" in text and m:
+                return m[-1] + "\n"
+            if "test -d" in text and m:               # the staging check
+                return m[-1] + "\n"
+            return ""
+
+        def push(self, local, remote):
+            self.pushed.append(remote)
+
+        def exec_out(self, *cmd, timeout=0):
+            return b""
+
+        def exec_out_stream(self, *cmd):
+            self.streams = getattr(self, "streams", 0) + 1
+            return _FakeProc(b"OST_NO_TAR")
+
+    with tempfile.TemporaryDirectory(prefix="ostag_") as d:
+        root = Path(d)
+        share = root / "share"
+        share.mkdir()
+        photo = root / "photo.jpg"
+        photo.write_bytes(b"JPEG")
+        calls = []
+
+        def agent_ok(op, req):
+            calls.append((op, req))
+            return {"status": "success"}
+
+        a = FakeAdb()
+        r1 = transfer.import_files(a, str(share), [str(photo)], agent=agent_ok)
+        req = calls[0][1] if calls else {}
+        f0 = (req.get("files") or [{}])[0]
+        imp = (r1.startswith("imported 1 of 1") and "guest agent" in r1 and calls[0][0] == 0x419
+               and transfer.STAGE_RE.match(req.get("sharedDir", "")) is not None
+               and req.get("guestDest") == "/sdcard/Pictures/OpenStacks"
+               and f0 == {"src": "0/photo.jpg", "dst": "photo.jpg"} and not a.pushed
+               and not any(share.iterdir()))
+        calls.clear()
+        b = FakeAdb()
+        r2 = transfer.import_files(b, str(share), [str(photo)],
+                                   agent=lambda op, req: {"status": "failure"})
+        r3 = transfer.import_files(b, str(share), [str(photo)], agent=lambda op, req: None)
+        fall = r2.startswith("imported 1 of 1") and r3.startswith("imported 1 of 1") \
+            and "guest agent" not in r2 + r3 and not any(share.iterdir())
+
+        # export: the fake agent plays the guest and writes into the staging folder
+        dest = root / "dest"
+        dest.mkdir()
+        (dest / "report.txt").write_text("keep")
+        seen = []
+
+        def guest(op, req):
+            seen.append(req)
+            f = req["files"][0]
+            p = share / req["sharedDir"] / f["dst"]
+            if p.parent.is_dir():
+                p.write_text("from guest")
+                return {"status": "success"}
+            return {"status": "failure", "failed_files": [f["src"]]}
+
+        e1 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/report.txt"],
+                                   str(dest), agent=guest)
+        sent = seen[0] if seen else {}
+        exp = (e1.startswith("exported 1 of 1") and "guest agent" in e1
+               and (dest / "report.txt").read_text() == "keep"
+               and (dest / "report (2).txt").read_text() == "from guest"
+               and sent.get("hostDest") == "" and sent["files"][0]["src"] == "/sdcard/Download/report.txt"
+               and sent["files"][0]["dst"] == "0/report.txt" and not any(share.iterdir()))
+        seen.clear()
+        evil = "CON" if sys.platform == "win32" else ".."
+        e2 = transfer.export_files(FakeAdb(), str(share), ["/sdcard/Download/" + evil],
+                                   str(dest), agent=guest)
+        hostile = e2.startswith("exported 0 of 1") and not seen
+        fa = FakeAdb()
+        asked = []
+        e3 = transfer.export_files(fa, str(share), ["/sdcard/Download/x.bin"], str(dest),
+                                   agent=lambda op, req: asked.append(op) or None)
+        # no answer: the agent was asked once (0x41a), the adb route was then really tried (the
+        # fake guest has no tar, so its find/pull ran), the share holds nothing, dest is unchanged
+        noans = (e3.startswith("exported 0 of 1") and asked == [0x41a]
+                 and getattr(fa, "streams", 0) >= 1 and not any(share.iterdir())
+                 and sorted(x.name for x in dest.iterdir()) == ["report (2).txt", "report.txt"])
+        big = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 7,
+                                         "/sdcard/" + "x" * 3500, "n")
+        rel = transfer._agent_export_one(lambda op, req: {"status": "success"}, share, 8,
+                                         "relative/path", "n")
+        cap = not big and not rel and not any(share.iterdir())
+    ok = imp and fall and exp and hostile and noans and cap
+    _record(PASS if ok else FAIL, "agent transfer: import/export requests, fallbacks, no overwrite",
+            f"import={imp} fallback={fall} export={exp} hostile={hostile} noanswer={noans} "
+            f"limits={cap}; {r1[:60]}; {e1[:60]}")
+
+
+def check_export_adb_tree() -> None:
+    """Export of a guest *folder* over adb (NOTES 10af.3): every name inside is checked
+    before it touches the host. The fake adb models a guest tree and a naive `adb pull`
+    that joins guest child names onto the host path (what lets `..\\x` escape on Windows);
+    the export must never pull a folder, must skip hostile children and links, copy the
+    rest, and survive a file that becomes a folder between the listing and the pull."""
+    import os
+    import shlex as _shlex
+    from . import transfer
+    sep_evil = [r"..\..\..\escaped.txt", r"a\b.txt"] if sys.platform == "win32" else []
+    evil = sep_evil + (["CON", "x:y", "dot."] if sys.platform == "win32" else [])
+    G = "/sdcard/Download/box"
+    tree = {G: ("d", b""), G + "/good.txt": ("f", b"hello"), G + "/sub": ("d", b""),
+            G + "/sub/deep.bin": ("f", bytes(range(256))), G + "/link": ("l", b""),
+            G + "/flip": ("f", b"was a file"), G + "/bad:dir" if sys.platform == "win32"
+            else G + "/..": ("d", b"")}
+    for n in evil:
+        tree[f"{G}/{n}"] = ("f", b"evil")
+    if evil:
+        tree[f"{G}/sub/{evil[0]}"] = ("f", b"evil")
+
+    class FakeTreeAdb:
+        pulls: list = []
+
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(b"OST_NO_TAR")              # this guest has no tar: find route
+
+        def exec_out(self, *cmd, timeout=0):
+            argv = _shlex.split(cmd[2])                  # sh -c "...find -H <p> -type d..."
+            root = argv[argv.index("find") + 2]
+            out = b""
+            for want in ("d", "f", "o"):
+                hits = [path.encode() for path, (kind, _) in sorted(tree.items())
+                        if (path == root or path.startswith(root + "/"))
+                        and (kind == want or want == "o" and kind not in "df")]
+                out += b"".join(h + b"\0" for h in hits) + b"\0//\0"
+            return out + b"0\n"
+
+        def pull(self, remote, local):
+            self.pulls.append(remote)
+            if remote == G + "/flip":                   # renamed into a folder meanwhile
+                tree[G + "/flip"] = ("d", b"")
+                tree[G + "/flip/" + (evil[0] if evil else "../x")] = ("f", b"evil")
+            kind, data = tree[remote]
+            local = str(local)
+            if kind == "d":                             # naive adb: guest names joined on
+                if os.path.exists(local) and not os.path.isdir(local):
+                    raise transfer.AdbError(f"target '{local}' is not a directory")
+                for path, (k, dd) in tree.items():
+                    if path.startswith(remote + "/") and k == "f":
+                        out = os.path.join(local, *path[len(remote) + 1:].split("/"))
+                        os.makedirs(os.path.dirname(out), exist_ok=True)
+                        with open(out, "wb") as f:
+                            f.write(dd)
+                return
+            with open(local, "wb") as f:
+                f.write(data)
+
+    with tempfile.TemporaryDirectory(prefix="ostexp_") as d:
+        base = Path(d) / "a" / "b" / "c"
+        dest = base / "dest"
+        dest.mkdir(parents=True)
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(base / "tmp")
+        os.makedirs(tempfile.tempdir)
+        fake = FakeTreeAdb()
+        try:
+            res = transfer.export_files(fake, "", [G], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        got = sorted(str(p.relative_to(dest)).replace(os.sep, "/")
+                     for p in dest.rglob("*"))
+        escaped = [str(p) for p in Path(d).rglob("*escaped*")] + \
+            [str(p) for p in Path(d).rglob("x")]
+        want = ["box", "box/good.txt", "box/sub", "box/sub/deep.bin"]
+        try:
+            content_ok = (dest / "box" / "good.txt").read_bytes() == b"hello" and \
+                (dest / "box" / "sub" / "deep.bin").read_bytes() == bytes(range(256))
+        except OSError:
+            content_ok = False
+        no_dir_pull = all(tree.get(r, ("f",))[0] == "f" or r.endswith("/flip")
+                          for r in fake.pulls)
+    ok = got == want and not escaped and content_ok and no_dir_pull and "exported 1 of 1" in res
+    _record(PASS if ok else FAIL, "export over adb checks every name inside a folder (fake adb, "
+            "hostile children, link, file->folder race)",
+            f"copied={got} escaped={escaped} content={content_ok}; {res[:90]}")
+
+
+def check_nofile_qtest() -> None:
+    """Linux: qemu/tests/nofile_qtest.py (NOTES 10af.6): QEMU runs with its soft open-file
+    limit at the hard limit whatever `ulimit -n` it was started with, and caps the shared
+    folder's handles below a low hard limit."""
+    from . import qemu_engine as qe
+    if sys.platform == "win32":
+        _record(SKIP, "open-file limit qtest", "Linux only (Windows handles are not capped so)")
+        return
+    repo = Path(__file__).resolve().parents[2]
+    script = repo / "qemu" / "tests" / "nofile_qtest.py"
+    qemu = Store().global_settings.resolved_qemu_path()
+    if not script.exists() or not qemu or "vbox-vmmdev" not in qe.qemu_device_map(qemu):
+        _record(SKIP, "open-file limit qtest", "no source checkout or no QEMU with vbox-vmmdev")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(script), qemu], capture_output=True, text=True,
+                           errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        _record(FAIL, "open-file limit qtest", "timed out")
+        return
+    fails = [l for l in r.stdout.splitlines() if l.startswith("[FAIL]")]
+    _record(PASS if r.returncode == 0 else FAIL, "open-file limit qtest (soft = hard, cap)",
+            "; ".join(fails[:2]) or r.stdout.strip().splitlines()[-1:][0] if r.stdout.strip()
+            else r.stderr[-200:])
+
+
+class _FakeProc:
+    """A finished `adb exec-out` process whose stdout is `data` (selftest fakes)."""
+
+    def __init__(self, data: bytes):
+        import io
+        self.stdout = io.BufferedReader(io.BytesIO(data))
+
+    def kill(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def check_export_tar_stream() -> None:
+    """Export over adb, tar route (NOTES 10af.9): the guest's `tar -c` stream is written out
+    here entry by entry. A hostile archive (members with "..", a backslash name, an absolute
+    path, a different top folder, a symlink and a hard link pointing outside, a device, a
+    member under a skipped folder) must create nothing outside the destination, and the
+    good entries and the unreadable count must come through."""
+    import io
+    import os
+    import tarfile
+    from . import transfer
+
+    def tar_bytes(members) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            for name, kind, data in members:
+                ti = tarfile.TarInfo(name)
+                if kind == "d":
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                elif kind == "f":
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+                elif kind == "l":
+                    ti.type, ti.linkname = tarfile.SYMTYPE, data.decode()
+                    tf.addfile(ti)
+                elif kind == "h":
+                    ti.type, ti.linkname = tarfile.LNKTYPE, data.decode()
+                    tf.addfile(ti)
+                elif kind == "c":
+                    ti.type = tarfile.CHRTYPE
+                    tf.addfile(ti)
+        return buf.getvalue()
+
+    bs = "\\"
+    members = [("box", "d", b""), ("box/good.txt", "f", b"hello"), ("box/sub", "d", b""),
+               ("box/sub/deep.bin", "f", bytes(range(256))),
+               ("box/../escaped1.txt", "f", b"evil"), ("box/sub/../../escaped2.txt", "f", b"evil"),
+               (f"box/..{bs}..{bs}escaped3.txt", "f", b"evil"), ("/tmp/escaped4.txt", "f", b"evil"),
+               ("other/escaped5.txt", "f", b"evil"), ("box/lnk", "l", b"../../../../etc"),
+               ("box/hard", "h", b"/etc/passwd"), ("box/dev", "c", b""),
+               ("box/CON" if sys.platform == "win32" else "box/a/b", "d", b""),
+               ("box/CON/inner.txt" if sys.platform == "win32" else "box/x", "f", b"x")]
+    stream = tar_bytes(members) + b"\nOST_TAR_END 1 2\n"
+
+    class TarAdb:
+        def exec_out_stream(self, *cmd):
+            return _FakeProc(stream)
+
+    with tempfile.TemporaryDirectory(prefix="osttar_") as d:
+        base = Path(d) / "a" / "b" / "c"
+        dest = base / "dest"
+        dest.mkdir(parents=True)
+        old_tmp = tempfile.tempdir
+        tempfile.tempdir = str(base / "tmp")
+        os.makedirs(tempfile.tempdir)
+        try:
+            res = transfer.export_files(TarAdb(), "", ["/sdcard/Download/box"], str(dest))
+        finally:
+            tempfile.tempdir = old_tmp
+        got = sorted(str(p.relative_to(dest)).replace(os.sep, "/") for p in dest.rglob("*"))
+        escaped = [str(p) for p in Path(d).rglob("escaped*")] + \
+            [str(p) for p in Path("/tmp").glob("escaped4.txt")]
+        want = ["box", "box/good.txt", "box/sub", "box/sub/deep.bin"] + \
+            ([] if sys.platform == "win32" else ["box/x"])
+        content = (dest / "box" / "sub" / "deep.bin").read_bytes() == bytes(range(256)) \
+            if (dest / "box" / "sub" / "deep.bin").exists() else False
+    ok = got == want and not escaped and content and "exported 1 of 1" in res and \
+        "entries inside folders skipped" in res
+    _record(PASS if ok else FAIL, "export over adb, tar stream: hostile members stay out",
+            f"copied={got} escaped={escaped} content={content}; {res[-110:]}")
+
+
+def check_export_tar_bounds() -> None:
+    """Export over adb, tar route, bounds and completeness (NOTES 10af.11; the reviewers'
+    PoCs): a GNU sparse member announcing 300 MB is skipped (it would write its claimed size);
+    a stream cut at a header boundary, one without the guest's end marker, junk after the
+    archive and a non-zero tar status without unreadable entries fail instead of reporting
+    success; a non-zero status with unreadable entries counted succeeds; an endless stream
+    stops at the entry cap, a silent one at the stall watchdog, a big one at the free-space
+    bound; an announced 2 GB long-name header is refused before it is read; a mutation fuzz
+    never writes outside the temp folder."""
+    import io
+    import os
+    import random
+    import tarfile
+    import threading
+    from . import transfer
+
+    class Proc:
+        def __init__(self, stdout):
+            self.stdout, self.killed = stdout, threading.Event()
+
+        def kill(self):
+            self.killed.set()
+
+        def wait(self, timeout=None):
+            return 0
+
+    class Endless:
+        """Valid tar headers forever (a skipped name: nothing is written)."""
+        def __init__(self, proc_ref):
+            ti = tarfile.TarInfo("x/CON" if sys.platform == "win32" else "x/a:b")
+            ti.type = tarfile.SYMTYPE
+            self.block = ti.tobuf(tarfile.GNU_FORMAT)
+            self.buf = _tar(["x"], [])[:512]
+            self.sent = 0
+
+        def read(self, n=-1):
+            while len(self.buf) < max(n, 512):
+                self.buf += self.block
+            d, self.buf = self.buf[:n], self.buf[n:]
+            self.sent += len(d)
+            return d
+
+    class Silent:
+        def __init__(self):
+            self.proc = None
+
+        def read(self, n=-1):
+            while not self.proc.killed.wait(0.05):
+                pass
+            return b""
+
+    def run(stdout_or_bytes, name="x"):
+        tmp = Path(tempfile.mkdtemp(prefix="osttb_"))
+        sk: list = []
+        so = io.BufferedReader(io.BytesIO(stdout_or_bytes)) \
+            if isinstance(stdout_or_bytes, bytes) else stdout_or_bytes
+        proc = Proc(so)
+        if isinstance(so, Silent):
+            so.proc = proc
+
+        class A:
+            def exec_out_stream(self, *c):
+                return proc
+        err, files, total = "", [], 0
+        try:
+            transfer._pull_tree_tar(A(), "/sdcard/" + name, tmp, name, sk)
+        except OSError as e:
+            err = str(e)
+        for root, _ds, fs in os.walk(tmp):
+            for f in fs:
+                q = os.path.join(root, f)
+                files.append(os.path.relpath(q, tmp).replace(os.sep, "/"))
+                total += os.path.getsize(q)
+        transfer.rmtree(tmp)
+        return err, sorted(files), total, sk
+
+    def oct12(n):
+        return ("%011o" % n).encode() + b"\0"
+
+    def gnu_sparse(name, realsize, chunk=b"Z" * 512):
+        ti = tarfile.TarInfo(name)
+        ti.type, ti.size = tarfile.GNUTYPE_SPARSE, len(chunk)
+        buf = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+        buf[386:398], buf[398:410] = oct12(realsize - len(chunk)), oct12(len(chunk))
+        buf[482] = 0
+        buf[483:495] = oct12(realsize)
+        buf[148:156] = b"        "
+        buf[148:156] = ("%06o" % sum(buf[:512])).encode() + b"\0 "
+        return bytes(buf[:512]) + chunk
+
+    def long_name_header(size):
+        ti = tarfile.TarInfo("././@LongLink")
+        ti.type, ti.size = tarfile.GNUTYPE_LONGNAME, 0
+        buf = bytearray(ti.tobuf(tarfile.GNU_FORMAT))
+        buf[124:136] = oct12(size)
+        buf[148:156] = b"        "
+        buf[148:156] = ("%06o" % sum(buf[:512])).encode() + b"\0 "
+        return bytes(buf[:512])
+
+    end = b"\nOST_TAR_END 0 0\n"
+    bad = []
+    good = _tar(["x"], [("x/a.txt", b"hi")])
+    e, f, _t, _s = run(good + end)
+    if e or f != ["x/a.txt"]:
+        bad.append(f"baseline {e!r} {f}")
+    body = good[:1536]                                     # x/, x/a.txt + data, no end blocks
+    e, f, t, sk = run(body + gnu_sparse("x/bomb", 300 << 20) + b"\0" * 1024 + end)
+    if e or t > 4096 or not any("bomb" in x for x in sk):
+        bad.append(f"sparse bomb: err={e!r} bytes={t}")
+    full = _tar(["x"], [("x/a", b"A" * 1000), ("x/b", b"B" * 1000)])
+    e, f, _t, _s = run(full[:512 * 4])                     # cut at a header boundary
+    if not e:
+        bad.append(f"boundary cut reported success ({f})")
+    e, _f, _t, _s = run(good)                              # complete archive, no end marker
+    if "cut short" not in e:
+        bad.append(f"no end marker: {e!r}")
+    e, _f, _t, _s = run(good + b"\nOST_TAR_END 1 0\n")
+    if "exit status 1" not in e:
+        bad.append(f"tar status 1 without unreadable entries: {e!r}")
+    e, f, _t, sk = run(good + b"\nOST_TAR_END 1 2\n")
+    if e or not any("2 unreadable" in x for x in sk):
+        bad.append(f"tar status 1 with 2 unreadable: {e!r} {sk}")
+    garbage = io.BufferedReader(io.BytesIO(good + b"G" * (5 << 20)))
+    e, _f, _t, _s = run(garbage)
+    if "cut short" not in e or garbage.tell() > (1 << 20):
+        bad.append(f"junk after the archive: {e!r}, read {garbage.tell()} bytes")
+    e, _f, _t, _s = run(body + long_name_header(2 << 30) + b"\0" * 1024 + end)
+    if "long-name header" not in e:
+        bad.append(f"2 GB long name header: {e!r}")
+    old = (transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN,
+           transfer.TAR_PRESCAN_S)
+    try:
+        transfer.TAR_MAX_ENTRIES = 2000
+        endless = Endless(None)
+        t0 = time.monotonic()
+        e, _f, _t, _s = run(endless)
+        if "entries" not in e or time.monotonic() - t0 > 20:
+            bad.append(f"endless stream: {e!r}")
+        transfer.TAR_STALL_S = 1.0
+        transfer.TAR_PRESCAN_S = 1.0
+        t0 = time.monotonic()
+        e, _f, _t, _s = run(Silent())
+        took = time.monotonic() - t0
+        if "sent nothing" not in e or took > 5:
+            bad.append(f"silent stream: {e!r} after {took:.1f}s")
+        # a slow pre-scan (silence before the first byte) has its own, longer bound (10am.1)
+        transfer.TAR_PRESCAN_S = 6.0
+
+        class Slow:
+            def __init__(self, data):
+                self.f, self.first = io.BytesIO(data), True
+
+            def read(self, n=-1):
+                if self.first:
+                    self.first = False
+                    time.sleep(2.5)              # > TAR_STALL_S, < TAR_PRESCAN_S
+                return self.f.read(n)
+        e, _f, _t, _s = run(Slow(good + end))
+        if e:
+            bad.append(f"slow pre-scan killed as a stall: {e!r}")
+        transfer.TAR_DISK_MARGIN = 1 << 62               # no room at all
+        e, _f, _t, _s = run(good + end)
+        if "free disk space" not in e:
+            bad.append(f"free-space bound: {e!r}")
+    finally:
+        (transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN,
+         transfer.TAR_PRESCAN_S) = old
+    # mutation fuzz: whatever the guest sends, nothing lands outside the temp folder
+    random.seed(1)
+    seeds = [_tar(["x", "x/" + "l" * 120], [("x/a", b"A" * 700), ("x/" + "l" * 120 + "/q", b"q")],
+                  fmt) + end for fmt in (tarfile.GNU_FORMAT, tarfile.PAX_FORMAT,
+                                         tarfile.USTAR_FORMAT)]
+    base = Path(tempfile.mkdtemp(prefix="ostfz_"))
+    outcomes = {"ok": 0, "OSError": 0, "other": 0}
+    try:
+        for _ in range(300):
+            d = bytearray(random.choice(seeds))
+            for _k in range(random.randint(1, 8)):
+                d[random.randrange(len(d))] = random.choice(
+                    [0, 0xff, 0x80, ord("7"), ord("-"), ord(" "), random.randrange(256)])
+            tmp = base / "a" / "b" / "t"
+            tmp.mkdir(parents=True)
+
+            class A:
+                def exec_out_stream(self, *c, _d=bytes(d)):
+                    return Proc(io.BufferedReader(io.BytesIO(_d)))
+            try:
+                transfer._pull_tree_tar(A(), "/sdcard/x", tmp, "x", [])
+                outcomes["ok"] += 1
+            except OSError:
+                outcomes["OSError"] += 1
+            except Exception as ex:                # noqa: BLE001 - a finding
+                outcomes["other"] += 1
+                bad.append(f"fuzz: {type(ex).__name__}: {ex}"[:120])
+            outside = [q for q in base.rglob("*") if not str(q).startswith(str(tmp))
+                       and q not in (base / "a", base / "a" / "b")]
+            if outside:
+                bad.append(f"fuzz wrote outside: {outside[:2]}")
+                break
+            transfer.rmtree(base / "a")
+    finally:
+        transfer.rmtree(base)
+    _record(FAIL if bad else PASS, "export tar stream bounds (sparse bomb, cut, marker, endless, "
+            "silent, free space, long header, fuzz)",
+            "; ".join(bad[:4]) if bad else f"fuzz {outcomes}")
+
+
+def _tar(dirs, files, fmt=None) -> bytes:
+    """A tar archive (selftest): folders, then (name, bytes) files."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=fmt or tarfile.GNU_FORMAT) as tf:
+        for d in dirs:
+            ti = tarfile.TarInfo(d)
+            ti.type = tarfile.DIRTYPE
+            tf.addfile(ti)
+        for name, data in files:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def check_shfl_host_c_test() -> None:
     """Build and run the C test of the shared-folder host layer (qemu/tests/shfl_host_test.c:
     path validation and confinement, links, read-only shares) when a C compiler is around."""
@@ -839,7 +1626,8 @@ def check_shfl_host_c_test() -> None:
     env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
     with tempfile.TemporaryDirectory(prefix="ostshfl_") as d:
         exe = Path(d) / ("shfl_host_test" + (".exe" if sys.platform == "win32" else ""))
-        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+        cflags = [] if sys.platform == "win32" else ["-pthread"]   # the link-swap threads
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", *cflags, "-o", str(exe), str(src)],
                             capture_output=True, text=True, env=env)
         if cc.returncode != 0:
             _record(FAIL, "shfl host C test", "compile failed: " + cc.stderr[-300:])
@@ -924,6 +1712,661 @@ def check_gamepad_native() -> None:
             f"values={ok1} slots={ok2} delta={ok3} detach/reuse={ok4} decide={ok5}")
 
 
+def check_gamepad_guide() -> None:
+    """Gamepad Guide -> Android Home while the pads go to Android (NOTES 10af.5): one Home
+    per press, none for a Guide already held when the pad is first seen (a routing switch
+    or a hot-plug with Guide down), and Guide is still not sent to the guest device."""
+    from .controls import padnative
+    seq = [(None, True), (True, True), (True, False), (False, True), (True, True),
+           (True, False), (None, False), (False, False)]
+    fired = [padnative.guide_edge(p, d) for p, d in seq]
+    want = [False, False, False, True, False, False, False, False]
+    sent = padnative.values([0] * 5 + [1] + [0] * 9, [0, 0, 0, 0, -32768, -32768])
+    leaked = [k for k, v in sent.items() if v and k[0] == padnative.KEY]
+    ok = fired == want and not leaked and padnative.GUIDE not in padnative.BUTTON_KEYS
+    _record(PASS if ok else FAIL, "gamepad Guide -> Home edge (native routing only)",
+            f"fired={fired} keys sent for Guide={leaked}")
+
+
+def check_home_rotation() -> None:
+    """Home rotation (NOTES 10ag.1): gcall 0x3ed with the home rotation once when the launcher
+    returns rotated, nothing while an app is in front or when the rotation is already right,
+    one lock flip after RETRY_AFTER_S, and Rotate on the home screen moves the home rotation."""
+    from . import rotation as R
+    t = [0.0]
+    out: list[str] = []
+    h = R.HomeRotation(lambda l: out.append(l) or True, clock=lambda: t[0])
+    h.on_poll("app.lawnchair", 0)                               # boot: home, landscape
+    h.on_poll("com.android.settings", 1)                        # a portrait app
+    h.on_poll("com.android.settings", 1)
+    a = list(out)
+    h.on_poll("app.lawnchair", 1)                               # back home, still portrait
+    b = list(out)
+    t[0] += 0.5; h.on_poll("app.lawnchair", 1)                  # too early for the retry
+    c = list(out)
+    t[0] += 1.5; h.on_poll("app.lawnchair", 1)                  # retry: flip away and back
+    d = list(out)
+    t[0] += 1.5; h.on_poll("app.lawnchair", 1)                  # only one retry
+    e = list(out)
+    out.clear()
+    h.on_poll("app.lawnchair", 0)
+    sent = h.rotate_pressed(1)                                  # Rotate on the home screen
+    h.on_poll("app.lawnchair", 1); h.on_poll("com.cpuid.cpu_z", 1)
+    h.on_poll("app.lawnchair", 1)                               # home is portrait now
+    f = list(out)
+    h.on_poll("com.cpuid.cpu_z", 0); h.on_poll("app.lawnchair", 0)   # landscape app, home portrait
+    g = out[len(f):]
+    off = R.HomeRotation(lambda l: out.append(l) or True, enabled=False)
+    off.on_poll("app.lawnchair", 1); off.on_poll("x", 1); off.on_poll("app.lawnchair", 1)
+    closed = R.HomeRotation(lambda l: False)
+    closed.on_poll("x", 1); closed.on_poll("app.lawnchair", 1)
+    ok = (a == [] and b == ["g 1005 0"] and c == b and d == b + ["g 1005 1", "g 1005 0"]
+          and e == d and sent and f == ["g 1005 1"] and h.home_rot == 1
+          and g == ["g 1005 1"] and len(out) == 2 and closed.sent == [])
+    _record(PASS if ok else FAIL, "home rotation via gcall 0x3ed (launcher snap-back, Rotate)",
+            f"{a} {b} {d[len(b):]} {f} {g} home_rot={h.home_rot}")
+
+
+def check_guestlink_helpers() -> None:
+    """GuestLink parsing (NOTES 10ah): `H` lines from QEMU are guest-controlled, so the base64,
+    the string walker and the URL filter refuse anything odd; the host zone is an IANA-shaped id."""
+    import base64 as b64
+    import struct
+    from . import guestlink as G
+
+    def blob(*strs: bytes, ints=()):
+        out = b"".join(struct.pack("<I", i) for i in ints)
+        for s in strs:
+            out += struct.pack("<I", len(s) + 1) + s + b"\0"
+        return out
+
+    def line(hid, raw):
+        return f"H {hid} " + b64.b64encode(raw).decode()
+
+    good = blob(b"https://example.com/a?b=1")
+    a = G.decode_h(line(26, good)) == (26, good)
+    b = (G.decode_h("H 26") == (26, b"") and G.decode_h("H x y") is None
+         and G.decode_h("H 26 !!!notb64") is None and G.decode_h("C abcd") is None)
+    r = G.read_strings(good, 0, 1)
+    c = r is not None and r[1] == ["https://example.com/a?b=1"]
+    d = (G.read_strings(b"\x05\0\0\0abc", 0, 1) is None                      # claims more than it has
+         and G.read_strings(b"\x03\0\0\0abc", 0, 1) is None                   # no NUL
+         and G.read_strings(b"\xff\xff\xff\xff", 0, 1) is None                # huge length, no wrap
+         and G.read_strings(b"\x00\0\0\0", 0, 1) is None
+         and G.read_strings(b"\x02\0\0\0\xff\0", 0, 1) is None)               # not UTF-8
+    i = G.read_strings(blob(b"pkg", ints=(0,)), 1, 1)
+    e = i is not None and i[0] == [0] and i[1] == ["pkg"]
+    ok_urls = ["https://example.com", "http://example.org:8080/x", "https://a.b/c?d=e#f"]
+    bad_urls = ["", "javascript:alert(1)", "intent://x#Intent;end", "file:///c:/x", "ftp://a.b/",
+                "https://", "https://a.b/ c", "https://a.b/\x00", "https://u:p@a.b/",
+                "http://a.b:99999/", "market://details?id=x", "https://a.b/" + "x" * 3000,
+                "//a.b/"]
+    f = all(G.safe_url(u) == u for u in ok_urls) and not any(G.safe_url(u) for u in bad_urls)
+    g = G.gcal_max("Tiramisu64") == 0x41b and G.gcal_max("Pie64") == 0x412 == G.gcal_max("Nougat64")
+    z = G.host_timezone()
+    h = z == "" or bool(G.TZ_RE.match(z))
+    ok = a and b and c and d and e and f and g and h
+    _record(PASS if ok else FAIL, "guestlink: H lines, string walker, URL filter, host zone",
+            f"decode={a}{b} strings={c}{d}{e} urls={f} gmax={g} zone={z or '-'}")
+
+
+def check_guestlink_commands() -> None:
+    """GuestLink host -> guest commands (NOTES 10ah.3): the `gm` line encoding (what QEMU's
+    ost_gcal_typed decodes), locale and launcher-activity parsing, completion matching."""
+    import base64 as b64
+    import struct
+    from . import guestlink as G
+
+    def dec(line: str) -> bytes:
+        """What QEMU builds from a gm line (the C parser, re-done here for the test)."""
+        p = line.split(" ")
+        assert p[0] == "gm"
+        body = b""
+        for t in p[2:]:
+            if t[0] == "i":
+                body += struct.pack("<I", int(t[1:]))
+            elif t[0] == "q":
+                body += struct.pack("<Q", int(t[1:]))
+            elif t[0] == "s":
+                raw = b64.b64decode(t[1:])
+                body += struct.pack("<I", len(raw) + 1) + raw + b"\0"
+        return struct.pack("<II", int(p[1]), 8 + len(body)) + body
+
+    m = dec(G.gm_line(G.OP_LAUNCH_URL, G.s_tok("https://a.b")))          # spec 3.1 example
+    a = m == (bytes.fromhex("f4030000" "18000000" "0c000000") + b"https://a.b\0")
+    m = dec(G.gm_line(G.OP_INSTALL_APK, G.s_tok("x.apk"), G.s_tok("id"), G.s_tok("src")))
+    b = struct.unpack_from("<II", m) == (0x3ef, 0x14 + 6 + 3 + 4)       # n1+n2+n3+0x14
+    c = dec(G.gm_line(G.OP_LAUNCH_ACTIVITY, G.s_tok("p.q"), G.s_tok(".M"), G.s_tok(""))) \
+        .endswith(struct.pack("<I", 1) + b"\0")
+    d = (G.gm_line(1022, "q5", G.s_tok("z")) == "gm 1022 q5 " + G.s_tok("z")
+         and G.i32(-1) == "i4294967295")
+    try:
+        G.gm_line(G.OP_AGENT_IMPORT, G.s_tok("x" * 7000))
+        e = False
+    except ValueError:
+        e = True
+    f = (G.normalize_locale("de_de") == "de-DE" and G.normalize_locale("zh-hans-cn") == "zh-Hans-CN"
+         and G.normalize_locale("en") == "" and G.normalize_locale("e-US") == ""
+         and G.normalize_locale("en-US; rm") == "")
+    g = (G.parse_launcher_activity("priority=0 preferredOrder=0\ncom.a.b/.Main\n", "com.a.b") == "com.a.b.Main"
+         and G.parse_launcher_activity("com.a.b/com.a.b.ui.Main", "com.a.b") == "com.a.b.ui.Main"
+         and G.parse_launcher_activity("No activity found", "com.a.b") == ""
+         and G.parse_launcher_activity("other/.Main", "com.a.b") == "")
+    ok_pkg = G.PKG_RE.match("com.android.settings") and not G.PKG_RE.match("a;b.c") \
+        and not G.PKG_RE.match("nodots") and not G.PKG_RE.match("a.b c")
+    blob = struct.pack("<i", 0)
+    for sx in (b"/mnt/x.apk", b"", b"0123456789abcdef0123456789abcdef", b"com.a.b"):
+        blob += struct.pack("<I", len(sx) + 1) + sx + b"\0"
+    r = G.read_status_blob(blob, 4)
+    h = r is not None and r[0] == 0 and r[1][3] == "com.a.b" and r[1][2].isalnum()
+    h = h and G.read_status_blob(struct.pack("<i", -1), 0) == (-1, []) \
+        and G.read_status_blob(b"\0\0", 0) is None and G.read_status_blob(blob[:-3], 4) is None
+    ok = a and b and c and d and e and f and g and bool(ok_pkg) and h
+    _record(PASS if ok else FAIL, "guestlink: gm encoding, locale, launcher activity, completions",
+            f"gm={a}{b}{c}{d}{e} locale={f} activity={g} pkg={bool(ok_pkg)} blob={h}")
+
+
+def check_guestlink_urls() -> None:
+    """URL display and refusal (NOTES 10ah.5): the host on its own line in punycode, only the
+    path cut; refused: spoofing characters (U+202E, U+200B, U+00A0), backslashes, credentials,
+    escapes in the host, over-long hosts, loopback/private/link-local names and addresses
+    (decimal and hex forms too); the user's own links may go to localhost."""
+    from . import guestlink as G
+    ok_hosts = {"https://example.com/a?b=1": "example.com",
+                "https://\u0430pple.com/login": "xn--pple-43d.com",
+                "https://EXAMPLE.org:8443/x": "example.org:8443",
+                "http://[2606:4700::1111]/": "[2606:4700::1111]"}
+    got = {}
+    for u in ok_hosts:
+        info, _w = G.url_check(u)
+        got[u] = info["hostport"] if info else None
+    a = got == ok_hosts
+    bs = chr(92)
+    bad = ["https://evil.example/\u202emoc", "https://exa\u200bmple.com/", "https://a.b/\u00a0x",
+           "https://a.b" + bs + ".c/", "https://a.com" + bs + "@evil.example/", "https://a.b/x" + bs + "y",
+           "https://%65vil.example/", "https://u:p@a.b/", "https://" + "a" * 64 + ".com/",
+           "https://" + ".".join(["a" * 60] * 5) + ".com/", "https:evil.example", "http://a.b:0/",
+           "https://", "javascript:alert(1)", "https://a.b/\x00", "https://a.b/\x7f",
+           "http://127.0.0.1/", "http://127.1.2.3:8080/x", "http://[::1]/", "http://10.1.2.3/",
+           "http://172.16.0.1/", "http://172.31.255.255/", "http://192.168.0.10/",
+           "http://169.254.169.254/", "http://[fc00::1]/", "http://[fe80::1]/",
+           "http://[::ffff:10.0.0.1]/", "http://localhost/", "http://localhost./", "http://a.localhost/",
+           "http://intranet/", "http://printer.local/", "http://0x7f.1/", "http://2130706433/",
+           "http://0177.0.0.1/", "http://0.0.0.0/",
+           # reviewer PoCs: a trailing dot, CGNAT, other non-global ranges
+           "http://127.0.0.1./", "http://10.0.0.1./", "http://169.254.169.254./",
+           "http://0.0.0.0./", "http://192.168.1.1./", "http://8.8.8.8./", "http://[::1]./",
+           "http://224.0.0.1./", "http://255.255.255.255./", "http://100.64.0.1/",
+           "http://100.127.255.255/", "http://100.64.0.1./", "http://[64:ff9b::7f00:1]/",
+           "http://192.0.2.1/", "http://198.18.0.1/", "http://[100::1]/", "http://[::127.0.0.1]/",
+           "http://[::ffff:0:7f00:1]/", "http://[2002:7f00:1::]/"]
+    b_all = [u for u in bad if G.url_check(u)[0] is not None]
+    pub = all(G.url_check(u)[0] is not None for u in
+              ("http://8.8.8.8/", "http://100.63.255.255/", "http://100.128.0.1/",
+               "http://[2607:f8b0::1]/", "https://example.com./"))        # public stay fine
+    c = not b_all
+    d = (G.url_check("http://localhost:3000/x", allow_private=True)[0] or {}).get("hostport") == "localhost:3000" \
+        and G.url_check("http://192.168.1.1/", allow_private=True)[0] is not None \
+        and G.url_check("https://a.b/" + bs + "x", allow_private=True)[0] is None
+    info, _w = G.url_check("https://\u0430pple.com/" + "p" * 400 + "?q=1")
+    host_line, addr = G.url_display(info)
+    e = host_line == "xn--pple-43d.com" and addr.startswith("https://xn--pple-43d.com/ppp") \
+        and addr.endswith("...") and len(addr) < 200
+    f = G.decode_h("H 38 -") == (38, None) and G.decode_h("H 38 -x") is None
+    ok = a and b_all == [] and d and e and f and pub
+    _record(PASS if ok else FAIL, "guestlink: URL display, punycode, spoofing/private refusals",
+            f"hosts={a} accepted-but-bad={b_all} user-local={d} display={e} truncated-marker={f} "
+            f"public-ok={pub}")
+
+
+def check_guestlink_ratelimit() -> None:
+    """hcall 26 and completions (NOTES 10ah.5): a flood of refused or valid requests produces one
+    box / one message per gap, "Never" ignores them, a box that is open drops further requests,
+    QEMU's "E <op>" and "H <id> -" fail waiting requests at once, activity.append is capped."""
+    import base64 as b64
+    import struct
+    from PySide6.QtCore import QCoreApplication, QObject, Signal
+    from . import activity
+    from . import guestlink as G
+    app = QCoreApplication.instance() or QCoreApplication([])
+
+    class Ch(QObject):
+        connected = Signal()
+        line = Signal(str)
+        is_open = True
+
+        def __init__(self):
+            super().__init__()
+            self.out = []
+
+        def send(self, t):
+            self.out.append(t)
+
+        def flush(self):
+            pass
+
+    class Inst:
+        name = "T"
+        image = "Pie64"
+        guest_links = "ask"
+
+    def req(url):
+        raw = url.encode()
+        return struct.pack("<I", len(raw) + 1) + raw + b"\0"
+
+    clock = [100.0]
+    real = G.time.monotonic
+    G.time.monotonic = lambda: clock[0]
+    try:
+        flashes, asks = [], []
+        ch, inst = Ch(), Inst()
+        gl = G.GuestLink(inst, ch, flash=flashes.append)
+        gl._ask_open = lambda info: asks.append(info["host"])
+        for _ in range(200):                                  # refused flood in one instant
+            gl._on_open_url(req("http://127.0.0.1/x"))
+        clock[0] += 6
+        for _ in range(200):                                  # more, after the gap
+            gl._on_open_url(req("javascript:alert(1)"))
+        refused_ok = len(flashes) == 1                        # one per 30 s, not per request
+        clock[0] += 31
+        gl._on_open_url(req("http://10.0.0.1/"))
+        refused_ok = refused_ok and len(flashes) == 2
+        clock[0] += 6
+        for _ in range(50):
+            gl._on_open_url(req("https://example.com/a"))
+        valid_ok = asks == ["example.com"]                    # one per gap
+        clock[0] += 6
+        gl._on_open_url(req("https://example.org/"))
+        valid_ok = valid_ok and asks == ["example.com", "example.org"]
+        gl._asking = True
+        clock[0] += 60
+        gl._on_open_url(req("https://example.net/"))
+        open_ok = asks == ["example.com", "example.org"]      # a box is open: dropped
+        gl._asking = False
+        inst.guest_links = "never"
+        clock[0] += 60
+        gl._on_open_url(req("https://example.net/"))
+        never_ok = len(asks) == 2
+        inst.guest_links = "ask"
+        # three back-to-back launches, QEMU refuses the middle one: only that one fails, the
+        # guest's answers then belong to #1 and #3 in order (reviewer PoC failall_poc.py)
+        got = []
+        ch.out.clear()
+        for k in range(3):
+            gl.launch(f"com.a.app{k}", "com.a.Main", lambda st, k=k: got.append((k, st)))
+        tags = [l.split(" ")[2][1:] for l in ch.out]
+        gl._on_line(f"E 1011 {tags[1]}")
+        gl._on_line("E 1011 " + "f" * 16)                     # an unknown tag: nothing happens
+        gl._on_line("E 1011")                                 # no tag: nothing happens
+        after_e = list(got)
+        gl._on_line("H 40 " + b64.b64encode(struct.pack("<I", 7)).decode())
+        gl._on_line("H 40 " + b64.b64encode(struct.pack("<I", 0)).decode())
+        lines_ok = all(l.startswith("gm 1011 x") for l in ch.out)
+        fail_ok = after_e == [(1, None)] and got == [(1, None), (0, 7), (2, 0)] and lines_ok
+        # installs: E fails exactly the tagged one (NOT_SENT: safe to remove its staging folder),
+        # the other is untouched and still gets its own answer; "H 38 -" with two waiting fails
+        # neither, with one waiting fails it
+        res = {}
+        ids = ["a" * 32, "b" * 32]
+        for i in ids:
+            gl._installs[i] = lambda st, e, p, i=i: res.__setitem__(i, (st, e))
+        gl._on_line(f"E 1007 {ids[0]}")
+        e_ok = res == {ids[0]: (None, G.NOT_SENT)} and ids[1] in gl._installs
+        gl._installs["c" * 32] = lambda st, e, p: res.__setitem__("c", (st, e))
+        gl._on_line("H 38 -")
+        long2 = "c" not in res and ids[1] in gl._installs        # two waiting: left alone
+        del gl._installs["c" * 32]
+        gl._on_line("H 38 -")
+        long1 = res.get(ids[1], (0,))[0] is None and ids[1] not in gl._installs
+        agent = []
+        gl._agent["d" * 32] = lambda d: agent.append(d)
+        gl._agent["e" * 32] = lambda d: agent.append(("e", d))
+        gl._on_line("E 1049 " + "d" * 32)
+        agent_ok = agent == [None] and ("e" * 32) in gl._agent
+        fail_ok = fail_ok and e_ok and long2 and long1 and agent_ok
+        gl.stop()
+    finally:
+        G.time.monotonic = real
+    # activity.append: a flood is capped per instance, then reported once
+    written = []
+    old = activity.append_raw
+    activity.append_raw = lambda n, t: written.append(t)
+    try:
+        for i in range(500):
+            activity.append("flood", f"line {i}")
+        capped = len(written) == activity.LIMIT
+        for _ in range(500):                                   # a guest flood has its own bucket
+            activity.append("mix", "guest line", guest=True)
+        activity.append("mix", "user line")                    # the user's lines still get through
+        capped = capped and written[-1] == "user line"
+        key = ("flood", False)
+        activity._win[key][0] -= activity.WINDOW_S + 1
+        activity.append("flood", "later")
+        capped = capped and written[-2].startswith("(440 more") and written[-1] == "later"
+        # nothing follows a flood: the dropped count is still reported when the window ends
+        for _ in range(activity.LIMIT + 5):
+            activity.append("tail", "x")
+        w = activity._win[("tail", False)]
+        w[3].cancel()
+        activity._report(("tail", False))
+        capped = capped and written[-1].startswith("(5 more lines")
+    finally:
+        activity.append_raw = old
+        for k in list(activity._win):
+            t = activity._win[k][3]
+            if t is not None:
+                t.cancel()
+        activity._win.clear()
+    ok = refused_ok and valid_ok and open_ok and never_ok and fail_ok and capped
+    _record(PASS if ok else FAIL, "guestlink: rate limits, one box at a time, Never, fail-fast",
+            f"refused={refused_ok} valid={valid_ok} open={open_ok} never={never_ok} "
+            f"failfast={fail_ok} activity-cap={capped}")
+
+
+def check_gcal_typed_c_test() -> None:
+    """Build and run qemu/tests/gcal_typed_test.c (the `gm` builder and the allow lists of
+    qemu/hw/misc/ost_gcal_typed.h) when a C compiler is around."""
+    import os
+    import shutil
+    repo = Path(__file__).resolve().parents[2]
+    src = repo / "qemu" / "tests" / "gcal_typed_test.c"
+    if not src.exists():
+        _record(SKIP, "gcal typed C test", "not a source checkout")
+        return
+    msys_gcc = Path(r"C:\msys64\ucrt64\bin\gcc.exe")
+    gcc = shutil.which("gcc") or (str(msys_gcc) if msys_gcc.exists() else None)
+    if not gcc:
+        _record(SKIP, "gcal typed C test", "no gcc")
+        return
+    env = dict(os.environ)
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    with tempfile.TemporaryDirectory(prefix="ostgcal_") as d:
+        exe = Path(d) / ("gcal_typed_test" + (".exe" if sys.platform == "win32" else ""))
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            _record(FAIL, "gcal typed C test", "compile failed: " + cc.stderr[-300:])
+            return
+        r = subprocess.run([str(exe)], capture_output=True, text=True, errors="replace",
+                           env=env, timeout=120)
+        tail = [l for l in r.stdout.splitlines() if l.startswith(("summary", "[FAIL]"))]
+        _record(PASS if r.returncode == 0 else FAIL,
+                "gcal typed C test (gm grammar, allow lists, size limits)", "; ".join(tail[-6:]))
+
+
+def check_window_state() -> None:
+    """Player window per instance (NOTES 10ag.3): the file round-trips, junk entries are
+    ignored, the saved corner is kept on its screen, a corner on no screen (monitor gone)
+    centres the window on the primary one, and the size is capped to 90 % of the screen."""
+    import json
+    from . import winstate as W
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "windows.json"
+        W.put("A13", 2000, 100, 720, False, path=f)
+        W.put("Pie", -50, 30, 5000, True, path=f)
+        data = W.load(f)
+        data["bad"] = {"x": "a"}
+        f.write_text(json.dumps(data), encoding="utf-8")
+        a, p, bad, none = W.get("A13", f), W.get("Pie", f), W.get("bad", f), W.get("x", f)
+        (Path(d) / "broken.json").write_text("{", encoding="utf-8")
+        broken = W.load(Path(d) / "broken.json")
+    two = [(0, 0, 1920, 1040), (1920, 0, 2560, 1400)]            # primary + a right monitor
+    on2 = W.place(a, 1600, 900, (60, 90), two)                    # stays on monitor 2
+    gone = W.place(a, 1600, 900, (60, 90), two[:1])               # monitor 2 unplugged
+    port = W.place(a, 900, 1600, (60, 90), two)                   # portrait: same height
+    big = W.place(dict(a, h=3000), 1600, 900, (60, 90), two[:1])  # capped to the screen
+    edge = W.place(dict(a, x=1900, y=1000), 1600, 900, (60, 90), two[:1])
+    # clamped inside the screen it is on: left of it, above it, past its right/bottom
+    left = W.place(dict(a, x=-30, y=100), 1600, 900, (60, 90), [(-100, 0, 1920, 1040)])
+    topc = W.place(dict(a, x=500, y=-5), 1600, 900, (60, 90), [(0, 0, 1920, 1040)])
+    far = W.place(dict(a, x=1500, y=900), 1600, 900, (60, 90), [(0, 0, 1920, 1040)])
+    clamp = (left[0] >= -100 and topc[1] >= 0 and far[0] + far[2] + 60 <= 1920
+             and far[1] + far[3] + 90 <= 1040 and far[:2] == (1920 - far[2] - 60, 1040 - far[3] - 90))
+    ok = clamp and (a == {"x": 2000, "y": 100, "h": 720, "max": False} and p["max"] and bad is None
+          and none is None and broken == {}
+          and on2 == (2000, 100, 1280, 720)
+          and gone[2:] == (1280, 720) and gone[:2] == ((1920 - 1340) // 2, (1040 - 810) // 2)
+          and port[2:] == (405, 720)
+          and big[2] + 60 <= 1920 * 0.9 + 1 and big[3] + 90 <= 1040 * 0.9 + 1
+          and abs(big[2] / big[3] - 16 / 9) < 0.01
+          and edge[0] + edge[2] + 60 <= 1920 and edge[1] + edge[3] + 90 <= 1040)
+    _record(PASS if ok else FAIL, "player window size/position per instance (restore guard)",
+            f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge} "
+            f"clamp={clamp}")
+    # NOTES 10ak.5: the saved corner is the FRAME's; move() takes the frame on Windows and the
+    # client area on X11 (title bar 28 px). Restart five times on each model: stable.
+    def restart(title: int, start_y: int, cycles: int = 5) -> list[int]:
+        ys, saved = [], (500, start_y)
+        for _ in range(cycles):
+            last = saved
+            frame = lambda m: (m[0], m[1] - title)       # noqa: E731  where move(m) puts the frame
+            for _try in range(4):
+                nxt = W.corrected_move(saved, frame(last), last)
+                if nxt is None:
+                    break
+                last = nxt
+            saved = frame(last)                          # the next save writes frameGeometry
+            ys.append(saved[1])
+        return ys
+    win, x11 = restart(0, 179), restart(28, 179)
+    naive = []                                           # what it did before: move(saved) as is
+    y = 179
+    for _ in range(3):
+        y -= 28
+        naive.append(y)
+    ok_geo = win == [179] * 5 and x11 == [179] * 5 and naive == [151, 123, 95]         and W.corrected_move((5, 7), (5, 7), (9, 9)) is None
+    _record(PASS if ok_geo else FAIL, "player window position does not creep (frame vs client move)",
+            f"windows={win} x11={x11} before-the-fix x11={naive}")
+
+
+def check_wheel_gestures() -> None:
+    """Wheel on the native display (NOTES 10ag.4): a notch down swipes one finger up by AMP and
+    lifts it after resting HOLD_S (no fling), more notches extend the same swipe, Shift and a
+    horizontal wheel swipe sideways, Ctrl+wheel moves two fingers apart / together and never
+    pinches below ZOOM_MIN, a swipe near an edge starts further in; the engine leaves the
+    wheel to a scheme control that binds it."""
+    from .controls import wheel as W
+    ev: list[tuple] = []
+    ids = iter(range(1, 100))
+
+    def down(x, y):
+        i = next(ids)
+        ev.append(("d", i, round(x, 1), round(y, 1)))
+        return i
+    g = W.WheelGestures(down, lambda i, x, y: ev.append(("m", i, round(x, 1), round(y, 1))),
+                        lambda i: ev.append(("u", i)))
+
+    def run(t0, t1):
+        t = t0
+        while t < t1:
+            g.tick(t)
+            t += 0.016
+        return t1
+    g.on_wheel(-120, 0, 50.0, 50.0, 0.0)
+    t = run(0.0, 0.02)
+    g.on_wheel(-120, 0, 50.0, 50.0, t)                   # a second notch extends it
+    run(t, 1.0)
+    moves = [e for e in ev if e[0] == "m"]
+    ok_swipe = (ev[0] == ("d", 1, 50.0, 50.0) and moves[-1][3] == 50.0 - 2 * W.AMP
+                and ev[-1] == ("u", 1) and sum(e[0] == "d" for e in ev) == 1
+                and all(e[2] == 50.0 for e in moves))
+    ev.clear()
+    g.on_wheel(120, 0, 50.0, 97.0, 0.0)                   # up near the bottom edge
+    run(0.0, 1.0)
+    start_low = ev[0][3] <= 100.0 - W.EDGE - W.AMP + 0.1 and ev[-1][0] == "u"
+    ev.clear()
+    g.on_wheel(-120, W.SHIFT, 50.0, 50.0, 0.0)            # Shift+down: content right, finger left
+    run(0.0, 1.0)
+    shift = [e for e in ev if e[0] == "m"][-1][2] == 50.0 - W.AMP
+    ev.clear()
+    g.on_wheel(120, W.HORIZ, 50.0, 50.0, 0.0)             # tilt right: finger left too
+    run(0.0, 1.0)
+    tilt = [e for e in ev if e[0] == "m"][-1][2] == 50.0 - W.AMP
+    ev.clear()
+    g.on_wheel(240, W.CTRL, 50.0, 50.0, 0.0)              # Ctrl + 2 notches up: spread
+    run(0.0, 2.0)
+    d1 = [e for e in ev if e[0] == "d"]
+    m = [e for e in ev if e[0] == "m"]
+    spread = (len(d1) == 2 and abs((d1[1][2] - d1[0][2]) - W.ZOOM_START) < 0.2
+              and abs((m[-1][2] - m[-2][2]) - (W.ZOOM_START + 2 * W.ZOOM_AMP)) < 0.2
+              and ev[-1][0] == "u" and not g.active)
+    ev.clear()
+    g.on_wheel(-1200, W.CTRL, 50.0, 50.0, 0.0)            # 10 notches down: stops at ZOOM_MIN
+    run(0.0, 3.0)
+    m = [e for e in ev if e[0] == "m"]
+    pinch = abs((m[-1][2] - m[-2][2]) - W.ZOOM_MIN) < 0.2 and not g.active
+    # fine deltas (high-resolution wheel / precision touchpad): 12 x 10 = one notch of travel,
+    # not 12 x the 2 % floor; the floor only applies to the first event of a gesture
+    ev.clear()
+    for i in range(12):
+        g.on_wheel(-10, 0, 50.0, 50.0, 0.0 + i * 0.001)
+    run(0.0, 1.0)
+    mv = [e for e in ev if e[0] == "m"]
+    fine = abs((50.0 - mv[-1][3]) - (W.AMP / 12 * 11 + 2.0)) < 0.2 and not g.active
+    # fast scrolling past the edge: the clamped swipe ends and the next one starts from the
+    # cursor with the leftover, instead of stalling at the edge until the wheel pauses
+    ev.clear()
+    t = 0.0
+    for i in range(40):                       # a fast spin: a notch every 50 ms (480 %)
+        g.on_wheel(-120, 0, 50.0, 50.0, t)
+        t = run(t, t + 0.05)
+    ups_early = [e for e in ev if e[0] == "u"]
+    lifted_during = len(ups_early) >= 3        # lifts and restarts while the wheel still turns
+    run(t, t + 3.0)
+    downs = sum(1 for e in ev if e[0] == "d")
+    moved = 0.0
+    last = {}
+    for e in ev:
+        if e[0] in "dm":
+            if e[1] in last:
+                moved += abs(e[3] - last[e[1]])
+            last[e[1]] = e[3]
+    cont = (downs >= 4 and lifted_during and moved > 40 * W.AMP * 0.97
+            and moved < 40 * W.AMP * 1.03 and not g.active)
+    # the engine: a Scroll control in the scheme takes the wheel
+    from PySide6.QtCore import QCoreApplication
+    _app = QCoreApplication.instance() or QCoreApplication([])     # noqa: F841 (sockets, timers)
+    from .controls.engine import Engine
+    from .controls import runtime
+    e = Engine(1)
+    free = not e.wheel_used()
+    sc = runtime.Scroll(e, {"Type": "Scroll"})
+    sc.active = True
+    e.controls = [sc]
+    used = e.wheel_used()
+    e.ch.stop()
+    ok = (ok_swipe and start_low and shift and tilt and spread and pinch and free and used
+          and fine and cont)
+    _record(PASS if ok else FAIL, "wheel -> scroll swipe / Ctrl+wheel pinch (native display)",
+            f"swipe={ok_swipe} edge={start_low} shift={shift} tilt={tilt} spread={spread} "
+            f"pinch={pinch} scheme-takes-wheel={free and used} fine={fine} edge-continue={cont} (downs={downs} early-lifts={len(ups_early)} moved={moved:.0f}%)")
+
+
+def check_camera_rotation() -> None:
+    """Camera frames for a rotated display (NOTES 10ag.2): turned against the rotation (front
+    and back alike), then cropped to the guest's size; a landscape display is unchanged. A
+    1280x720 frame with a red top-left corner, for a 640x480 guest at rotation 1, keeps the
+    red corner at the bottom-left (turned 90 degrees counter-clockwise)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QGuiApplication, QImage
+    _app = QGuiApplication.instance() or QGuiApplication(["selftest", "-platform", "offscreen"])  # noqa: F841
+    from . import camera as C
+    src = QImage(1280, 720, QImage.Format.Format_RGB32)
+    src.fill(QColor(0, 0, 255))
+    for y in range(0, 360):
+        for x in range(0, 640):
+            src.setPixelColor(x, y, QColor(255, 0, 0))
+
+    class Frame:
+        def toImage(self):
+            return src
+    angles = [C.frame_angle(r) for r in range(4)]
+    up = C.convert_frame(Frame(), 640, 480, C.frame_angle(0))
+    turned = C.convert_frame(Frame(), 640, 480, C.frame_angle(1))
+    red = lambda img, x, y: img.pixelColor(x, y).red() > 200 and img.pixelColor(x, y).blue() < 50
+    ok = (angles == [0, 270, 180, 90] and up is not None and turned is not None
+          and (turned.width(), turned.height()) == (640, 480)
+          and red(up, 5, 5) and not red(up, 635, 475)
+          and red(turned, 5, 475) and not red(turned, 5, 5) and not red(turned, 635, 475))
+    # cropping the source before turning must equal turning, then cropping (all four angles)
+    from PySide6.QtGui import QTransform
+    pat = QImage(97, 61, QImage.Format.Format_RGB32)
+    for y in range(61):
+        for x in range(97):
+            pat.setPixelColor(x, y, QColor((x * 5) % 256, (y * 9) % 256, (x + y) % 256))
+
+    class PFrame:
+        def toImage(self):
+            return pat
+    same = True
+    for ang in (0, 90, 180, 270):
+        for tw, th in ((40, 30), (30, 40), (50, 50)):
+            got = C.convert_frame(PFrame(), tw, th, ang)
+            ref = pat.transformed(QTransform().rotate(ang)) if ang else pat
+            x, y, cw, ch = C.crop_rect(ref.width(), ref.height(), tw, th)
+            ref = ref.copy(x, y, cw, ch).scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation)
+            ref = ref.convertToFormat(QImage.Format.Format_RGB32)
+            same = same and got == ref
+    ok = ok and same
+    _record(PASS if ok else FAIL, "camera frames turned for a rotated display (crop after)",
+            f"angles={angles} crop-before-turn==turn-then-crop: {same}")
+
+
+def check_vnc_rotation() -> None:
+    """VNC display follows the guest's rotation (NOTES 10ag.5): the RFB client takes a
+    DesktopSize rectangle (signed -223 on the wire; it used to drop the connection) and the
+    pixels after it at the new size; VncDisplay reads rotation 1 from a portrait frame of a
+    landscape panel, 3 when QEMU's "O" line says so, 0 again for a landscape frame."""
+    import socket
+    import struct
+    import types
+    from .display import VncDisplay
+    from .vnc import RfbClient, RfbError
+    a, b = socket.socketpair()
+    c = RfbClient()
+    c.sock = a
+    c._alloc_frame(4, 2)
+    b.sendall(struct.pack(">BxH", 0, 2)
+              + struct.pack(">4Hi", 0, 0, 2, 4, -223)
+              + struct.pack(">4Hi", 0, 0, 2, 4, 0) + bytes(range(32)))
+    c.read_message()
+    a.close()
+    b.close()
+    resized = (c.width, c.height) == (2, 4) and bytes(c.frame) == bytes(range(32))
+    # the widget's rotation logic on a stand-in (no QApplication needed)
+    seen: list[int] = []
+    d = types.SimpleNamespace(_panel=(1600, 900), _img=object(), _rotation=0, _rot_hint=None,
+                              rotationChanged=seen.append, _fb_w=900, _fb_h=1600)
+    upd = lambda: VncDisplay._update_rotation(d)       # noqa: E731
+    upd()
+    r1 = d._rotation
+    d._rot_hint = 3
+    upd()
+    r3 = d._rotation
+    d._fb_w, d._fb_h = 1600, 900
+    upd()
+    ok_disp = (r1, r3, d._rotation, seen) == (1, 3, 0, [1, 3, 0])
+    # a still screen is not an error (NOTES 10ak.1): nothing to read within `wait` -> None
+    a, b = socket.socketpair()
+    c = RfbClient()
+    c.sock = a
+    c._alloc_frame(4, 2)
+    idle = c.read_message(wait=0.05) is None
+    # a rectangle outside the frame (a missed DesktopSize) is refused, not written
+    b.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">4Hi", 0, 0, 8, 2, 0) + bytes(64))
+    try:
+        c.read_message(wait=1.0)
+        outside = False
+    except RfbError:
+        outside = True and len(c.frame) == 4 * 2 * 4
+    a.close()
+    b.close()
+    ok = resized and ok_disp and idle and outside
+    _record(PASS if ok else FAIL, "VNC: DesktopSize resize, display rotation from the frame, idle, bad rect",
+            f"resized={resized} rotations={r1},{r3},{d._rotation} callbacks={seen} idle={idle} outside={outside}")
+
+
 def check_gamepad_virtual_sdl() -> None:
     """SDL's virtual joystick through the real Gamepads + NativePads path (no app, no QEMU).
     Only the virtual pad's own instance id counts, so a physical pad plugged in does not matter."""
@@ -973,6 +2416,976 @@ def check_gamepad_virtual_sdl() -> None:
                 f"{len(out)} lines, events={events}")
     finally:
         g.close()
+
+
+def check_gamepad_rumble() -> None:
+    """Pad rumble from the guest's Vibrator (hcall 30, NOTES 10ai.2): the payload parser, the
+    props switch and the SDL call, with SDL's virtual pad recording what it was asked to do."""
+    import struct
+    import time
+    from . import guestlink as gl
+    from .controls.gamepad import RUMBLE_MAX_MS, Gamepads
+    msg = lambda ms, pkg=b"com.x\0": struct.pack("<II", ms, len(pkg)) + pkg
+    ok_fmt = (gl.vibrate_ms(msg(250)) == 250 and gl.vibrate_ms(msg(0)) == 0
+              and gl.vibrate_ms(b"\x01\x00") is None and gl.vibrate_ms(msg(0xffffffff)) is None
+              and gl.vibrate_ms(struct.pack("<II", 5, 9) + b"abc") is None)
+    pf = gl.props_flag
+    k = "bst.enable_gamepad_vibration"
+    ok_flag = (pf(k + '="1"\n', k) and not pf(k + '="0"\n', k) and pf("x=1\n", k)
+               and not pf("x=1\n", k, False))
+    g = Gamepads()
+    if not g.available:
+        _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                "SDL missing: rumble itself not run")
+        return
+    try:
+        from .controls.vpad_test import VirtualPad
+        vp = VirtualPad(g.sdl)
+        res = vp.attach()
+    except AttributeError:
+        _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                "SDL lacks virtual joysticks: rumble itself not run")
+        g.close()
+        return
+    try:
+        if res != "ok" or not hasattr(g.sdl, "SDL_JoystickAttachVirtualEx"):
+            _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                    "no virtual rumble callback in this SDL: rumble itself not run")
+            return
+        for _ in range(3):
+            g._scan_countdown = 0
+            g.pump()
+        first = g.rumble(150)
+        got = list(vp.rumbles)
+        time.sleep(0.35)
+        for _ in range(3):
+            g.pump()
+        expired = list(vp.rumbles)
+        vp.rumbles.clear()
+        g.rumble(5000)
+        g.rumble(0)                                   # Vibrator.cancel(): stop at once
+        cancel = list(vp.rumbles)
+        vp.rumbles.clear()
+        # the 5 s cap: asked for 10^9 ms, SDL gets 5000 (a request that long is still running
+        # after 0.35 s, so no stop is recorded), and the clamp itself
+        vp.rumbles.clear()
+        g.rumble(10 ** 9)
+        time.sleep(0.35)
+        g.pump()
+        capped = (Gamepads.clamp_ms(10 ** 9) == RUMBLE_MAX_MS == 5000 and Gamepads.clamp_ms(-5) == 0
+                  and Gamepads.clamp_ms(7) == 7 and vp.rumbles == [(0xFFFF, 0xFFFF)])
+        ok = (first >= 1 and got == [(0xFFFF, 0xFFFF)] and expired == [(0xFFFF, 0xFFFF), (0, 0)]
+              and len(cancel) >= 2 and cancel[-1] == (0, 0) and cancel[0] == (0xFFFF, 0xFFFF)
+              and capped)
+        g.rumble(0)
+        _record(PASS if ok and ok_fmt and ok_flag else FAIL,
+                "gamepad rumble: Vibrator payload, props switch, SDL rumble on the virtual pad",
+                f"fmt={ok_fmt} flag={ok_flag} start={got} after={expired} cancel={cancel}")
+    finally:
+        vp.detach()
+        g.close()
+
+
+def check_update_check() -> None:
+    """Update notice (updatecheck.py, NOTES 10aj.3) against a fake GitHub answer: version
+    compare, once a day, silent failure + retry hour, dismiss, setting off, bad answers."""
+    import io
+    import tempfile
+    import urllib.error
+    import urllib.request
+    from . import updatecheck as uc
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        ok(uc.is_newer("v0.5.0", "0.4.1") and uc.is_newer("1.0", "0.9.9") and
+           not uc.is_newer("v0.4.1", "0.4.1") and not uc.is_newer("v0.4.0", "0.4.1") and
+           not uc.is_newer("v0.5.0-rc1", "0.4.1") and not uc.is_newer("", "0.4.1") and
+           uc.is_newer("0.4.1.1", "0.4.1"), "version compare")
+        rel = {"tag": "v0.5.0", "url": "https://github.com/lasatre/OpenStacks/releases/tag/v0.5.0",
+               "name": "0.5"}
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return rel
+        with tempfile.TemporaryDirectory() as d:
+            sp = Path(d) / "u.json"
+            g = GlobalSettings()
+            ok(g.update_check is True, "default on")
+            ok(uc.check(g, fetch, sp, now=1e6, current="0.4.1") == rel and len(calls) == 1,
+               "newer release announced")
+            ok(uc.check(g, fetch, sp, now=1e6 + 3600, current="0.4.1") == rel and len(calls) == 1,
+               "not asked again within a day")
+            ok(uc.check(g, fetch, sp, now=1e6 + 86400 + 1, current="0.4.1") == rel
+               and len(calls) == 2, "asked again after a day")
+            ok(uc.check(g, fetch, sp, now=1e6 + 90000, current="0.5.0") is None,
+               "same version: no notice")
+            uc.dismiss("v0.5.0", sp)
+            ok(uc.check(g, fetch, sp, now=1e6 + 90001, current="0.4.1") is None, "dismissed")
+            g.update_check = False
+            n = len(calls)
+            ok(uc.check(g, fetch, Path(d) / "off.json", now=1e9, current="0.4.1") is None
+               and len(calls) == n and not (Path(d) / "off.json").exists(),
+               "setting off: no request")
+            g.update_check = True
+            fails = []
+
+            def bad_fetch():
+                fails.append(1)
+                return None
+            sp2 = Path(d) / "f.json"
+            ok(uc.check(g, bad_fetch, sp2, now=2e6, current="0.4.1") is None and len(fails) == 1,
+               "failure is silent")
+            uc.check(g, bad_fetch, sp2, now=2e6 + 600, current="0.4.1")
+            ok(len(fails) == 1, "no retry within the hour")
+            uc.check(g, bad_fetch, sp2, now=2e6 + 3601, current="0.4.1")
+            ok(len(fails) == 2, "retry after an hour")
+
+            class R(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            orig = uc._open
+
+            def body(**kw):
+                base = {"tag_name": "v9.0.0", "name": "n",
+                        "html_url": "https://github.com/lasatre/OpenStacks/releases/tag/v9.0.0"}
+                base.update(kw)
+                return R(json.dumps(base).encode())
+            try:
+                uc._open = lambda req, timeout=0: body()
+                ok((uc.fetch_latest() or {}).get("tag") == "v9.0.0", "fake response parsed")
+                uc._open = lambda req, timeout=0: body(draft=True)
+                ok(uc.fetch_latest() is None, "draft ignored")
+                uc._open = lambda req, timeout=0: body(prerelease=True)
+                ok(uc.fetch_latest() is None, "prerelease ignored")
+                uc._open = lambda req, timeout=0: body(html_url="https://evil.example/x")
+                ok(uc.fetch_latest() is None, "foreign link refused")
+
+                def boom(req, timeout=0):
+                    raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, None)
+                uc._open = boom
+                ok(uc.fetch_latest() is None, "rate limit silent")
+                uc._open = lambda req, timeout=0: R(b"not json")
+                ok(uc.fetch_latest() is None, "garbage silent")
+            finally:
+                uc._open = orig
+    except Exception as e:      # noqa: BLE001
+        bad.append(f"exception {e!r}")
+    _record(FAIL if bad else PASS, "update check (fake GitHub answer)", "; ".join(bad))
+
+
+def check_hotfix_refresh() -> None:
+    """Hotfix rule/lib refresh (patches/_hpp.py, NOTES 10aj.2 / 10aj.6) on fake server answers:
+    rules reduced to the hotfix subset and used only when newer, bad files refused, the daily gate
+    and the off switch hold; libs are validated (name, size, ELF class/machine), pinned by a known
+    hash, and the 5.22-only lib is limited to images from a 5.22.296+ build; redirects off
+    *.bluestacks.com / off https are refused; the settings reach the patch run."""
+    import hashlib
+    import http.server
+    import io
+    import os
+    import tempfile
+    import threading
+    import time as _time
+    import urllib.request
+    import zipfile
+    from . import images
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    env_keys = ("OST_DEPS_DIR", "OST_HPP_OFFLINE", "OST_HPP_ACCEPT", "OST_HPP_FOLLOW",
+                "OST_HPP_FALLBACK", "OST_HPP_CLIENT_BUILD", "OST_HPP_REFRESH")
+    old_env = {k: os.environ.get(k) for k in env_keys}
+    hpp = None
+    saved = {}
+    try:
+        hpp = images._hpp_module()
+        saved = {k: getattr(hpp, k) for k in ("_get", "KNOWN_LIBS", "host_ok")}
+        for k in env_keys[1:]:
+            os.environ.pop(k, None)
+        snap = hpp.snapshot()
+        ok(len(snap["packages"]) > 200 and snap["source"]["stamp"] > 0, "snapshot has rules + stamp")
+        ok(all(v for img in hpp.known_libs().values() if isinstance(img, dict) for v in img.values()),
+           "known-lib list has hashes")
+        # -- redirects and hosts
+        for good in ("https://cloud.bluestacks.com/x", "https://ak-build.bluestacks.com/a"):
+            ok(hpp.host_ok(good), f"host ok {good}")
+        for badu in ("http://cloud.bluestacks.com/x", "https://evil.example/x",
+                     "https://bluestacks.com.evil.example/x", "https://evilbluestacks.com/x",
+                     "ftp://cdn.bluestacks.com/x", "file:///etc/passwd"):
+            ok(not hpp.host_ok(badu), f"host refused {badu}")
+        rd = hpp.SafeRedirect()
+        req = urllib.request.Request("https://cloud.bluestacks.com/a")
+        for newurl in ("http://cdn3.bluestacks.com/x", "https://evil.example/x", "ftp://x.bluestacks.com/"):
+            try:
+                rd.redirect_request(req, None, 302, "", {}, newurl)
+                bad.append(f"redirect to {newurl} not refused")
+            except OSError:
+                pass
+        ok(rd.redirect_request(req, io.BytesIO(b""), 302, "", {}, "https://ak-build.bluestacks.com/y")
+           is not None, "redirect to *.bluestacks.com https followed")
+        from . import updatecheck as uc
+        urd = uc._SafeRedirect()
+        ureq = urllib.request.Request("https://api.github.com/a")
+        for newurl in ("http://github.com/x", "https://evil.example/x", "https://github.com.evil.example/x"):
+            try:
+                urd.redirect_request(ureq, None, 302, "", {}, newurl)
+                bad.append(f"update check: redirect to {newurl} not refused")
+            except OSError:
+                pass
+        ok(urd.redirect_request(ureq, io.BytesIO(b""), 302, "", {}, "https://github.com/lasatre/x") is not None,
+           "update check: github redirect followed")
+        # -- size limit / deadline against a local server (host check bypassed for it only)
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"x" * 200000)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        hpp.host_ok = lambda u, s=None: True
+        try:
+            try:
+                hpp._get(f"http://127.0.0.1:{srv.server_port}/", hpp.Deadline(5), limit=1000)
+                bad.append("answer over the limit not refused")
+            except IOError:
+                pass
+            ok(hpp._get(f"http://127.0.0.1:{srv.server_port}/", hpp.Deadline(5), limit=300000)[2]
+               == b"x" * 200000, "answer under the limit read whole")
+            dl = hpp.Deadline(0.05)
+            _time.sleep(0.1)
+            try:
+                dl.left()
+                bad.append("deadline did not expire")
+            except IOError:
+                pass
+        finally:
+            hpp.host_ok = saved["host_ok"]
+            srv.shutdown()
+        # -- rules
+        db = {"packages": [
+            {"pkgname": "a.b", "rules": [{"hotfix": "true", "prodversion_gte": "5.0.0.0"},
+                                         {"hotfix": "false"}, {"GLMBRH": "true"}]},
+            {"pkgname": "c.d", "rules": [{"GLMBRH": "true"}]}, {"rules": []}, "junk"]}
+        ok(hpp.hotfix_subset(db) == [{"pkgname": "a.b", "rules": [{"hotfix": "true",
+                                                                   "prodversion_gte": "5.0.0.0"}]}],
+           "hotfix subset")
+        ok(hpp.diff_rules([{"pkgname": "x", "rules": [1]}, {"pkgname": "y", "rules": [1]}],
+                          [{"pkgname": "y", "rules": [2]}, {"pkgname": "z", "rules": [1]}])
+           == {"added": ["z"], "removed": ["x"], "changed": ["y"]}, "diff")
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["OST_DEPS_DIR"] = d
+            ok(hpp.effective_rules()[1].startswith("committed snapshot"), "snapshot when no cache")
+            big = {"packages": [{"pkgname": f"p{i}", "rules": [{"hotfix": "true"}]} for i in range(300)]}
+            st = snap["source"]["stamp"]
+            calls: list[str] = []
+
+            def fake_get(url, dl, follow=True, limit=0):
+                calls.append(url)
+                if url == hpp.CONFIG_INFO:
+                    return 302, {"Location": fake_get.loc or ("https://ak-build.bluestacks.com/public/"
+                                 f"appsettings/config_db_files/.config.db_{fake_get.stamp}")}, b""
+                return 200, {}, json.dumps(fake_get.body).encode()
+            fake_get.stamp, fake_get.body, fake_get.loc = st + 100, big, ""
+            hpp._get = fake_get
+            msg = hpp.refresh_rules(force=True)
+            ok("fetched 300" in msg, msg)
+            pk, origin, stamp = hpp.effective_rules()
+            ok(len(pk) == 300 and stamp == st + 100 and "fetched" in origin, "newer fetch wins")
+            tok1 = hpp.state_token("Pie64")
+            n = len(calls)
+            ok("checked within" in hpp.refresh_rules() and len(calls) == n, "daily gate, no request")
+            ok("up to date" in hpp.refresh_rules(force=True) and all(c == hpp.CONFIG_INFO for c in calls[n:]),
+               "same stamp: only the redirect is read, no download")
+            fake_get.stamp = st + 500          # newer db, identical hotfix rules
+            hpp.refresh_rules(force=True)
+            ok(hpp.state_token("Pie64") == tok1, "same rules, new stamp: same state token (no re-patch)")
+            fake_get.body = {"packages": big["packages"][:299]}
+            fake_get.stamp = st + 600
+            hpp.refresh_rules(force=True)
+            ok(hpp.state_token("Pie64") != tok1, "other rules: other state token")
+            os.remove(os.path.join(d, "hpp", "rules.json"))
+            fake_get.stamp, fake_get.body = st - 5, big
+            hpp.refresh_rules(force=True)
+            ok(hpp.effective_rules()[1].startswith("committed snapshot"), "older fetch ignored")
+            fake_get.stamp, fake_get.body = st + 200, {"packages": big["packages"][:3]}
+            msg = hpp.refresh_rules(force=True)
+            ok("failed" in msg and hpp.effective_rules()[1].startswith("committed"), "truncated db refused")
+            fake_get.stamp, fake_get.body = int(_time.time()) + 10 * 86400, big
+            ok("failed" in hpp.refresh_rules(force=True) and "future" in hpp.refresh_rules(force=True),
+               "db stamp in the future refused")
+            fake_get.stamp = st + 100
+            for loc in ("http://ak-build.bluestacks.com/public/appsettings/config_db_files/.config.db_%d" % (st + 100),
+                        "https://evil.example/config_db_files/.config.db_%d" % (st + 100)):
+                fake_get.loc = loc
+                ok("failed" in hpp.refresh_rules(force=True), f"config db location refused: {loc[:30]}")
+            fake_get.loc = ""
+            os.environ["OST_HPP_OFFLINE"] = "1"
+            n = len(calls)
+            ok("off" in hpp.refresh_rules(force=True) and "off" in hpp.refresh_lib("Pie64", force=True)
+               and len(calls) == n, "off switch: no request")
+            os.environ.pop("OST_HPP_OFFLINE")
+            from . import hotfix
+            g = GlobalSettings()
+            ok(g.online_refresh is True and g.follow_lib_updates is False, "setting defaults")
+            g.online_refresh = False
+            n = len(calls)
+            ok(hotfix.refresh_if_due("Pie64", g) == [] and len(calls) == n and not images.ONLINE_REFRESH,
+               "setting off: front-end makes no request")
+            g.online_refresh, g.follow_lib_updates = True, True
+            hotfix.configure(g)
+            ok(images.ONLINE_REFRESH and images.FOLLOW_LIB_UPDATES, "settings applied by configure")
+            g.follow_lib_updates = False
+            hotfix.configure(g)
+            # an unwritable cache must not raise
+            fpath = os.path.join(d, "afile")
+            open(fpath, "w").close()
+            os.environ["OST_DEPS_DIR"] = fpath
+            fake_get.stamp, fake_get.body = st + 700, big
+            try:
+                hpp.refresh_rules(force=True)
+                hpp.refresh_lib("Pie64", force=True)
+            except Exception as e:      # noqa: BLE001
+                bad.append(f"unwritable cache raised {e!r}")
+            os.environ["OST_DEPS_DIR"] = d
+
+            # -- libs
+            def elf(cls=2, machine=62, pad=64, data=1, etype=3):
+                return (b"\x7fELF" + bytes([cls, data, 1]) + b"\0" * 9 + etype.to_bytes(2, "little")
+                        + machine.to_bytes(2, "little") + b"\0" * pad)
+
+            def zipof(files):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as z:
+                    for name, data in files:
+                        z.writestr(name, data)
+                return buf.getvalue()
+            good = elf()
+            ok(hpp.validate_lib_zip("Pie64", zipof([("libhpp64.so", good)]))[1] == good, "valid lib zip")
+            for label, image, files in (
+                    ("wrong member name", "Pie64", [("evil.so", good)]),
+                    ("path member", "Pie64", [("../../x/libhpp64.so.sh", good)]),
+                    ("two libs", "Pie64", [("libhpp64.so", good), ("a/libhpp64.so", good)]),
+                    ("32-bit name for a 64-bit image", "Pie64", [("libhpp32.so", elf(1, 3))]),
+                    ("64-bit name for Nougat32", "Nougat32", [("libhpp64.so", good)]),
+                    ("i386 ELF in a 64-bit image", "Pie64", [("libhpp64.so", elf(1, 3))]),
+                    ("x86-64 ELF in Nougat32", "Nougat32", [("libhpp32.so", elf(2, 62))]),
+                    ("ARM ELF", "Pie64", [("libhpp64.so", elf(2, 183))]),
+                    ("big-endian ELF", "Pie64", [("libhpp64.so", elf(data=2))]),
+                    ("ET_EXEC, not a shared object", "Pie64", [("libhpp64.so", elf(etype=2))]),
+                    ("not an ELF", "Pie64", [("libhpp64.so", b"MZ" + b"\0" * 100)]),
+                    ("over 16 MB", "Pie64", [("libhpp64.so", good + b"\0" * (17 << 20))])):
+                try:
+                    hpp.validate_lib_zip(image, zipof(files))
+                    bad.append(f"lib zip not refused: {label}")
+                except ValueError:
+                    pass
+            ok(hpp.validate_lib_zip("Nougat32", zipof([("libhpp32.so", elf(1, 3))]))[0] == "libhpp32.so",
+               "Nougat32 takes a 32-bit x86 lib")
+            zbytes = zipof([("libhpp64.so", good)])
+            sha = hashlib.sha256(good).hexdigest()
+            served = {"ver": "v9.9.9"}
+
+            def fake_lib(url, dl, follow=True, limit=0):
+                if url.startswith(hpp.LIB_API):
+                    if "player_version=5.21" in url and "Tiramisu" in url:
+                        return 200, {}, b'{"so_file_cdn_url":"","so_version":""}'
+                    return 200, {}, ('{"so_file_cdn_url":"https://ak-build.bluestacks.com/x/libhpp64.zip",'
+                                     '"so_version":"%s"}' % served["ver"]).encode()
+                return 200, {}, zbytes
+            hpp._get = fake_lib
+            klist = os.path.join(d, "known.json")
+            open(klist, "w").write("{}")
+            hpp.KNOWN_LIBS = type(hpp.KNOWN_LIBS)(klist)
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("NOT shipped" in msg and "known list" in msg and hpp.lib_cached("Pie64") is None,
+               "unlisted lib kept out: " + msg)
+            os.environ["OST_HPP_FOLLOW"] = "1"
+            os.environ["OST_HPP_ACCEPT"] = "1"
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("NOT shipped" in msg, "the environment alone no longer accepts a lib: " + msg)
+            os.environ.pop("OST_HPP_FOLLOW")
+            os.environ.pop("OST_HPP_ACCEPT")
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True)
+            ok("updated to v9.9.9" in msg and "NOT on the known list" in msg and hpp.lib_cached("Pie64"),
+               "accept (follow_lib_updates) takes an unlisted lib: " + msg)
+            # M1: shipping needs the hash to match, and listed-or-accepted-now
+            ok(hpp.shippable_lib("Pie64", "", True) is not None and hpp.shippable_lib("Pie64", "", False) is None,
+               "accepted lib ships only while accepting")
+            tok_on, tok_off = hpp.state_token("Pie64", "", True), hpp.state_token("Pie64", "", False)
+            ok(tok_on != tok_off and tok_on.endswith(sha[:16]), "state token follows the accept state (re-patch)")
+            so = hpp.lib_dir("Pie64") / "lib.so"
+            so.write_bytes(good + b"x")
+            ok(hpp.shippable_lib("Pie64", "", True) is None and not hpp.lib_cached("Pie64")[2]["verified"],
+               "tampered lib.so is not shipped")
+            so.write_bytes(good)
+            vt = hpp.lib_dir("Pie64") / "version.txt"
+            keep = vt.read_text()
+            vt.write_text("\n".join(keep.splitlines()[:5]) + "\n")     # a cache from before the pin: no marker
+            ok(hpp.shippable_lib("Pie64", "", True) is None, "cached lib without accepted marker: not shipped")
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True)
+            ok("updated" in msg and hpp.shippable_lib("Pie64", "", True) is not None,
+               "refresh re-fetches an unmarked cached lib: " + msg)
+            import shutil
+            shutil.rmtree(hpp.lib_dir("Pie64"))
+            ok("updated" in hpp.refresh_lib("Pie64", force=True, accept=True), "accept=True takes it too")
+            shutil.rmtree(hpp.lib_dir("Pie64"))
+            open(klist, "w").write(json.dumps({"Pie64": {"v9.9.9": sha}}))
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("updated to v9.9.9" in msg and "NOT on" not in msg, "listed lib shipped: " + msg)
+            have = hpp.lib_cached("Pie64")
+            ok(bool(have) and have[2]["so_version"] == "v9.9.9" and have[1] == good, "lib cached")
+            ok("current" in hpp.refresh_lib("Pie64", force=True), "same version: no download")
+            served["ver"] = "v9.9.10"
+            msg = hpp.refresh_lib("Pie64", force=True)
+            ok("NOT shipped" in msg and hpp.lib_cached("Pie64")[2]["so_version"] == "v9.9.9",
+               "new unlisted version: old one stays")
+            served["ver"] = "v9.9.9"
+            # Tiramisu64: the 5.22-only lib only for images from a 5.22.296+ build
+            open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
+            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
+               "Tiramisu64 from 5.22.290: no lib: " + msg)
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.21.550.1031")
+            ok("serves no hotfix lib" in msg, "Tiramisu64 from 5.21: no lib")
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.296.1002")
+            ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.296.1002"), "Tiramisu64 from 5.22.296: lib")
+            ok(hpp.lib_cached("Tiramisu64", "5.22.290.1031") is None
+               and hpp.lib_cached("Tiramisu64", "") is None
+               and hpp.lib_cached("Tiramisu64") is not None,
+               "a fallback lib in the cache is not used for older Tiramisu64 images")
+            ok(hpp.state_token("Tiramisu64", "5.22.290.1031") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
+               "state token differs by build (older image re-patches back to no lib)")
+
+            def odd(url, dl, follow=True, limit=0):
+                return 200, {}, b'{"so_file_cdn_url":"https://evil.example/a.zip","so_version":"v1"}'
+            hpp._get = odd
+            ok("failed" in hpp.refresh_lib("Rvc64", force=True), "foreign lib host refused")
+            # -- the settings reach the patch run
+            pd = Path(d) / "patches" / "all"
+            pd.mkdir(parents=True)
+            (pd / "50_probe.py").write_text(
+                "import os, json\n"
+                "def apply(image_dir, image):\n"
+                "    keys = ['OST_HPP_OFFLINE', 'OST_HPP_REFRESH', 'OST_HPP_FOLLOW', 'OST_HPP_ACCEPT',"
+                " 'OST_HPP_CLIENT_BUILD']\n"
+                "    open(str(image_dir / 'env.json'), 'w').write(json.dumps({k: os.environ.get(k) for k in keys}))\n")
+            old_pd, old_on, old_fo = images.PATCH_DIR, images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES
+            try:
+                images.PATCH_DIR = Path(d) / "patches"
+                stg = Path(d) / "stg"
+                stg.mkdir()
+                images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = False, False
+                images.apply_patches(stg, "Pie64", refresh=True, client_build="5.22.296.1002")
+                e1 = json.loads((stg / "env.json").read_text())
+                ok(e1["OST_HPP_OFFLINE"] == "1" and e1["OST_HPP_REFRESH"] == "0" and e1["OST_HPP_FOLLOW"] is None
+                   and e1["OST_HPP_CLIENT_BUILD"] == "5.22.296.1002", f"setting off reaches the patch: {e1}")
+                ok(not any(k.startswith("OST_HPP_") for k in os.environ), "apply_patches restores the environment")
+                images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = True, True
+                images.apply_patches(stg, "Pie64", refresh=True, accept_new_lib=True)
+                e2 = json.loads((stg / "env.json").read_text())
+                ok(e2["OST_HPP_OFFLINE"] is None and e2["OST_HPP_REFRESH"] == "1" and e2["OST_HPP_FOLLOW"] == "1"
+                   and e2["OST_HPP_ACCEPT"] == "1", f"setting on reaches the patch: {e2}")
+            finally:
+                images.PATCH_DIR, images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = old_pd, old_on, old_fo
+            # -- re-patch lock, touch fallback
+            lk = images._RepatchLock(Path(d))
+            with lk:
+                try:
+                    with images._RepatchLock(Path(d)):
+                        bad.append("second re-patch lock taken")
+                except RuntimeError:
+                    pass
+            ok(not (Path(d) / ".repatch.lock").exists(), "lock released")
+            lp = Path(d) / ".repatch.lock"
+            lk2 = images._RepatchLock(Path(d))
+            with lk2:
+                lp.write_text("someone else's token")       # taken over meanwhile: ours must not delete it
+            ok(lp.exists(), "release leaves a lock that is not ours")
+            old = _time.time() - 3600
+            os.utime(lp, (old, old))
+            with images._RepatchLock(Path(d)):
+                pass
+            ok(not lp.exists() and not list(Path(d).glob(".repatch.lock.stale-*")), "stale lock taken over")
+            # 10am.1 L1: a lock that is fresh again under the takeover guard is never removed
+            with images._RepatchLock(Path(d)) as lk3:
+                ok(lk3._take_over_stale() is False and lp.exists(), "fresh lock survives a takeover attempt")
+                ok(not (Path(d) / ".repatch.lock.takeover").exists(), "takeover guard removed again")
+            guard = Path(d) / ".repatch.lock.takeover"
+            guard.write_text("")                                   # another taker is busy: we back off
+            ok(images._RepatchLock(Path(d))._take_over_stale() is False, "takeover guard held by another")
+            guard.unlink()
+            real_write = os.write
+
+            def bad_write(fd, data):
+                raise OSError(28, "no space")
+            os.write = bad_write
+            try:
+                images._RepatchLock(Path(d))._create()
+                bad.append("failed lock write not raised")
+            except OSError:
+                pass
+            finally:
+                os.write = real_write
+            ok(not lp.exists(), "a failed token write leaves no empty lock")
+            # 10am.1 M2/L2/L3: --accept-new-hpp-lib is remembered, the pin restricts, shipped state
+            hpp._get = fake_lib
+            shutil.rmtree(hpp.lib_dir("Pie64"), ignore_errors=True)
+            open(klist, "w").write("{}")
+            served["ver"] = "v9.9.9"
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True, persist=True)
+            ok(sha in hpp.accepted_shas(), "persist records the accepted sha: " + msg)
+            ok(hpp.shippable_lib("Pie64", "", False) is not None
+               and hpp.state_token("Pie64", "", False) == hpp.state_token("Pie64", "", True),
+               "an accepted lib still ships at the next start without accepting")
+            os.environ["OST_HPP_PIN"] = "0" * 64
+            ok(hpp.shippable_lib("Pie64", "", True) is None, "a pin that differs blocks the lib")
+            os.environ["OST_HPP_PIN"] = sha
+            ok(hpp.shippable_lib("Pie64", "", True) is not None, "a pin that matches lets it through")
+            os.environ.pop("OST_HPP_PIN")
+            # the fingerprint records what the patch run shipped (L3), not the live cache after it
+            hpp.LAST_SHIPPED = None
+            ok(hpp.shipped_token(sha).endswith(sha[:16]), "shipped token carries the lib sha")
+            # 10am.1 M1: parallel patch runs do not share OST_HPP_* (a lock serialises them)
+            pd2 = Path(d) / "patches2" / "all"
+            pd2.mkdir(parents=True)
+            (pd2 / "50_probe.py").write_text(
+                "import os, time, json\n"
+                "def apply(image_dir, image):\n"
+                "    a = os.environ.get('OST_HPP_CLIENT_BUILD')\n"
+                "    time.sleep(0.3)\n"
+                "    b = os.environ.get('OST_HPP_CLIENT_BUILD')\n"
+                "    open(str(image_dir / 'seen.json'), 'w').write(json.dumps([a, b]))\n")
+            old_pd2 = images.PATCH_DIR
+            images.PATCH_DIR = Path(d) / "patches2"
+            try:
+                outs = {}
+
+                def runp(tag, build):
+                    stg2 = Path(d) / f"stg_{tag}"
+                    stg2.mkdir()
+                    images.apply_patches(stg2, "Pie64", client_build=build)
+                    outs[tag] = json.loads((stg2 / "seen.json").read_text())
+                ths = [threading.Thread(target=runp, args=("a", "5.21.1")),
+                       threading.Thread(target=runp, args=("b", "5.22.296"))]
+                [t.start() for t in ths]
+                [t.join(30) for t in ths]
+                ok(outs.get("a") == ["5.21.1", "5.21.1"] and outs.get("b") == ["5.22.296", "5.22.296"],
+                   f"parallel patch runs keep their own switches: {outs}")
+                ok(not any(k.startswith("OST_HPP_") for k in os.environ), "env clean after parallel runs")
+            finally:
+                images.PATCH_DIR = old_pd2
+            kd = Path(d) / "kern"
+            kd.mkdir()
+            (kd / "kernel.bin").write_bytes(b"\0" * 0x9000)
+            ok(images.uses_mt_touch(kd / "kernel.bin") is False, "no ramdisk: kernel-version rule")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-400:]}")
+    finally:
+        if hpp is not None:
+            for k, v in saved.items():
+                setattr(hpp, k, v)
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    _record(FAIL if bad else PASS, "hotfix refresh: pinning, validation, redirects, settings",
+            "; ".join(bad))
+
+
+def check_backlog_d_fixes() -> None:
+    """NOTES 10am: stale camera frame files are swept (a live instance's never), a second app
+    start forwards its request to the first (single.py), a closed VNC socket is a clean
+    ConnectionError, ensure_stopped's process lookup does not trust a missing pidof, and package
+    names are matched whole (no trailing newline)."""
+    import os
+    import socket
+    import threading
+    from PySide6.QtCore import QCoreApplication
+    from . import qemu_engine as qe, single
+    from .guestlink import PKG_RE
+    from .vnc import RfbClient
+    bad: list[str] = []
+    if os.name == "posix" and os.path.isdir("/dev/shm"):
+        uid = os.getuid()
+        mk = lambda n, nonce: f"/dev/shm/openstacks-cam-{uid}-{n}-{nonce}"
+        stale, live, run_f, other = (mk("st_old", "0123456789abcdef"), mk("st_live", "fedcba9876543210"),
+                                     mk("st_run", "00000000000000aa"), "/dev/shm/openstacks-cam-x")
+        for f in (stale, live, run_f, other):
+            open(f, "wb").close()
+        holder = open(live, "rb")                       # a process holds this one open (a live QEMU)
+        try:
+            gone = qe.sweep_stale_camera_shm(lambda n: n == "st_run")
+            if os.path.exists(stale) or "openstacks-cam-%d-st_old-0123456789abcdef" % uid not in gone:
+                bad.append(f"stale camera file kept: {gone}")
+            if not os.path.exists(live) or not os.path.exists(run_f) or not os.path.exists(other):
+                bad.append("sweep removed a live/running/foreign file")
+        finally:
+            holder.close()
+            for f in (stale, live, run_f, other):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+    app = QCoreApplication.instance() or QCoreApplication([])
+    got: list[dict] = []
+    name = single.server_name(tempfile.mkdtemp(prefix="ostsi_")) + "t"
+    ln = single.Listener(got.append, name=name)
+    if not ln.listen():
+        bad.append("single-instance listener cannot listen")
+    else:
+        code = chr(10).join(["import sys", "from PySide6.QtCore import QCoreApplication",
+                          "from openstacks import single", "app = QCoreApplication([])",
+                          "sys.exit(0 if single.forward({'launch': 'A 13'}, sys.argv[1]) else 3)"])
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        cwd = str(Path(__file__).resolve().parents[1])
+        pr = subprocess.Popen([sys.executable, "-c", code, name], cwd=cwd, env=env,
+                              stderr=subprocess.PIPE)
+        end = time.monotonic() + 30
+        while pr.poll() is None and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+        for _ in range(20):
+            app.processEvents()
+        err = pr.stderr.read().decode(errors="replace") if pr.poll() is not None else "timeout"
+        if pr.poll() != 0 or got != [{"launch": "A 13"}] or err.strip():
+            bad.append(f"forwarded request (second process): rc {pr.poll()}, got {got}, {err[:200]}")
+        ln.close()
+        if single.forward({"show": True}, name):
+            bad.append("forward succeeded with nobody listening")
+    c = RfbClient()
+    c.sock = None
+    for call in (lambda: c.read_message(wait=0.05), lambda: c.read_message()):
+        try:
+            call()
+            bad.append("read on a closed VNC client did not raise")
+        except ConnectionError:
+            pass
+        except Exception as e:      # noqa: BLE001
+            bad.append(f"closed VNC client raised {e!r}")
+    s1, s2 = socket.socketpair()
+    c.sock = s1
+    s1.close()
+    try:
+        c.read_message(wait=0.05)
+        bad.append("closed socket read did not raise")
+    except (OSError, ConnectionError):
+        pass
+    except Exception as e:          # noqa: BLE001
+        bad.append(f"closed socket raised {e!r}")
+    s2.close()
+    if PKG_RE.fullmatch("com.a.b\n") or not PKG_RE.fullmatch("com.a.b"):
+        bad.append("package name fullmatch")
+    seen: list[str] = []
+    a = Adb.__new__(Adb)
+    a.shell = lambda *cmd, timeout=0: (seen.append(cmd[-1]), "12 345\n")[1]
+    if a.pids_of("com.x.y") != [12, 345] or "command -v pidof" not in seen[0] \
+            or "ps -A -o PID,NAME" not in seen[0]:
+        bad.append(f"pids_of script: {seen}")
+    _record(FAIL if bad else PASS, "stale camera files, single instance, closed VNC, pidof fallback",
+            "; ".join(bad))
+
+
+def check_cpu_model_option() -> None:
+    """Per-instance `cpu_model` (NOTES 10aj.4): the default leaves the -cpu argument exactly as
+    before, `host` selects -cpu host, OST_CPU still overrides, bad values fail validation."""
+    import os
+    import tempfile
+    from . import qemu_engine as qe
+    from .config import Instance
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    old_cpu = os.environ.pop("OST_CPU", None)
+    try:
+        eng = QemuEngine(logs_dir=tempfile.mkdtemp())
+        g = GlobalSettings()
+        base = Instance(name="selftest_opts")
+        ok(base.cpu_model == "compatible", "default is compatible")
+
+        def cpu_arg(inst):
+            try:
+                argv, _ = eng.build_argv(inst, g)
+            except Exception:
+                return None         # no QEMU in this environment
+            return argv[argv.index("-cpu") + 1]
+        a = cpu_arg(base)
+        if a is not None:
+            ok(a.startswith(qe.QEMU_CPU) and not a.startswith("host"), f"compatible model kept: {a[:40]}")
+            h = cpu_arg(Instance(name="selftest_opts", cpu_model="host"))
+            ok(h.startswith(qe.HOST_CPU), f"host model: {h[:50]}")
+            os.environ["OST_CPU"] = "qemu64"
+            ok(cpu_arg(Instance(name="selftest_opts", cpu_model="host")).startswith("qemu64"),
+               "OST_CPU still wins")
+            os.environ.pop("OST_CPU")
+        ok(Instance(name="x", cpu_model="host").validate() == []
+           and Instance(name="x", cpu_model="fast").validate(), "validation")
+        cp = Path(tempfile.mkdtemp()) / "c.conf"
+        Store(cp).create("rt", cpu_model="host")
+        st2 = Store(cp)
+        st2.load()
+        ok(st2.get_instance("rt").cpu_model == "host", "conf round trip")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-200:]}")
+    finally:
+        if old_cpu is not None:
+            os.environ["OST_CPU"] = old_cpu
+    _record(FAIL if bad else PASS, "per-instance CPU model (compatible | host)", "; ".join(bad))
+
+
+def check_reported_version_option() -> None:
+    """Per-instance `bst_version` (NOTES 10aj.5): the default leaves the props as before, the
+    option changes only bst.version."""
+    import tempfile
+    from .config import Instance
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        eng = QemuEngine(logs_dir=tempfile.mkdtemp())
+        base = Instance(name="selftest_opts")
+        ok(base.bst_version == "", "default is empty (installed/5.21.550)")
+        p0 = eng.write_props(base).read_text(encoding="utf-8")
+        p1 = eng.write_props(Instance(name="selftest_opts", bst_version="5.22.296.1002")
+                             ).read_text(encoding="utf-8")
+        l0 = [x for x in p0.splitlines() if x.startswith("bst.version=")]
+        l1 = [x for x in p1.splitlines() if x.startswith("bst.version=")]
+        ok(len(l0) == 1 and l1 == ["bst.version=5.22.296.1002"], f"version prop {l0} {l1}")
+        ok(bool(l0) and l0 != l1 and
+           [x for x in p0.splitlines() if not x.startswith("bst.version=")]
+           == [x for x in p1.splitlines() if not x.startswith("bst.version=")],
+           "only bst.version differs")
+        ok(Instance(name="x", bst_version="5.22.296.1002").validate() == []
+           and Instance(name="x", bst_version="5.22").validate()
+           and Instance(name="x", bst_version="a.b.c.d").validate(), "validation")
+        cp = Path(tempfile.mkdtemp()) / "c.conf"
+        Store(cp).create("rt", bst_version="5.22.296.1002")
+        st2 = Store(cp)
+        st2.load()
+        ok(st2.get_instance("rt").bst_version == "5.22.296.1002", "conf round trip")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-200:]}")
+    _record(FAIL if bad else PASS, "per-instance reported BlueStacks version", "; ".join(bad))
+
+
+def check_qemucopy() -> None:
+    """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
+    with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
+    manifest refused (the caller then runs from the bundle), old versions and dead temporary
+    folders removed, a copy that a process executes from kept, two threads racing."""
+    import os
+    import shutil
+    import tempfile
+    import threading
+    from . import qemucopy as qc
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    with tempfile.TemporaryDirectory(prefix="ostqc_") as d:
+        d = Path(d)
+        src = d / "bundle" / "qemu"
+        (src / "lib").mkdir(parents=True)
+        (src / "pc-bios" / "keymaps").mkdir(parents=True)
+        exe = src / "qemu-system-x86_64"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(exe, 0o755)
+        (src / "lib" / "libx.so.1").write_bytes(os.urandom(300000))
+        (src / "pc-bios" / "bios-256k.bin").write_bytes(os.urandom(70000))
+        (src / "pc-bios" / "keymaps" / "en-us").write_text("keymap")
+        manifest = qc.build_manifest(src)
+        (src / qc.MANIFEST).write_text(manifest, encoding="utf-8")
+        cache = d / "cache"
+        old_env = os.environ.get("OPENSTACKS_CACHE")
+        os.environ["OPENSTACKS_CACHE"] = str(cache)
+        try:
+            qc._result.clear()
+            qc._verified.clear()
+            e1 = qc.ensure(exe, "9.9.9")
+            copy = e1.parent
+            ok(e1 != exe and e1.exists() and copy.parent == cache, "copied to the cache")
+            ok(copy.name == f"qemu-9.9.9-{qc.build_id(manifest)}", f"folder name {copy.name}")
+            ok(qc.verify(copy, qc.parse_manifest(manifest)) is None, "copy verifies")
+            ok(sys.platform == "win32" or os.access(e1, os.X_OK), "exec bit kept")
+            ok((copy / "pc-bios" / "keymaps" / "en-us").read_text() == "keymap", "subfolders")
+            ok(not [p for p in cache.iterdir() if p.name.startswith(".")], "no temporary folder left")
+            n_before = qc.last_note
+            qc._result.clear()                       # a new process: verified again, not copied
+            e2 = qc.ensure(exe, "9.9.9")
+            ok(e2 == e1 and "cached copy" in qc.last_note, f"reuse ({n_before} / {qc.last_note})")
+            # damage: same size, other bytes; and a missing file
+            lib = copy / "lib" / "libx.so.1"
+            raw = bytearray(lib.read_bytes())
+            raw[1000] ^= 0xFF
+            lib.write_bytes(bytes(raw))
+            qc._result.clear()
+            qc._verified.clear()
+            e3 = qc.ensure(exe, "9.9.9")
+            ok(e3 == e1 and qc.verify(copy, qc.parse_manifest(manifest)) is None,
+               "a damaged copy is made again")
+            (copy / "pc-bios" / "bios-256k.bin").unlink()
+            qc._result.clear()
+            qc._verified.clear()
+            qc.ensure(exe, "9.9.9")
+            ok((copy / "pc-bios" / "bios-256k.bin").exists(), "a missing file is made again")
+            # a bundle file that no longer matches its manifest: nothing is copied, bundle used
+            (src / "pc-bios" / "keymaps" / "en-us").write_text("KEYMAP")
+            qc._result.clear()
+            qc._verified.clear()
+            shutil.rmtree(copy)
+            e4 = qc.ensure(exe, "9.9.9")
+            ok(e4 == exe and not copy.exists() and "failed" in qc.last_note,
+               f"corrupt bundle -> run from the bundle ({qc.last_note})")
+            ok(not [p for p in cache.iterdir()], "nothing left behind by the failed copy")
+            (src / "pc-bios" / "keymaps" / "en-us").write_text("keymap")
+            # old versions and dead temporary folders go; a copy in use or just used stays
+            old = cache / "qemu-0.0.1-aaaaaaaaaaaa"
+            old.mkdir()
+            (old / qc.DONE).write_text("x")
+            os.utime(old / qc.DONE, (1, 1))
+            fresh = cache / "qemu-0.0.2-bbbbbbbbbbbb"
+            fresh.mkdir()
+            (fresh / qc.DONE).write_text("x")
+            deadtmp = cache / ".qemu-0.0.1-aaaaaaaaaaaa.tmp-999999-abc"
+            deadtmp.mkdir()
+            os.utime(deadtmp, (1, 1))
+            qc._result.clear()
+            qc._verified.clear()
+            e5 = qc.ensure(exe, "9.9.9")
+            ok(e5.exists() and not old.exists() and not deadtmp.exists(),
+               "old copy and dead temporary folder removed")
+            ok(fresh.exists(), "a copy used in the last 10 minutes is kept")
+            if sys.platform.startswith("linux"):
+                busy = cache / "qemu-0.0.3-cccccccccccc"
+                busy.mkdir()
+                (busy / qc.DONE).write_text("x")
+                os.utime(busy / qc.DONE, (1, 1))
+                shutil.copy2("/bin/sleep", busy / "sleeper")
+                p = subprocess.Popen([str(busy / "sleeper"), "30"])
+                try:
+                    time.sleep(0.2)
+                    qc._result.clear()
+                    qc._verified.clear()
+                    qc.ensure(exe, "9.9.9")
+                    ok(busy.exists(), "a copy a process executes from is kept")
+                finally:
+                    p.kill()
+                    p.wait()
+            if sys.platform.startswith("linux"):
+                # a copy that does not start (noexec home, SELinux) -> the bundle is used
+                bad_src = d / "bundle2" / "qemu"
+                bad_src.mkdir(parents=True)
+                (bad_src / "qemu-system-x86_64").write_text("#!/bin/sh\nexit 3\n")
+                os.chmod(bad_src / "qemu-system-x86_64", 0o755)
+                (bad_src / qc.MANIFEST).write_text(qc.build_manifest(bad_src), encoding="utf-8")
+                qc._result.clear()
+                qc._verified.clear()
+                e6 = qc.ensure(bad_src / "qemu-system-x86_64", "9.9.9")
+                ok(e6 == bad_src / "qemu-system-x86_64" and "does not start" in qc.last_note,
+                   f"a copy that does not start -> bundle ({qc.last_note})")
+            # two front-ends at once end with one copy
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            res: list[Path] = []
+            ths = [threading.Thread(target=lambda: res.append(qc.ensure(exe, "9.9.9")))
+                   for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
+            ok(len(res) == 2 and res[0] == res[1] and qc.verify(
+                res[0].parent, qc.parse_manifest(manifest)) is None, "racing ensure() calls")
+            # the manifest parser refuses paths that leave the folder
+            try:
+                qc.parse_manifest("0" * 64 + " 1 0 ../x")
+                ok(False, "manifest path with ..")
+            except ValueError:
+                pass
+            # the rename collision: another process finishes the same copy first -> its copy is
+            # used, ours discarded
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            real_copy = qc._copy_verified
+
+            def racing(src_dir, dst_dir, entries):
+                why = real_copy(src_dir, dst_dir, entries)
+                final = cache / f"qemu-9.9.9-{qc.build_id(manifest)}"
+                shutil.copytree(dst_dir, final)          # "the other process" got there first
+                (final / qc.MANIFEST).write_text(manifest, encoding="utf-8")
+                (final / qc.DONE).write_text("9.9.9" + chr(10))
+                return why
+            qc._copy_verified = racing
+            try:
+                e7 = qc.ensure(exe, "9.9.9")
+            finally:
+                qc._copy_verified = real_copy
+            ok(e7.parent.name.startswith("qemu-9.9.9-") and e7.exists()
+               and qc.verify(e7.parent, qc.parse_manifest(manifest)) is None
+               and "another process" in qc.last_note
+               and not [p for p in cache.iterdir() if p.name.startswith(".")],
+               f"rename collision uses the winner's copy ({qc.last_note})")
+            # block=False answers at once with the bundle while a copy is made in the background
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            qc._failed.clear()
+            first = qc.ensure(exe, "9.9.9", block=False)
+            for _ in range(100):
+                time.sleep(0.05)
+                if str(exe) in qc._result:
+                    break
+            second = qc.ensure(exe, "9.9.9", block=False)
+            ok(first == exe and second != exe and second.exists(),
+               "block=False: the bundle at once, the copy once it is ready")
+            # "used now" is refreshed on the early-return path too
+            done = second.parent / qc.DONE
+            os.utime(done, (1, 1))
+            qc.ensure(exe, "9.9.9")
+            ok(done.stat().st_mtime > 1000, "a later ensure() touches .complete")
+            # a cache folder that is a link is not used
+            if hasattr(os, "symlink") and sys.platform.startswith("linux"):
+                shutil.rmtree(cache)
+                os.makedirs(d / "elsewhere")
+                os.symlink(d / "elsewhere", cache)
+                qc._result.clear()
+                qc._verified.clear()
+                qc._failed.clear()
+                ok(qc.ensure(exe, "9.9.9") == exe and "link" in qc.last_note,
+                   f"a symlinked cache folder is refused ({qc.last_note})")
+                os.unlink(cache)
+        finally:
+            if old_env is None:
+                os.environ.pop("OPENSTACKS_CACHE", None)
+            else:
+                os.environ["OPENSTACKS_CACHE"] = old_env
+            qc._result.clear()
+            qc._verified.clear()
+            qc._failed.clear()
+    _record(PASS if not bad else FAIL, "qemu copy outside the AppImage (atomic, verified, cleaned)",
+            "; ".join(bad) if bad else "copy, reuse, repair, corrupt bundle, cleanup, race")
 
 
 def check_clipboard_helpers() -> None:
@@ -1074,6 +3487,108 @@ def check_hmp_parse() -> None:
     cases.append((echo + "true" + "\r\n(qemu) \r\n(qemu) ", True))   # stacked prompts
     bad = [(o, hmp_value(o)) for o, want in cases if hmp_value(o) != want]
     _record(FAIL if bad else PASS, "hmp qom-get parsing", f"{bad}" if bad else "bool/int/empty ok")
+
+
+def check_shutdown_quit() -> None:
+    """Shutdown (NOTES 10af.1): `quit` must reach the monitor (it used to be sent before the
+    banner's prompt and get lost, so every in-app stop waited for the kill), and a QEMU that
+    ignores it is killed after the wait. A child process plays a telnet monitor that drops
+    anything sent before its prompt and exits on `quit`."""
+    from .qemu_engine import QemuInstance
+    child = r"""
+import socket, sys, time
+srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+print(srv.getsockname()[1], flush=True)
+while True:
+    c, _ = srv.accept()
+    c.sendall(bytes([255, 251, 1, 255, 251, 3]))     # telnet WILL ECHO / SGA first
+    time.sleep(0.3)
+    c.setblocking(False)
+    try:
+        early = c.recv(4096)        # sent before the prompt: dropped (what QEMU did)
+    except OSError:
+        early = b""
+    c.setblocking(True)
+    c.settimeout(2)
+    c.sendall(b"QEMU monitor\r\n(qemu) ")
+    try:
+        data = c.recv(4096)
+    except OSError:
+        data = b""
+    if b"quit" in data and sys.argv[1] == "obey":
+        sys.exit(0)
+    c.close()
+"""
+    eng = QemuEngine()
+    import threading
+    # "busy": another monitor user (the mic poller) holds the per-instance monitor lock for
+    # 1.5 s when the stop starts: quit waits for it instead of failing (NOTES 10af.9)
+    for mode, want_rc0, limit in (("obey", True, 2.0), ("busy", True, 3.5),
+                                  ("ignore", False, 8.0)):
+        p = subprocess.Popen([sys.executable, "-c", child,
+                              "ignore" if mode == "ignore" else "obey"],
+                             stdout=subprocess.PIPE, text=True)
+        holder = None
+        try:
+            port = int(p.stdout.readline())
+            q = QemuInstance("selftest_sd", p, ["qemu", "-monitor",
+                                                f"telnet:127.0.0.1:{port},server,nowait"], eng)
+            if mode == "busy":
+                lk = eng._mon_lock("selftest_sd")
+                lk.acquire()
+                holder = threading.Timer(1.5, lk.release)
+                holder.start()
+            t0 = time.monotonic()
+            ok = q.stop(timeout=2.0)
+            took = time.monotonic() - t0
+            rc = p.wait(timeout=5)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        good = ok and (rc == 0) == want_rc0 and took < limit
+        _record(PASS if good else FAIL, f"shutdown: quit after the prompt ({mode})",
+                f"rc={rc} in {took:.2f}s")
+    adb = Adb(port=64779)
+    adb.path = adb.path or find_adb()
+    if adb.path:
+        t0 = time.monotonic()
+        r = adb.sync_guest(reach=3.0, flush=20.0)
+        took = time.monotonic() - t0
+        _record(PASS if r == "unreachable" and took < 5.0 else FAIL,
+                "shutdown: guest sync on a dead adb endpoint is bounded",
+                f"returned {r} in {took:.2f}s")
+
+
+def check_manager_thumbs() -> None:
+    """Manager thumbnails (NOTES 10af.2) from a raw screencap: RGBA/RGBX/BGRA decoded with
+    the right channel order and scaled into the 256x144 box; an all-dark frame (boot screen)
+    and an unknown pixel format give None, so the previous thumbnail stays."""
+    try:
+        from .manager import thumb_from_raw
+    except ImportError as e:
+        _record(SKIP, "manager thumbnails from raw screencap", f"no Qt: {e}")
+        return
+    w, h = 320, 180
+    red_rgba = bytes([200, 10, 20, 255]) * (w * h)
+    red_bgra = bytes([20, 10, 200, 255]) * (w * h)
+    bad = []
+    for fmt, px in ((1, red_rgba), (2, red_rgba), (5, red_bgra)):
+        img = thumb_from_raw(w, h, fmt, px)
+        if img is None or (img.width(), img.height()) != (256, 144):
+            bad.append(f"fmt {fmt}: {img and (img.width(), img.height())}")
+            continue
+        c = img.pixelColor(10, 10)
+        if abs(c.red() - 200) > 2 or abs(c.blue() - 20) > 2:
+            bad.append(f"fmt {fmt}: colour {c.red()},{c.green()},{c.blue()}")
+    tall = thumb_from_raw(180, 320, 1, red_rgba)
+    if tall is None or tall.height() != 144 or tall.width() > 90:
+        bad.append(f"portrait: {tall and (tall.width(), tall.height())}")
+    if thumb_from_raw(w, h, 1, bytes([3, 3, 3, 255]) * (w * h)) is not None:
+        bad.append("dark frame accepted")
+    if thumb_from_raw(w, h, 4, red_rgba) is not None:
+        bad.append("RGB_565 (4) accepted")
+    _record(FAIL if bad else PASS, "manager thumbnails from raw screencap",
+            "; ".join(bad) if bad else "RGBA/RGBX/BGRA, portrait fit, dark + unknown format refused")
 
 
 def check_serial_path_alignment() -> None:
@@ -1188,6 +3703,7 @@ def main() -> int:
     check_store_roundtrip()
     check_append()
     check_argv_shape()
+    check_irq_slots()
     check_microphone_argv()
     check_microphone_none_backend()
     check_adopted_audio_driver()
@@ -1200,22 +3716,50 @@ def main() -> int:
                 f"{type(e).__name__}: {e}")
     check_camera_c_test()
     check_camera_qtest()
+    check_channel_token()
+    check_chan_auth_qtest()
     check_camera_bridge_offline()
+    check_camera_worker()
     check_shared_folder_argv()
     check_import_dest()
     check_transfer_host_side()
     check_export_hostile_names()
+    check_agent_transfer()
+    check_export_adb_tree()
+    check_export_tar_stream()
+    check_export_tar_bounds()
     check_shfl_host_c_test()
+    check_nofile_qtest()
     check_gamepad_native()
+    check_gamepad_guide()
     check_gamepad_virtual_sdl()
+    check_gamepad_rumble()
+    check_qemucopy()
+    check_update_check()
+    check_cpu_model_option()
+    check_reported_version_option()
+    check_hotfix_refresh()
+    check_home_rotation()
+    check_guestlink_helpers()
+    check_guestlink_commands()
+    check_guestlink_urls()
+    check_guestlink_ratelimit()
+    check_gcal_typed_c_test()
+    check_window_state()
+    check_wheel_gestures()
+    check_camera_rotation()
+    check_vnc_rotation()
     check_hmp_parse()
     check_clipboard_helpers()
     check_clipboard_setting()
     check_serial_path_alignment()
+    check_shutdown_quit()
+    check_manager_thumbs()
     check_adb_presence()
     check_adb_graceful_failures()
     check_adb_timeouts()
     check_tailbuffer()
+    check_backlog_d_fixes()
     fails = [r for r in _RESULTS if r[0] == FAIL]
     print(f"\nsummary: {sum(1 for r in _RESULTS if r[0] == PASS)} passed, "
           f"{sum(1 for r in _RESULTS if r[0] == SKIP)} skipped, "

@@ -71,6 +71,33 @@ class SettingsDialog(QDialog):
         form.addRow(self.ck_download)
         outer.addWidget(box)
 
+        # -- online checks
+        box = QGroupBox("Online checks", self)
+        form = QFormLayout(box)
+        self.ck_refresh = QCheckBox("Keep the app-compatibility data up to date", box)
+        self.ck_refresh.setChecked(g.online_refresh)
+        self.ck_refresh.setToolTip(
+            "About once a day, fetch BlueStacks' current list of games that need its app hotfix "
+            "and the hook library for them. The requests carry no account, device or install "
+            "id (only the BlueStacks build and image name). Off: the list shipped with "
+            "OpenStacks and what was fetched before is used.")
+        form.addRow(self.ck_refresh)
+        self.ck_follow = QCheckBox("Also take new hotfix library versions BlueStacks publishes", box)
+        self.ck_follow.setChecked(g.follow_lib_updates)
+        self.ck_follow.setToolTip(
+            "Off (default): a hotfix library is only used when OpenStacks knows its checksum "
+            "(a new OpenStacks release lists new versions). On: whatever BlueStacks serves is "
+            "installed into your Android images, which then run it inside game processes.")
+        form.addRow(self.ck_follow)
+        self.ck_update = QCheckBox("Check for a new OpenStacks release", box)
+        self.ck_update.setChecked(g.update_check)
+        self.ck_update.setToolTip(
+            "About once a day, ask GitHub's public API for the latest release of OpenStacks "
+            "and show a notice with a link when there is a newer one. Nothing is downloaded "
+            "or installed.")
+        form.addRow(self.ck_update)
+        outer.addWidget(box)
+
         # -- emulator
         box = QGroupBox("Emulator", self)
         form = QFormLayout(box)
@@ -85,7 +112,7 @@ class SettingsDialog(QDialog):
         self.cb_prio.addItem("High", "high")
         self.cb_prio.setCurrentIndex(max(0, self.cb_prio.findData(g.priority)))
         form.addRow("Process priority", self.cb_prio)
-        w, self.ed_qemu = _path_row(box, g.qemu_path, store.global_settings.resolved_qemu_path()
+        w, self.ed_qemu = _path_row(box, g.qemu_path, store.global_settings.resolved_qemu_path(block=False)
                                     if not g.qemu_path else "", False, "QEMU executable")
         form.addRow("QEMU", w)
         w, self.ed_adb = _path_row(box, g.adb_path, store.global_settings.resolved_adb_path()
@@ -117,6 +144,11 @@ class SettingsDialog(QDialog):
         g = self.store.global_settings
         g.theme = self.cb_theme.currentData()
         g.controls_download = self.ck_download.isChecked()
+        g.online_refresh = self.ck_refresh.isChecked()
+        g.update_check = self.ck_update.isChecked()
+        g.follow_lib_updates = self.ck_follow.isChecked()
+        from . import hotfix
+        hotfix.configure(g)                  # takes effect now, not at the next instance start
         g.acceleration = self.cb_accel.currentData()
         g.priority = self.cb_prio.currentData()
         g.qemu_path = self.ed_qemu.text().strip()

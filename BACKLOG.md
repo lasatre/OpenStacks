@@ -7,8 +7,9 @@ brackets). Move an item to NOTES when it lands.
 - **Installer and signing** - the release is a portable ZIP. An installer (Inno Setup / MSI)
   with Start menu shortcuts, per-instance shortcuts (`OpenStacks.exe --launch <name>`) and
   a signed exe would avoid SmartScreen warnings.
-- **Updates** - no update check; a newer release has to be extracted over the old one
-  (`data\` is kept).
+- **Updates** - the manager shows a notice for a newer GitHub release (daily, setting, never
+  downloads) [10aj.3]; applying an update is still by hand (extract over the old folder, `data\` is
+  kept).
 
 ## Game controls
 - **Whole-catalogue mirror of BlueStacks' controls** - per-game download is done
@@ -18,25 +19,33 @@ brackets). Move an item to NOTES when it lands.
   which games are opened.
 
 ## Display / UX
-- **Home screen stays portrait after a portrait app** - Android keeps rotation 1 when the
-  launcher returns, while BlueStacks snaps back to landscape (probably by forcing the
-  orientation over gcal / setGameOrientation; hcal 54 is its reply). The Rotate button works
-  around it [10o].
-- **Mouse wheel and multi-touch on the native display** - the embedded renderer window only
-  forwards left-button drags (one finger) and keys [10m]. BlueStacks maps the wheel to
-  scroll/zoom and has a multi-touch mode.
+- **Multi-touch mode** - the wheel scrolls and Ctrl+wheel zooms on the native display
+  [10ag.4]; BlueStacks' multi-touch tool (right button as a second finger) is not done, the side
+  bar button is a stub. The VNC display has no wheel at all (RFB 3.x has no wheel event; its
+  pointer buttons 4/5 could carry it).
 - **Keymap editor** (game controls overlay, BlueStacks' signature feature) - the button is a
   stub.
-- **Player window sizing** - the window fits the guest's aspect when an instance opens,
-  rotates or its tab is selected. Open: keep the aspect while resizing by hand, and remember
-  the size per instance.
-- **Manager thumbnails are black with the native display** - they come from a readback that
-  the native GPU path skips (`GR_READBACK=0`). Use `adb screencap` or a renderer snapshot.
-- **VNC console is not rotated** - the readback frame is the unrotated panel (display=vnc only).
+- **Player window minimum height** - the tools in the side bar now scroll (only the three Android
+  buttons stay fixed), minimum window 394x360 px at 100% scale instead of 394x702 [10ak.5]. Open:
+  confirm on the laptop (1.45x Xwayland) that the aspect snap now works below ~1560 px wide; the
+  hidden tools have no scroll hint.
+- **Linux (laptop) re-test list for 10ak** - player window y over 3 restarts [10ak.5]; zero-gap
+  doubled keys over X11 injection [10ak.6]; Stop app and the hostile-folder export on Android 11
+  [10ak.2, 10ak.3]. (The VNC display after Rotate [10ak.4] is fixed and verified on the laptop,
+  10al: gfxstream's async readback never delivered the last frame of a burst.)
+- **First-boot panic "Cannot mount system directory" / A13 boot hang after an unclean kill** [10am.4] -
+  the panic string is stage 1's loop mount of the system image inside Root.vhd; a race on `/dev/loop*`
+  (timing, `-cpu host`) is the likeliest candidate, not reproducible. The A13 hang after a kill: the data
+  disk recovers its journal fine and the serial log matches a healthy boot to 3.2 s, then goes silent
+  (userland); no qemu.log of that boot. If either returns, keep `serial.log`, `qemu.log`, the argv and
+  `adb logcat -b all` / `dmesg`; try retrying the loop mount a few times in the patched stage 1.
+- **Laptop re-test list for 10am** - second `--launch` hands over to the running app (no second manager);
+  SIGTERM (`kill <pid>`) ends the app cleanly with instances left running; no stale
+  `/dev/shm/openstacks-cam-*` after killing a QEMU and starting the app; VNC display shutdown without a
+  traceback; the X11 timestamp cast builds (`gr_display_x11.c.inc`); dragging the window during the
+  position correction is left alone.
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].
-- **Slow instance shutdown** - "Shut down" waits for QEMU's graceful stop (around 10 s)
-  before it falls back to killing the process.
 
 ## Rendering
 - **Build our own libshadertranslator** - gfxstream translates guest GLSL ES to desktop GLSL
@@ -67,8 +76,9 @@ brackets). Move an item to NOTES when it lands.
   Linux desktops.
 
 ## Performance
-- **Full host CPU model** - SSE4, AVX/AVX2, FMA, BMI, F16C and MOVBE are exposed on a qemu64
-  base. `-cpu host` (AVX-512 etc.) is untested since the CPUID 0xD fix [10p].
+- **Full host CPU model: more hosts** - `cpu_model=host` (-cpu host, AVX-512 etc.) is a per-instance
+  option and was stable on a Zen 4 / WHPX box with Android 9 and 13 [10aj.4]; Intel hosts, KVM and a long
+  game session are untested.
 - **BAR1 (small-slot windows) is still uncachable** - it sits in the 32-bit PCI hole (MTRR UC),
   and surfaceflinger/systemui traffic goes through it. Moving it above 4 GiB needs the guest's
   bstpgaipc.ko to accept a 64-bit BAR at index 1 [10n].
@@ -76,21 +86,15 @@ brackets). Move an item to NOTES when it lands.
   (`bar2-64=off`), so the HPP big-slot path is slower there [10r].
 - **kvm-clock instead of the VMware TSC leaf** - BlueStacks uses the KVM paravirt clock. The
   VMware-leaf TSC works; kvm-clock would need MSR handling in the WHPX backend [10n].
-- **bstaudio ISR spam** - its ISR logs `Unknown cmd = 0` for every interrupt on its shared
-  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n]. On Android 13 it shares IRQ 10
-  with virtio-net and vboxguest (about 300 lines in 15 s of camera use, from network traffic;
-  bstcamera is on IRQ 11) [10ad].
 
 ## Peripherals
-- **Gamepad: physical controllers** - the passthrough (NOTES 10ac) was only checked with SDL's
-  virtual joystick. Try a real Xbox, DualShock/DualSense and Switch Pro pad (wired and
-  Bluetooth) on Windows and Linux (the Linux build is untested live), including hot-plug and
-  several pads at once.
-- **Gamepad: rumble** - the guest device has no EV_FF, so Android apps cannot rumble. HD-Player
-  vibrates from its controls engine (`bst.enable_gamepad_vibration`); OpenStacks does not.
-  Would need either that (SDL_GameControllerRumble from control events) or an EV_FF device.
-- **Gamepad: Guide button** - the guest device has no BTN_MODE, so Guide/Home/Share are not
-  sent. Could open a host menu instead.
+- **Gamepad: several pads at once** - physical pads work on Windows and Linux, hot-plug
+  included (owner's testing, NOTES 10af). Not reported yet: two or more pads at once, and
+  which models/connections (Bluetooth, DualSense, Switch Pro) were covered.
+- **Gamepad: rumble gaps** - the guest's Vibrator drives the pad (hcall 30, Android 9/11 images,
+  NOTES 10ai.2). Open: a physical pad has not been tried; Android 13 has no Vibrator hook (its apps
+  never rumble) and Android 7 was not checked; the guest device has no EV_FF (kernel module), so
+  apps using the input framework's force feedback cannot rumble; intensity is always full.
 - **Gamepad: a flagged game** - no installed game makes the guest send `nativeGamepad=1`
   (hcall 22); that route was only tested with an injected `N` line. Re-check with Minecraft or
   another config.db title that matches `oems` `nxt`.
@@ -98,87 +102,79 @@ brackets). Move an item to NOTES when it lands.
   exercised through a QEMU restart.
 
 ## Guest integration
-- **Unanswered host calls** - methods 3, 5, 6, 8, 10, 62 and others are rejected
-  (24, 7, 22, 44 and 68 are answered). They all share one reply window, so a call that reads its answer
-  from a different offset than the reject path writes sees stale bytes; that's how
-  IsAppLaunchAllowed and Android 13's su broke. Audit each hcall*Rpc reply format in
-  libhostcall_jni and answer them explicitly [10o, 10t].
-- **gcal host->guest calls** - the channel is parked, so nothing sends BlueStacks host
-  commands (open URL, install from host, etc.) [10n].
+- **Notification text in the QEMU log** - hcall 44 notifications reach the player through
+  `logs/<name>.qemu.log` (`[bstvmsg] notification {json}`), so notification titles and texts sit in
+  that log. A private channel (the controls line) would keep them out of it [10ah.1].
+- **Host calls 9 and 10 are not forwarded** - every hcall is answered (10ah.2), but text-edit
+  mode (9: HD-Player pauses its key mapping while the guest types) and the top activity (10) go
+  nowhere; both are one `H` line away (`bst_hcall_forwarded`) once something consumes them.
+- **More host -> guest commands** - `gm` (10ah.3) can send any gcall; unused so far: uninstall
+  (0x3f1), clear data (0x3fa), volume (0x3ff), airplane mode, and on Android 13 the input commands
+  (0x415..0x418: tap, swipe, key, text, with hcall 62 replies) for scripted tests. Install ignores
+  `.xapk`/`.apks` (adb installs splits); there is no UI for uninstall or clear data.
 - **Shared folder gaps** - the share works (one folder at `/mnt/windows/BstSharedFolder`,
-  Import/Export through it, NOTES 10ab). Open: host links (junctions, symlinks) are listed but
-  never followed, so `ls` shows "Protocol error" for them; following links whose target stays
-  inside the share (Windows: final-path check on the link itself; Linux: `openat2`
-  RESOLVE_BENEATH) and a share-relative READLINK would fix it. chmod is ignored. A read-only
-  share is still mounted "rw" by mountsf (writes fail per call with EROFS); answering the first
-  rw mount attempt with an error would make mountsf retry ro. One share only (BlueStacks also
-  offers Documents/Pictures read-only). Removing a drive while it is mounted and Android 11 are
-  untested. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
+  Import/Export through it, NOTES 10ab); links inside the share are followed by the guest
+  and a read-only share mounts `ro` [10ai.1]. Open: links that lead outside the share, dangling links
+  and (on a Linux host) absolute links are refused on purpose, all with one status so the guest
+  learns nothing about the outside (`ls` shows "Protocol error", 10ai.5). chmod is ignored.
+  One share only (BlueStacks also offers Documents/Pictures read-only). Removing a USB drive
+  while it is shared works (the mount goes away cleanly, NOTES 10af); a share on Android 11 has
+  not been reported on. The share itself is not indexed by MediaStore (`.nomedia`), only imports
+  are.
 - **Shared folder: asynchronous HGCM (phase 2)** - calls complete in the port write on the
   issuing vCPU (without the BQL, NOTES 10ab). A host operation that hangs (dead network share,
   stuck USB device) blocks that vCPU, and anything that pauses all vCPUs (reset, `stop`,
   `quit`) waits for it. VINF_HGCM_ASYNC_EXECUTE + a worker + the HGCM event/IRQ would fix it
   (spec section 3.6).
-- **Shared folder: untested corners** - the Linux host layer holds one fd per open guest
-  handle (up to 1536) plus the process's other fds: a low `ulimit -n` (1024 is common) makes
-  opens fail with EMFILE before our cap; raise the soft limit at QEMU start or lower the cap
-  on Linux. OneDrive/cloud placeholder files are opened with `FILE_OPEN_REPARSE_POINT`
+- **Shared folder: untested corners** - OneDrive/cloud placeholder files are opened with `FILE_OPEN_REPARSE_POINT`
   (they are not name surrogates, so they count as files); whether that opens the placeholder
   instead of hydrating it is untested.
-- **Export over adb: child names unchecked** - for an exported guest *folder*, only the share
-  route checks the names inside it (the device refuses them); the adb fallback relies on
-  `adb pull`'s own handling, untested against hostile names (a child named `..\x` on a Windows
-  host). Pull into a temp folder and validate every entry, or walk the folder over adb.
-- **Import via the guest's own agent** - BlueStacks' gcall 0x3f5/0x3f6 need Media Manager,
-  which our images lack; Android 13's BstCommandProcessor has gcall 0x419/0x41a (JSON, copies
-  files as system without adb) but needs string gcalls in bst_vmsg (spec section 5.3).
+- **Agent import: no media scan, one item per call** - Android 13's agent copies (10ah.4) but
+  neither scans nor picks free names, so the front-end still makes two small adb calls per item
+  (name, scan) and one gcall per item; BlueStacks' own 0x3f5/0x3f6 need Media Manager, which our
+  images lack. Other images use the share + adb `cp`.
 - **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
-  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix); open: no rotation for
-  portrait instances (HD-Player's crop-rotate path, `*_camera_orient` stay 0; confirmed with
-  GrapheneOS Camera: the picture is 90 degrees off in portrait; needs the display rotation in
-  CameraBridge and the right direction per facing, since QEMU mirrors the back camera after
-  the front-end's transform);
-  frame scaling runs on the GUI thread (about 4 ms per 720p frame), move it to a worker if
-  several instances stream at once.
-- **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
-  a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
-  a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's
-  processes) still unmounts under a running QEMU, which then dies with SIGBUS. Covering that
-  needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
-  e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
-- **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: Linux `pa` path untested, no host input device choice / input volume.
-- **Shared clipboard gaps** - text works both ways on the native display (NOTES 10ae). Open:
-  the VNC display mode has no clipboard (the bridge rides the controls channel, which only the
-  native display opens; vnc.py already parses ServerCutText); Linux is built but not
-  live-tested (Wayland's `ownsClipboard()` is unreliable, the text comparison covers it); no
-  images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
+  10ad; Linux live-tested on Fedora 45 after the GLX-abort fix), upright in portrait too
+  (10ag.2). Open: rotations 2/3 and camera apps other than AOSP Camera were not checked.
+- **AppImage: untested on the real desktop** - QEMU now runs from a verified copy in
+  `~/.cache/OpenStacks` [10ai.4], so a dying runtime no longer takes it down (WSL: a killed FUSE
+  mount killed a mount-based QEMU and not the copy). Not tried on Fedora / with SELinux or a
+  `noexec` home (the start check falls back to the mount); copies of old versions are only
+  removed by the next run of a newer one.
+- **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: no host input device choice / input volume (Linux `pa`/PipeWire capture confirmed, NOTES 10af).
+- **Shared clipboard gaps** - text works both ways on the native and the VNC display (NOTES 10ae,
+  10ag.6). Open: no images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook
   (BlueStacks too); the output queue's short-write path and the 8 KiB line drop were only
   reviewed, not stress-tested with a slow reader.
-- **Controls socket has no authentication** - the game-controls / clipboard channel
-  (127.0.0.1, monitor port + 2000) accepts any local process, which can inject input or push
-  clipboard text into the guest (and read the guest's copies). Pre-existing; a per-launch
-  token in the chardev handshake would fix it [10ae].
-- **Large hcalls crash system_server** - `getHostBoundBuffer` calls `xdbgBreak()` in the guest
+- **Local adb is open to every local process** - the adb port (127.0.0.1, hostfwd to the
+  guest's adbd) takes any client, with root through `su` on Magisk images; the controls and
+  camera channels now need a per-launch token (NOTES 10af.4), adb does not. adbd's own RSA
+  auth (`ro.adb.secure`, a host key the front-end owns) would close it, if the images'
+  adbd honours it.
+- **Large hcalls crash system_server** (analysis done, not implemented: a 32 MiB BAR1 with 2 MiB
+  in-windows would work with every image's driver, nothing in the guest hardcodes the window, and it
+  is QEMU-only; but BlueStacks' own window is 16 KiB and no guest sender can exceed today's 256 KiB,
+  so the value is low. Do it together with another bst_vmsg change; keep 8 MiB on Nougat32.) -
+  `getHostBoundBuffer` calls `xdbgBreak()` in the guest
   for a request above the in window (`VMSG_IN_SIZE` 0x40000, 262131 bytes of payload). Pre-existing
   and independent of the clipboard (its hook is capped at 16351 UTF-16 units, 49053 bytes, by
   the guest's own native code). Fix would be a larger window (BAR1 32 MiB: 8 slots x (2 MiB +
   256 KiB + 4 KiB)), after checking the BAR fits and the guest's `remap_pfn_range` copes [10ae].
 - **Google sign-in seeding** - updating Chrome, Play Store or GMS over adb needs a Google
   account (a BlueStacks rule) [10h].
-- **bst.version 5.22+ rules** - .config.db has per-app tweaks gated on prodversion_gte 5.22,
-  and we report 5.21.550 [10i].
+- **bst.version 5.22+ rules** - the per-instance "Reported version" option reports 5.22.296.1002 so
+  the newer per-app rules apply; the default stays 5.21.550 because those rules switch on Vulkan
+  for ~19 packages that this emulator cannot serve [10aj.5]. Open: how a 5.21 image behaves under a
+  5.22 version, a game verified under the 5.22 rules, and a Vulkan-aware way to apply only the
+  hotfix / GL rules.
 - **Magisk extras** - Zygisk is off and modules are untested. Magisk's db read fails early in
   boot, which the per-boot adb-shell grant works around [10t].
-- **Hotfix rule-db / lib upkeep** - the HPP app patching itself is done (NOTES 10x,
-  spec docs/re/hotfix_hpp_spec.md): `patches/all/30_hpp_hotfix.py` fetches the per-image
-  libhpp64.so and ships the 225 `hotfix` rules extracted from BlueStacks' .config.db.
-  Left open: the stock rule DB's own refresh source - com.bluestacks.home's
-  `ConfigDbManagerService` (`configDbUrl`, `subscribeConfigDb`, base path
-  `/public/appsettings/profiles/`) re-downloads /data/downloads/.config.db with fresh
-  per-package rules (the image's factory config.db is older: 59 hotfix packages, missing
-  e.g. Standoff 2). Our copy is a static snapshot committed as data, so newly listed
-  games need a re-extraction (or pinning that URL). Same for the lib: a newer served
-  so_version is only picked up on `--repatch` (BlueStacks checks hourly).
+- **Hotfix data: untested corners** - the rules and the lib are refreshed from BlueStacks daily
+  and on `--repatch`, the lib only when its hash is on `patches/assets/hpp_known_libs.json`
+  [10aj.2, 10aj.6]. Open: images from 5.22.296 (new Tiramisu64) ship libhpp v2.0.229, which no HPP game has
+  exercised; the known-lib list needs a line (and an OpenStacks release) per new BlueStacks lib, there is no
+  UI to force a refresh (`tools/hotfix_refresh.py --update`); rules gated on `prodversion_gte` 5.22+ stay
+  off while we report 5.21.550 [10aj.5].
 - **houdini crashes loading a Minecraft world from an ARM-only APK** (#26) - a modded APK
   with only `lib/arm64-v8a` runs all of Minecraft through houdini (the official APK has
   x86_64 and runs natively). Loading a world, houdini dereferences a bad guest pointer
@@ -193,10 +189,13 @@ brackets). Move an item to NOTES when it lands.
 ## Images
 - **Android 7 beyond boot** - has not been tested much
 - **Newer BlueStacks builds** - each client build has its own download key (the only 32-hex
-  string in its HD-MultiInstanceManager.exe), so add the version and key to
-  `images.CLIENT_BUILDS`. Known builds: 5.21.550, and 5.22.290 (adds Tiramisu64). Their
-  renderer DLL may differ from the installed one, so newer image re-releases are opt-in
-  (`--build`) [10q].
+  string in its HD-MultiInstanceManager.exe, also the guid in its installer URL), so add the
+  version and key to `images.CLIENT_BUILDS`. Known builds: 5.21.550 (default), 5.22.290 (adds
+  Tiramisu64) and 5.22.296.1002 (current in Dec 2026, all five images, tested on Pie64 and
+  Tiramisu64). Images the default build has stay on it; newer re-releases of those are opt-in (`--build`) because the renderer DLL
+  differs from the installed one, while Tiramisu64 (only in 5.22 builds) comes from the newest, 296 [10aj.1]. Open: the new images with `renderer=bluestacks`, Rvc64/Nougat
+  of 296 not booted, and nothing watches for newer builds (find them through the
+  `getdownloadnow` redirect).
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one
   installed. Lawnchair 15 on Pie64 needs a build that fixes Android 9. System apps (e.g.
   com.bluestacks.settings) would need a Root.vhd-level patch path [10r].

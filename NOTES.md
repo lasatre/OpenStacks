@@ -3665,3 +3665,26 @@ no `xsave` line in that instance's QEMU log over the boot, both games and a norm
 - Free Fire India retested on the fixed Android13 (`a13_ffi_retest.png`, `a13_ffi_retest_logcat.txt`): it still dies with
   `SIGSEGV 0xdead1007` in `UnityMain` (pid 3627) and the launcher comes back, so the missing patch lib was not the cause; the table says
   broken on 13 and no longer ties it to the lib.
+
+## 10ao.9 Re-review fixes: repair order, creation stamp, small items
+
+- **Repair cascade (M-a).** `repair_ports` built its free-port pool from the instances already handled only, so a port picked for an
+  older instance could be one a newer, healthy instance already used (A: VNC 70000 -> 5901, then B: 5901 -> 5902), and with B running A
+  could be given B's port. The pool is now every other instance's current ports plus what is already accepted, and running
+  instances are accepted first (stopped ones give way to them, whatever their age), then the rest oldest first. Reviewer's PoC
+  (`cascade2.py`): A gets 5902, B untouched, with B stopped or running (`cascade2_after.txt`). It is a selftest case now, with the
+  running-newer-keeps case. (So in `overlap_edit_check.txt` the instance marked running keeps 5555 and the stopped original moves.)
+- **Creation stamp (M-b).** `st_ctime` changes on Linux when the folder's contents change and folder-less instances sorted last. The
+  conf now has `created` (epoch seconds), set at create and clone. Instances without one get it in `repair_ports`: the folder's
+  birth time when the OS has it for all of them (Windows), otherwise the order of their ADB ports (stamps 1, 2, ..., older than anything
+  made later); it is saved with the repair.
+- **Repair notice (L-b).** Besides the status bar: each changed instance's activity log gets the line, and a non-modal dialog lists
+  what moved (a changed ADB port breaks `adb connect` lines). If the conf cannot be saved the in-memory ports and stamps are put back
+  and the message says nothing was changed.
+- **L-a** `changed_port_problems` reports each own-port clash once (sorted pair, set). **L-d** delete is also refused when another
+  instance's shared folder lies inside the folder, and a relative `data_disk` is resolved against the instances dir and the assets
+  dir. **L-e** `_on_hotkey` and its queued call check the pane is still a tab. **L-f** Draw Car row: Android 9 and 11 both "the app's own
+  Kotlin error, comes back showing nothing".
+- **L-c** a reset-level register write (`level >= WHPX_LEVEL_RESET_STATE`) clears `bst_xsave_unread` (hunk `bst-patch: xsave reset`),
+  verified on a fresh tree with the ucrt64 Python (all four whpx hunks, idempotent; `fresh_tree_apply_review2.txt`) and built.
+  **L-g** the Kconfig/meson appends and the top `meson.build` write keep LF (`newline="\n"`); the fresh tree's files are plain LF.

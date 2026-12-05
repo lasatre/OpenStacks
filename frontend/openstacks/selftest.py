@@ -3359,8 +3359,10 @@ def check_port_validation() -> None:
         for n in ("Clone1", "Clone2"):
             (Path(st4.global_settings.instances_dir) / n).mkdir()
         before = dict(o.port_map())
+        o.created = 1000.0
         c1 = replace(o, name="Clone1")
         c2 = replace(o, name="Clone2", vnc_port=70000, monitor_port=100)
+        c1.created, c2.created = 2000.0, 3000.0
         st4._instances["Clone1"], st4._instances["Clone2"] = c1, c2
         for n in ("Clone1", "Clone2"):
             cur = st4.get_instance(n)
@@ -3381,8 +3383,66 @@ def check_port_validation() -> None:
         st5.check_host_ports = False
         a5 = st5.create("A5")
         st5._instances["B5"] = replace(a5, name="B5")
-        ok(st5.repair_ports(lambda n: n == "B5") == [] and st5.get_instance("B5").adb_port == a5.adb_port,
-           "repair leaves a running instance alone")
+        a5_adb = a5.adb_port
+        msgs5 = st5.repair_ports(lambda n: n == "B5")
+        ok(len(msgs5) == 1 and msgs5[0].startswith("A5") and st5.get_instance("B5").adb_port == a5_adb
+           and st5.get_instance("A5").adb_port != a5_adb, f"repair leaves a running instance alone: {msgs5}")
+        # the review's cascade PoC: A (older, VNC out of range) must not take B's port, B must not change,
+        # and with B running A must not take B's ports either
+        for running in (set(), {"B"}):
+            sc = Store(Path(tempfile.mkdtemp()) / "s.conf")
+            sc.check_host_ports = False
+            sc.global_settings.instances_dir = tempfile.mkdtemp()
+            ra = sc.create("A")
+            time.sleep(0.02)
+            rb = sc.create("B")
+            sc._instances["A"] = replace(ra, vnc_port=70000)
+            sc._instances["B"] = replace(rb, vnc_port=5901, adb_port=5565, monitor_port=4456)
+            bports = dict(sc._instances["B"].port_map())
+            sc.repair_ports(lambda n: n in running)
+            allc = [p for i in sc._instances.values() for p in i.port_map().values()]
+            ok(sc.get_instance("B").port_map() == bports, f"cascade {running}: B untouched")
+            ok(len(allc) == len(set(allc)) and not sc.get_instance("A").validate(),
+               f"cascade {running}: A valid and distinct {sc.get_instance('A').port_map()}")
+        # stopped instances give way to running ones whatever their age
+        sr = Store(Path(tempfile.mkdtemp()) / "r.conf")
+        sr.check_host_ports = False
+        old_ = sr.create("Old")
+        time.sleep(0.02)
+        new_ = sr.create("New")
+        sr._instances["New"] = replace(new_, adb_port=old_.adb_port, vnc_port=old_.vnc_port, monitor_port=old_.monitor_port)
+        old_adb = old_.adb_port
+        sr.repair_ports(lambda n: n == "New")
+        ok(sr.get_instance("New").adb_port == old_adb and sr.get_instance("Old").adb_port != old_adb,
+           "a running newer instance keeps its ports, the stopped older one moves")
+        # creation stamps: new ones get one; legacy ones are backfilled by ADB port order and persisted
+        ok(old_.created > 1e9 and new_.created >= old_.created, "created stamp at create")
+        cl = sr.clone("Old", "OldClone")
+        ok(cl.created >= new_.created, "created stamp at clone")
+        sg = Store(Path(tempfile.mkdtemp()) / "g.conf")
+        sg.check_host_ports = False
+        sg.global_settings.instances_dir = tempfile.mkdtemp()
+        g1 = sg.create("G1")
+        g2 = sg.create("G2")
+        g1.created = g2.created = 0.0
+        g2.adb_port, g1.adb_port = 5556, 5600
+        sg.repair_ports(lambda n: False)
+        ok(0 < sg.get_instance("G2").created < sg.get_instance("G1").created < 1000, "legacy stamps follow ADB port order")
+        sg2 = Store(sg.path)
+        ok(sg2.get_instance("G1").created == sg.get_instance("G1").created, "created round-trips in the conf")
+        # a conf that cannot be saved: nothing stays changed in memory
+        sf = Store(Path(tempfile.mkdtemp()) / "f.conf")
+        sf.check_host_ports = False
+        fa = sf.create("FA")
+        sf._instances["FB"] = replace(fa, name="FB")
+        before2 = dict(sf._instances["FB"].port_map())
+        sf.save = lambda: (_ for _ in ()).throw(OSError("disk full"))
+        msg2 = sf.repair_ports(lambda n: False)
+        ok(sf._instances["FB"].port_map() == before2 and msg2 and "could not save" in msg2[0], f"failed save reverted: {msg2}")
+        # messages are not repeated
+        pm = replace(fa, vnc_port=fa.adb_port)
+        pr = st.changed_port_problems(fa, pm)
+        ok(len(pr) == len(set(pr)), f"no duplicate messages {pr}")
         # the dialog: its own process (a QApplication does not belong in the headless run)
         import subprocess
         pr = subprocess.run([sys.executable, "-m", "openstacks.selftest", "--port-dialog"],
@@ -3484,6 +3544,23 @@ def check_delete_instance_data() -> None:
         except ValueError:
             pass
         ok((inst_dir / "Host").exists(), "foreign data disk inside: folder kept")
+        st.create("Host2")
+        st.create("Guest2", data_disk="Host2/Data.vhdx")                 # relative: resolved against the instances dir
+        (inst_dir / "Host2").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host2", delete_data=True)
+            bad.append("folder holding another instance's relative data disk deleted")
+        except ValueError:
+            pass
+        st.create("Host3")
+        st.create("Guest3", shared_folder=str(inst_dir / "Host3" / "share"))
+        (inst_dir / "Host3").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host3", delete_data=True)
+            bad.append("folder holding another instance's shared folder deleted")
+        except ValueError:
+            pass
+        ok((inst_dir / "Host2").exists() and (inst_dir / "Host3").exists(), "relative data disk / shared folder inside: kept")
         st.create("Empty")
         (inst_dir / "Empty").mkdir(parents=True, exist_ok=True)
         ok(st.instance_dir("Empty") is not None and st.delete("Empty", delete_data=True) == 0

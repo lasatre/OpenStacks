@@ -42,7 +42,7 @@ pick the version in New instance).
 | **Car** (`io.heseri.car`) | Untested | Works | Works | Works |
 | **Dinosaur Evolution** (`com.dino.runnergames.adventure.evolution`) | Untested | Works | Untested | Untested |
 | **Hide Ball** (modded APK, `com.hide.ball.mod`) | Untested | Untested | Untested | Starts: only its notification permission prompt was seen, nothing beyond it was checked |
-| **Draw Car** (`com.higame.draw.car`) | Untested | Broken: crashes with an error inside the app itself (a Kotlin library assertion), not an emulator fault | Broken: no menu; the log shows the same app error. The process stayed up showing nothing (0 frames) | Untested |
+| **Draw Car** (`com.higame.draw.car`) | Untested | Broken: crashes with the app's own Kotlin error, then comes back showing nothing | Broken: the same app error, comes back showing nothing | Untested |
 
 ## Rules of thumb
 

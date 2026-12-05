@@ -42,6 +42,7 @@ import configparser
 import os
 import re
 import secrets
+import time
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -185,6 +186,7 @@ class Instance:
     bst_version: str = ""              # bst.version the guest sees: "" = the installed/default 5.21.550.1031 (10aj.5)
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)
     is_default: bool = False
+    created: float = 0.0               # when the instance was made (epoch s; 0 = unknown, set by repair_ports); the oldest keeps its ports (10ao.9)
 
     # -- helpers ------------------------------------------------------------
     def port_map(self) -> dict[str, int]:
@@ -385,6 +387,11 @@ class Store:
                         val = int(val)
                     except ValueError:
                         continue
+                elif f.type == "float":
+                    try:
+                        val = float(val)
+                    except ValueError:
+                        continue
                 setattr(it, f.name, val)
             if it.renderer not in paths.RENDERERS:   # e.g. a Windows config on Linux
                 it.renderer = "gfxstream"
@@ -477,6 +484,7 @@ class Store:
             adb_port=adb_port, vnc_port=vnc_port, monitor_port=monitor_port,
             devices=devices if devices else ",".join(KNOWN_DEVICES),
             android_id=android_id if android_id else secrets.token_hex(8),
+            created=time.time(),
         )
         for k, v in extra.items():
             if hasattr(it, k):
@@ -501,6 +509,7 @@ class Store:
         dst.monitor_port = self._free_monitor(4446, taken)
         dst.android_id = secrets.token_hex(8)
         dst.serial_number = secrets.token_hex(6)
+        dst.created = time.time()
         if copy_data_disk:
             from .qemu_engine import resolve_data_disk
             src_data = resolve_data_disk(src, self.global_settings, create=False)
@@ -547,18 +556,29 @@ class Store:
         d = self.instance_dir(name)
         if d is None:
             return 0
+        here = os.path.normcase(os.path.realpath(d)) + os.sep
+        instroot = self.global_settings.resolved_instances_dir()
+        assets = self.global_settings.resolved_assets_dir
+
+        def inside(path: str) -> bool:
+            try:
+                return os.path.normcase(os.path.realpath(path)).startswith(here)
+            except (OSError, ValueError):
+                return False
         for other, oi in self._instances.items():
-            if other != name and other.lower() == name.lower():
+            if other == name:
+                continue
+            if other.lower() == name.lower():
                 raise ValueError(f"{other!r} differs from {name!r} only by case, so on this computer "
                                  "they share one folder; not deleting it")
-            if other != name and oi.data_disk:
-                try:
-                    inside = os.path.normcase(os.path.realpath(oi.data_disk)).startswith(
-                        os.path.normcase(os.path.realpath(d)) + os.sep)
-                except OSError:
-                    inside = False
-                if inside:
-                    raise ValueError(f"the data disk of {other!r} is inside this folder; not deleting it")
+            cands = []
+            if oi.data_disk:
+                cands = [oi.data_disk] if os.path.isabs(oi.data_disk) else [
+                    os.path.join(instroot, oi.data_disk), os.path.join(assets(oi.image), oi.data_disk)]
+            if any(inside(c) for c in cands):
+                raise ValueError(f"the data disk of {other!r} is inside this folder; not deleting it")
+            if oi.shared_folder and inside(oi.shared_folder):
+                raise ValueError(f"the shared folder of {other!r} is inside this folder; not deleting it")
         size = _tree_size(d)
         _remove_tree(d)
         return size
@@ -630,33 +650,63 @@ class Store:
                                                    or k.startswith("camera") for k in changed))]
         out = list(rng)
         taken = self._taken_ports(ignore=new.name)
-        for what in changed:
+        seen: set[str] = set()
+
+        def add(msg: str) -> None:
+            if msg not in seen:
+                seen.add(msg)
+                out.append(msg)
+        for what in sorted(changed):
             p = nm[what]
             if p in taken:
-                out.append(f"{what} port {p} is already used by {taken[p]}")
+                add(f"{what} port {p} is already used by {taken[p]}")
             for other, q in nm.items():
-                if other != what and q == p and what < other:      # each pair once
-                    out.append(f"{what} port {p} is the same as the {other} port")
+                if other != what and q == p:
+                    x, y = sorted((what, other))
+                    add(f"{x} port {p} is the same as the {y} port")
         return out
+
+    def _backfill_created(self) -> bool:
+        """Give instances that predate the `created` stamp one (NOTES 10ao.9): the folder's birth
+        time where the OS has it (Windows), else the order of their ADB ports (lower = older).
+        Legacy stamps are small numbers, so they sort before anything made from now on."""
+        missing = [n for n, i in self._instances.items() if not i.created]
+        if not missing:
+            return False
+        root = Path(self.global_settings.resolved_instances_dir())
+        births: dict[str, float] = {}
+        for n in missing:
+            try:
+                births[n] = float(os.stat(root / n).st_birthtime)
+            except (OSError, AttributeError):
+                pass
+        if len(births) == len(missing):
+            for n in missing:
+                self._instances[n].created = births[n]
+        else:
+            for rank, n in enumerate(sorted(missing, key=lambda n: (self._instances[n].adb_port, n))):
+                self._instances[n].created = 1.0 + rank
+        return True
 
     def repair_ports(self, running=None) -> list[str]:
         """One-time repair on start-up for instances whose ports clash with another instance's (a
         0.5.0 clone got the defaults) or are out of range, ports the edit dialog cannot change.
-        Instances are taken oldest folder first (then by name); a later one gives way. The ADB port is kept when it is
-        not the one in conflict. An instance that is running is left alone (QEMU holds its ports).
-        Returns messages for the status bar; saves the conf when something changed. NOTES 10ao.8."""
+        Running instances keep theirs (QEMU holds them) and are handled first, so a stopped one
+        gives way to them; then the rest, oldest first (`created`, then name): a later one gives
+        way. New ports avoid every other instance's current ports, handled or not. The ADB port is
+        kept when it is not the one in conflict. Returns messages ("<name>: ...") for the player;
+        saves the conf, and puts everything back if that fails. NOTES 10ao.8.2, 10ao.9."""
         if running is None:
             from .qemu_engine import ENGINE
             running = ENGINE.is_running
+        run = {n for n in self._instances if running(n)}
+        stamped = self._backfill_created()
+        saved = {n: (i.adb_port, i.vnc_port, i.monitor_port, i.created) for n, i in self._instances.items()}
+        order = sorted(self._instances,
+                       key=lambda n: (n not in run, self._instances[n].created or float("inf"), n))
         taken: dict[int, str] = {}
         msgs: list[str] = []
-        def born(n: str) -> float:
-            """When the instance's folder was made: the oldest keeps its ports (a clone is newer)."""
-            try:
-                return os.stat(Path(self.global_settings.resolved_instances_dir()) / n).st_ctime
-            except OSError:
-                return float("inf")
-        for name in sorted(self._instances, key=lambda n: (born(n), n)):
+        for name in order:
             i = self._instances[name]
             mine: dict[int, str] = {}
 
@@ -670,13 +720,14 @@ class Store:
             ok_mon = (PORT_MIN <= m <= PORT_MAX - 3000 and not clash(derived)
                       and len(set(derived + ((i.adb_port,) if ok_adb else ()) +
                                   ((i.vnc_port,) if ok_vnc else ()))) == 3 + (1 if ok_adb else 0) + (1 if ok_vnc else 0))
-            if (ok_adb and ok_vnc and ok_mon) or running(name):
+            if (ok_adb and ok_vnc and ok_mon) or name in run:
                 for p in (i.adb_port, i.vnc_port, *derived):
                     taken[p] = name
                 continue
             old = dict(i.port_map())
-            pool = dict(taken)
-            for p in ((i.adb_port,) if ok_adb else ()) + ((i.vnc_port,) if ok_vnc else ()) + (derived if ok_mon else ()):
+            pool = {**self._taken_ports(ignore=name), **taken}
+            for p in (((i.adb_port,) if ok_adb else ()) + ((i.vnc_port,) if ok_vnc else ())
+                      + (derived if ok_mon else ())):
                 pool[p] = name
             if not ok_adb:
                 i.adb_port = self._free_port(5555, pool)
@@ -692,8 +743,14 @@ class Store:
             msgs.append(f"{name}: ports changed to avoid a clash (" +
                         ", ".join(f"{k.split(' ')[0]} {old[k]} -> {now[k]}" for k in ("ADB", "VNC", "monitor")
                                   if old[k] != now[k]) + ")")
-        if msgs:
-            self.save()
+        if msgs or stamped:
+            try:
+                self.save()
+            except OSError as e:
+                for n, (a, v, mo, c) in saved.items():       # not saved: do not run on ports nobody knows about
+                    i = self._instances[n]
+                    i.adb_port, i.vnc_port, i.monitor_port, i.created = a, v, mo, c
+                return [f"could not save the port changes ({e}); nothing was changed"] if msgs else []
         return msgs
 
     def _host_busy(self, port: int) -> bool:

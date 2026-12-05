@@ -426,7 +426,7 @@ class ManagerWindow(QMainWindow):
         except (ValueError, OSError):
             fixed = []
         if fixed:
-            QTimer.singleShot(0, lambda: self.statusBar().showMessage("; ".join(fixed), 20000))
+            self._announce_port_repair(fixed)
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 
@@ -621,6 +621,25 @@ class ManagerWindow(QMainWindow):
     def _selected_name(self) -> Optional[str]:
         item = self.list.currentItem()
         return item.data(Qt.UserRole) if item else None
+
+    def _announce_port_repair(self, msgs: list[str]) -> None:
+        """Status bar, each instance's activity log, and one dialog (not modal) listing what moved:
+        a changed ADB port breaks `adb connect` lines and scripts (NOTES 10ao.9)."""
+        from . import activity
+        for m in msgs:
+            name, _, text = m.partition(": ")
+            if name in self.store._instances:
+                activity.append(name, text)
+        QTimer.singleShot(0, lambda: self.statusBar().showMessage("; ".join(msgs), 20000))
+
+        def show() -> None:
+            box = QMessageBox(QMessageBox.Information, "Ports changed", "Some instances shared ports "
+                              "with another instance and were given new ones:", QMessageBox.Ok, self)
+            box.setInformativeText("\n".join(msgs) + "\n\nIf you connect to an instance with adb or "
+                                   "another tool, use its new ADB port (shown in the list).")
+            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.show()
+        QTimer.singleShot(300, show)
 
     def _is_running(self, name: str) -> bool:
         return qemu_engine.is_running(name)

@@ -114,7 +114,7 @@ def main() -> int:
     with open(kconfig_path, "r", encoding="utf-8") as f:
         kconfig = f.read()
     if "config VMMDEV" not in kconfig:
-        with open(kconfig_path, "r+", encoding="utf-8") as f:
+        with open(kconfig_path, "r+", encoding="utf-8", newline="\n") as f:
             kconfig = f.read()
             if "config BST_VMSG" not in kconfig:
                 f.write(KCONFIG_BLOCK)
@@ -129,7 +129,7 @@ def main() -> int:
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "CONFIG_VMMDEV" not in meson:
-        with open(meson_path, "r+", encoding="utf-8") as f:
+        with open(meson_path, "r+", encoding="utf-8", newline="\n") as f:
             meson = f.read()
             if "CONFIG_BST_VMSG" not in meson:
                 f.write(MESON_BLOCK)
@@ -145,7 +145,7 @@ def main() -> int:
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "gr_render.c" not in meson:
-        with open(meson_path, "a", encoding="utf-8") as f:
+        with open(meson_path, "a", encoding="utf-8", newline="\n") as f:
             f.write("system_ss.add(when: 'CONFIG_BST_PGAIPC', "
                     "if_true: files('gr_render.c'))\n")
         print("patched hw/misc/meson.build (gr_render.c line)")
@@ -157,13 +157,13 @@ def main() -> int:
     with open(kconfig_path, "r", encoding="utf-8") as f:
         kconfig = f.read()
     if "config BST_CAMERA" not in kconfig:
-        with open(kconfig_path, "a", encoding="utf-8") as f:
+        with open(kconfig_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(BST_CAMERA_KCONFIG)
         print("patched hw/misc/Kconfig (BST_CAMERA block)")
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "bst_camera.c" not in meson:
-        with open(meson_path, "a", encoding="utf-8") as f:
+        with open(meson_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(BST_CAMERA_MESON)
         print("patched hw/misc/meson.build (bst_camera.c line)")
     else:
@@ -179,7 +179,7 @@ def main() -> int:
     if ("# " + hook) not in topm and hook in topm:
         topm = topm.replace(
             hook, "# [bst-patch] needs Developer Mode on Windows; disabled\n# " + hook, 1)
-        with open(top, "w", encoding="utf-8") as f:
+        with open(top, "w", encoding="utf-8", newline="\n") as f:
             f.write(topm)
         print("patched meson.build (symlink-install-tree postconf disabled)")
     else:
@@ -306,6 +306,22 @@ def main() -> int:
         else:
             fail("whpx-all.c xsave write-back hunk not found: " +
                  str([a[:30] for a, _ in pairs if src.count(a) != 1]))
+
+    # A reset-level register write (machine reset, vCPU reset) makes QEMU's state the truth
+    # again: forget a failed xsave read so the write above is not skipped for good.
+    if os.path.exists(whpx):
+        src, eol = read_lf(whpx)
+        a = "            if (!bst_xsave_unread[cpu->cpu_index & 1023]) {\n"
+        b = ("            if (level >= WHPX_LEVEL_RESET_STATE) { /* bst-patch: xsave reset */\n"
+             "                bst_xsave_unread[cpu->cpu_index & 1023] = false;\n"
+             "            }\n" + a)
+        if "bst-patch: xsave reset" in src:
+            print("whpx-all.c xsave reset hunk already patched")
+        elif "bst-patch: xsave unread" in src and src.count(a) == 1:
+            write_lf(whpx, src.replace(a, b, 1), eol)
+            print("patched target/i386/whpx/whpx-all.c (xsave unread flag cleared on a reset write)")
+        else:
+            fail("whpx-all.c xsave reset hunk not found")
 
     # Windows main loop: slirp's sockets are polled with one select() whose fd_set
     # holds FD_SETSIZE (64 with MinGW) sockets, and FD_SET silently skips the rest.

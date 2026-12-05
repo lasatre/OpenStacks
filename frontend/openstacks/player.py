@@ -1573,11 +1573,15 @@ class PlayerWindow(QMainWindow):
 
     def _on_hotkey(self, pane, seq: str) -> None:
         """QEMU saw a registered shortcut typed into the screen of `pane` (NOTES 10ao.6)."""
+        if self.tabs.indexOf(pane) < 0:                # closed meanwhile
+            return
         if pane is not self.current_pane() and pane.screen_window is None:
             return
         for a in self._host_actions():
             if a.shortcut().toString() == seq:
                 def run(a=a, pane=pane) -> None:
+                    if self.tabs.indexOf(pane) < 0:    # closed before the queued call ran
+                        return
                     self._acting_pane = pane           # the pane that sent it, not the tab in front
                     try:
                         a.trigger()

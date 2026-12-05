@@ -2157,6 +2157,19 @@ def check_window_state() -> None:
     ok_geo = win == [179] * 5 and x11 == [179] * 5 and naive == [151, 123, 95]         and W.corrected_move((5, 7), (5, 7), (9, 9)) is None
     _record(PASS if ok_geo else FAIL, "player window position does not creep (frame vs client move)",
             f"windows={win} x11={x11} before-the-fix x11={naive}")
+    # NOTES 10an: the Linux aspect snap never grows back a side the user shrank (portrait
+    # guest, window at its minimum width, height dragged down: stays short, pillarboxed)
+    from .player import snap_target as S
+    port_down = S(463, 300, (600, 1067), 900, 1600)      # both shrank, width more: height kept
+    land_w = S(800, 700, (1000, 562), 1600, 900)         # width-driven, height follows (shrinks)
+    land_grow = S(1200, 562, (1000, 562), 1600, 900)     # width grown: height may grow
+    port_h = S(600, 900, (600, 1067), 900, 1600)         # height-driven
+    tall = S(500, 1000, (520, 700), 900, 1600)           # height grew most: by height (width grows)
+    ok_snap = (port_down == (169, 300) and land_w == (800, 450) and land_grow == (1200, 675)
+               and port_h == (506, 900) and tall == (562, 1000))
+    _record(PASS if ok_snap else FAIL, "player aspect snap keeps a shrunk side short (Linux)",
+            f"portrait-down={port_down} width={land_w} grow={land_grow} height={port_h} "
+            f"tall={tall}")
 
 
 def check_wheel_gestures() -> None:

@@ -3960,8 +3960,11 @@ static void gx_show_in(void *native, int W, int H)
         ch = rc.bottom;
         cw = (int)((int64_t)rc.bottom * fw / fh);
     }
-    if (rc.right - cw <= 2 && rc.bottom - ch <= 2) {   /* aspect already right (player): */
-        cw = rc.right;                                 /* fill, no 1 px rounding bar     */
+    /* aspect already right (the player letterboxes for us): fill, no rounding bar. The
+     * player sizes us in logical pixels, so at a fractional scale (1.45 on the laptop) the
+     * box is off by up to ~3 physical px: allow 1 % (min 2 px), invisible as a stretch */
+    if (rc.right - cw <= MAX(2, rc.right / 100) && rc.bottom - ch <= MAX(2, rc.bottom / 100)) {
+        cw = rc.right;
         ch = rc.bottom;
     }
     if (cw < 1 || ch < 1) return;

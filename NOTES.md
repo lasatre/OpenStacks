@@ -3391,3 +3391,52 @@ The panic string is in the boot ramdisk's stage 1 (`Cannot mount system director
 `/dev/loop*`), a timing matter that `-cpu host` could shift; the system image is not written by the guest, so
 a dirty kill cannot corrupt it. Not reproducible; BACKLOG has what to keep and the one cheap mitigation to
 try if it returns (retry the loop mount a few times in the patched stage 1).
+
+## 10an. Player window resize on Linux: the picture lagged seconds behind the window
+
+**Report** (owner's recording, Fedora KDE Wayland/Xwayland, 1.45x, Android11 native display, a portrait game
+animating at 60 fps; `work/evidence/resize/frames/`, montages `s10_*.png` at 10 fps). 0-1.5 s: window still,
+picture fine. 1.6-1.9 s: the corner drag starts; the window shrinks but the picture keeps its size and runs out
+of its box (right and bottom cut, "700" coin counter clipped). 2.0-2.4 s: the window is small, the picture is a
+smaller box at the top-left of its area with the right part missing (a slice). 2.5 s: the window jumps back up
+to a tall size by itself (the aspect snap) and the picture is now far too small, at the top of a mostly black
+area. 2.6-4.3 s: the owner drags again; at every step the picture has an older size than the window: too small
+with black around it (3.0-3.9 s), or too big and cut (4.1-4.4 s). 4.5-7.0 s: the drag is over, window about
+380 px tall; inside a correctly sized narrow portrait box only the top-left of a much larger picture shows (the
+gear and "Le" of "Level 3", the sign board), still animating, for the whole 2.5 s to the end of the recording;
+grey strips (the player's) left and right, the manager window behind.
+
+**Cause.** QEMU's X11 display thread (`gr_display_x11.c.inc`) ran a full gfxstream layout (`gx_show_in` ->
+`setupSubWindow`: stop the post thread, `XMoveResizeWindow` the GL subwindow and wait for its ConfigureNotify,
+set the viewport, re-present the last frame with a vsync-blocking swap, 10ag/issue #6 vsync on Linux) for
+EVERY ConfigureNotify of its window. A drag sends one per pointer step; at ~25-40 ms per layout the thread fell
+seconds behind, showing each old size in turn. The subwindow is a child of our window, so a too-big old size is
+clipped to the new box (the cropped slice, anchored top-left) and a too-small one leaves black. Reproduced on
+the laptop with our own player window (XResizeWindow in 100 steps of 8 ms, 846x1491 -> 542x450, stopwatch
+running): 0.1 s after the drag the display window was 182x324 and gfxstream's subwindow 510x908, at 1 s
+382x681, correct only at 3 s (`laptop/b_port_t*.png`, `b_land_t*.png`; montage `lap_before_drag.png`). Windows
+does not have it: the player's SetWindowPos sends WM_SIZE synchronously, one layout per size, and vsync is off.
+
+**Fix.** `grx_event` only records the new size (and Expose only sets a flag); `grx_thread` lays out once after
+draining the event queue, at the latest size, and repaints once for any number of Expose events (a layout
+presents anyway). Same laptop run after: subwindow = display window at 0.1 s, 1 s, 3 s
+(`laptop/a_port*_t*.png`, `a_land_t*.png`, montage `lap_after_drag.png`); sampled every 10 steps during
+200-step drags the subwindow trailed the window by at most 26 px (one or two steps) and matched 0.3 s after
+(`work/rslag.py`). Also:
+- `gx_show_in` filled the window when the aspect was within 2 px; at 1.45x the player's box (logical px)
+  is up to ~4 physical px off, which drew 2 px black bars top and bottom. Tolerance now 1 % (min 2 px).
+- The Linux aspect snap (`_snap_aspect`, 10ag.3) made the side the user changed most drive; with a portrait
+  guest the window's minimum width stops the width early, so the width "changed most" and a window dragged
+  down to 400 px was snapped back to 950 px (the jump at 2.5 s). `player.snap_target`: when the user made
+  the window smaller on both sides, the snap never makes a side bigger than asked (it switches to the other
+  side; a width under the minimum is left as pillarbox strips). Laptop: 542x400 now stays 542x414 (the
+  minimum), before 542x950 (`laptop/a_snap_*.png` vs `rs0_04_*`). Selftest "player aspect snap keeps a
+  shrunk side short (Linux)".
+
+**Verified.** Laptop (AppImage 0.5.0-rs1, fresh instance RS11, DeskClock stopwatch running, portrait via
+user_rotation 1 and landscape): the drags above plus single steps 1200x1400 -> 542x400 -> 1200x1500. Windows
+(source app, Android11, same stopwatch): programmatic resizes 1000 -> 380 px tall (`wp_*.png`,
+`win_after_port.png`) and real mouse drags of the corner through WM_SIZING, portrait and landscape down to the
+minimum and back (`wd_*.png`, `wl_*.png`, `win_after_drag_*.png`): picture fills its box at every step.
+Not done: a real interactive KWin drag on the laptop (XTest does not work in that session; the test drives
+our window with XResizeWindow bursts, which give the same ConfigureNotify stream).

@@ -26,9 +26,12 @@ brackets). Move an item to NOTES when it lands.
 - **Keymap editor** (game controls overlay, BlueStacks' signature feature) - the button is a
   stub.
 - **Player window minimum height** - the tools in the side bar now scroll (only the three Android
-  buttons stay fixed), minimum window 394x360 px at 100% scale instead of 394x702 [10ak.5]. Open:
-  confirm on the laptop (1.45x Xwayland) that the aspect snap now works below ~1560 px wide; the
-  hidden tools have no scroll hint.
+  buttons stay fixed), minimum window 394x360 px at 100% scale instead of 394x702 [10ak.5]. The
+  aspect snap works on the laptop at small sizes (542x414 minimum at 1.45x, 10an). Open: the hidden
+  tools have no scroll hint.
+- **Player resize on the laptop by hand** [10an] - the picture-lag fix was tested with scripted
+  XResizeWindow bursts on our own window (XTest is dead there); have the owner drag the corner once
+  with an animating game (portrait and landscape) to confirm.
 - **Linux (laptop) re-test list for 10ak** - player window y over 3 restarts [10ak.5]; zero-gap
   doubled keys over X11 injection [10ak.6]; Stop app and the hostile-folder export on Android 11
   [10ak.2, 10ak.3]. (The VNC display after Rotate [10ak.4] is fixed and verified on the laptop,

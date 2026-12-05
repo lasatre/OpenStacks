@@ -24,6 +24,9 @@
  *     OPEN_REPARSE_POINT, truncation through the handle afterwards).
  *   - Symlinks/junctions are reported to the guest as symlinks (lstat semantics);
  *     opening one is refused, removing/renaming one acts on the link itself.
+ *     shfl_host_readlink() answers only for a link whose final target lies under the
+ *     root, with the path from the link's directory; no other call follows a link (the
+ *     guest resolves hop by hop).
  * A read-only share is enforced by the protocol layer (VERR_WRITE_PROTECT) and also
  * here for remove/rename/create.
  *
@@ -39,6 +42,7 @@
 #ifdef _WIN32
 # include <windows.h>
 #else
+# include <limits.h>
 # include <fcntl.h>
 # include <unistd.h>
 # include <dirent.h>
@@ -351,6 +355,68 @@ static void shfl_path_free(ShflPath *p)
     memset(p, 0, sizeof(*p));
 }
 
+/*
+ * The relative path that leads from directory `par` to `tgt`, both root-relative,
+ * '/'-separated, canonical (no ".", "..", empty or trailing-'/' components; "" is the
+ * share root). This is what READLINK answers: the guest kernel resolves a relative link
+ * target against the directory that holds the link, with its own ".." handling, and
+ * since `par` is itself inside the share, the answer can never climb above the root.
+ * Equal paths give ".". Returns 0, or SHFL_VERR_BUFFER_OVERFLOW.
+ */
+static int shfl_rel_path(const char *par, const char *tgt, char *out, size_t cap)
+{
+    size_t o = 0;
+    bool first = true;
+
+    /* skip the common leading components */
+    for (;;) {
+        const char *pe = strchr(par, '/'), *te = strchr(tgt, '/');
+        size_t pl = pe ? (size_t)(pe - par) : strlen(par);
+        size_t tl = te ? (size_t)(te - tgt) : strlen(tgt);
+        if (pl == 0 || tl == 0 || pl != tl || memcmp(par, tgt, pl) != 0) {
+            break;
+        }
+        par += pl + (pe ? 1 : 0);
+        tgt += tl + (te ? 1 : 0);
+    }
+    /* par/tgt now point at the first differing component (or at the terminating NUL) */
+    while (*par) {
+        const char *pe = strchr(par, '/');
+        if (o + (first ? 0 : 1) + 2 + 1 > cap) {
+            return SHFL_VERR_BUFFER_OVERFLOW;
+        }
+        if (!first) {
+            out[o++] = '/';
+        }
+        out[o++] = '.';
+        out[o++] = '.';
+        first = false;
+        par = pe ? pe + 1 : par + strlen(par);
+    }
+    while (*tgt) {
+        const char *te = strchr(tgt, '/');
+        size_t tl = te ? (size_t)(te - tgt) : strlen(tgt);
+        if (o + (first ? 0 : 1) + tl + 1 > cap) {
+            return SHFL_VERR_BUFFER_OVERFLOW;
+        }
+        if (!first) {
+            out[o++] = '/';
+        }
+        memcpy(out + o, tgt, tl);
+        o += tl;
+        first = false;
+        tgt += tl + (te ? 1 : 0);
+    }
+    if (first) {
+        if (cap < 2) {
+            return SHFL_VERR_BUFFER_OVERFLOW;
+        }
+        out[o++] = '.';
+    }
+    out[o] = 0;
+    return SHFL_VINF_SUCCESS;
+}
+
 static ShflObj *shfl_obj_new(void)
 {
     ShflObj *o = calloc(1, sizeof(*o));
@@ -590,6 +656,9 @@ typedef ULONG (NTAPI *ShflNtStatusToDosFn)(SHFL_NTSTATUS);
 #define SHFL_FILE_OPEN_FOR_BACKUP_INTENT 0x00004000
 #define SHFL_FILE_OPEN_REPARSE_POINT   0x00200000
 #define SHFL_OBJ_CASE_INSENSITIVE      0x00000040
+/* private opts bit: follow links in the name (READLINK's target check only; every other
+ * open leaves the last component alone, FILE_OPEN_REPARSE_POINT) */
+#define SHFL_NT_FOLLOW                 0x80000000u
 
 /* The verified parent: no FILE_SHARE_DELETE, so nobody can rename or move it (and so
  * swap a junction in its place) while an operation runs relative to it. */
@@ -614,7 +683,9 @@ static int shfl_nt_open(HANDLE dir, const wchar_t *name, ACCESS_MASK access, ULO
     SHFL_IOSB io;
     SHFL_NTSTATUS st;
     size_t l = name ? wcslen(name) : 0;
+    ULONG rp = (opts & SHFL_NT_FOLLOW) ? 0 : SHFL_FILE_OPEN_REPARSE_POINT;
 
+    opts &= ~(ULONG)SHFL_NT_FOLLOW;
     *out = INVALID_HANDLE_VALUE;
     if (!ntcreate) {
         HMODULE m = GetModuleHandleW(L"ntdll.dll");
@@ -639,7 +710,7 @@ static int shfl_nt_open(HANDLE dir, const wchar_t *name, ACCESS_MASK access, ULO
     memset(&io, 0, sizeof(io));
     st = ntcreate(out, access | SYNCHRONIZE, &oa, &io, NULL, FILE_ATTRIBUTE_NORMAL, share, disp,
                   opts | SHFL_FILE_SYNCHRONOUS_IO_NONALERT | SHFL_FILE_OPEN_FOR_BACKUP_INTENT |
-                  SHFL_FILE_OPEN_REPARSE_POINT, NULL, 0);
+                  rp, NULL, 0);
     if (st < 0) {
         *out = INVALID_HANDLE_VALUE;
         return shfl_err_win(ntdos(st));
@@ -903,6 +974,117 @@ static int shfl_host_lookup(const char *root, const ShflPath *p, ShflInfo *info)
         return rc;
     }
     rc = shfl_win_lstat(&t, info);
+    shfl_win_target_free(&t);
+    return rc;
+}
+
+/* final path f (already known to be under rootcmp) as a root-relative '/' UTF-8 path */
+static char *shfl_win_rel_utf8(const wchar_t *f, const wchar_t *rootcmp)
+{
+    size_t rl = wcslen(rootcmp);
+    const wchar_t *r = f + rl;
+    wchar_t *tmp;
+    char *u;
+    size_t n;
+
+    while (*r == L'\\') {
+        r++;
+    }
+    tmp = _wcsdup(r);
+    if (!tmp) {
+        return NULL;
+    }
+    n = wcslen(tmp);
+    while (n > 0 && tmp[n - 1] == L'\\') {
+        tmp[--n] = 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (tmp[i] == L'\\') {
+            tmp[i] = L'/';
+        }
+    }
+    u = shfl_utf8_from_w(tmp, (int)n);
+    free(tmp);
+    return u;
+}
+
+/*
+ * SHFL_FN_READLINK. Host links are never followed by any other call: the guest asks
+ * for the target here and resolves it itself, one hop (and one confined lookup) at a
+ * time. A link is answered only if the object it finally leads to (every hop of a chain
+ * followed, the open made relative to the verified parent) lies under the share root;
+ * the answer is the relative path from the link's directory to that object, built from
+ * the final path names of two opened handles, never from the link's own target text.
+ * Links to the outside, dangling links and loops are refused.
+ */
+static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, size_t cap)
+{
+    ShflWinTarget t;
+    ShflInfo info;
+    HANDLE lh = INVALID_HANDLE_VALUE, th = INVALID_HANDLE_VALUE;
+    wchar_t *pf = NULL, *tf = NULL;
+    char *pr = NULL, *tr = NULL;
+    int rc;
+
+    if (p->n < 1) {
+        return SHFL_VERR_INVALID_PARAMETER;
+    }
+    rc = shfl_win_resolve(root, p, &t);
+    if (rc) {
+        return rc;
+    }
+    rc = shfl_win_open_target(&t, FILE_READ_ATTRIBUTES, SHFL_FILE_OPEN, 0, &lh);
+    if (!rc) {
+        rc = shfl_win_stat_handle(lh, &info);
+        CloseHandle(lh);
+        if (!rc && (info.mode & SHFL_RTFS_TYPE_MASK) != SHFL_RTFS_TYPE_SYMLINK) {
+            rc = SHFL_VERR_INVALID_PARAMETER;       /* not a link */
+        }
+    }
+    if (rc) {
+        goto out;
+    }
+    rc = shfl_nt_open(t.parent, t.name, FILE_READ_ATTRIBUTES, SHFL_SHARE_ALL, SHFL_FILE_OPEN,
+                      SHFL_NT_FOLLOW, &th);
+    if (rc) {
+        if (rc == SHFL_VERR_FILE_NOT_FOUND || rc == SHFL_VERR_PATH_NOT_FOUND) {
+            rc = SHFL_VERR_FILE_NOT_FOUND;          /* dangling */
+        } else {
+            rc = SHFL_VERR_ACCESS_DENIED;           /* loop, no access, ... */
+        }
+        goto out;
+    }
+    pf = shfl_win_final(t.parent, t.vflags);
+    tf = shfl_win_final(th, t.vflags);
+    if (!pf || !tf) {
+        rc = SHFL_VERR_ACCESS_DENIED;
+        goto out;
+    }
+    shfl_strip_bs(pf);
+    shfl_strip_bs(tf);
+    if (!shfl_win_under(pf, t.rootcmp) || !shfl_win_under(tf, t.rootcmp)) {
+        rc = SHFL_VERR_ACCESS_DENIED;               /* leads outside the share */
+        goto out;
+    }
+    pr = shfl_win_rel_utf8(pf, t.rootcmp);
+    tr = shfl_win_rel_utf8(tf, t.rootcmp);
+    if (!pr || !tr) {
+        rc = SHFL_VERR_ACCESS_DENIED;
+        goto out;
+    }
+    rc = shfl_rel_path(pr, tr, out, cap);
+    if (!rc && _stricmp(out, p->comp[p->n - 1]) == 0) {
+        /* the entry itself: it stopped being a link while we looked (or is a loop) */
+        rc = SHFL_VERR_ACCESS_DENIED;
+    }
+out:
+    free(pf);
+    free(tf);
+    free(pr);
+    free(tr);
+    if (th != INVALID_HANDLE_VALUE) {
+        CloseHandle(th);
+    }
     shfl_win_target_free(&t);
     return rc;
 }
@@ -1649,6 +1831,126 @@ static int shfl_host_lookup(const char *root, const ShflPath *p, ShflInfo *info)
     close(dfd);
     if (!rc) {
         shfl_lx_fill(info, &st);
+    }
+    return rc;
+}
+
+/* the kernel's canonical path of an open (O_PATH) fd; fails for unlinked objects */
+static bool shfl_lx_fdpath(int fd, char *buf, size_t cap)
+{
+    char l[48];
+    ssize_t n;
+    static const char gone[] = " (deleted)";
+
+    snprintf(l, sizeof(l), "/proc/self/fd/%d", fd);
+    n = readlink(l, buf, cap - 1);
+    if (n <= 0 || (size_t)n >= cap - 1 || buf[0] != '/') {
+        return false;
+    }
+    buf[n] = 0;
+    if ((size_t)n > sizeof(gone) - 1 && !strcmp(buf + n - (sizeof(gone) - 1), gone)) {
+        return false;
+    }
+    return true;
+}
+
+/* path under rootreal (canonical absolute paths): the root-relative remainder, else NULL */
+static const char *shfl_lx_under(const char *path, const char *rootreal)
+{
+    size_t rl = strlen(rootreal), pl = strlen(path);
+
+    while (rl > 1 && rootreal[rl - 1] == '/') {
+        rl--;
+    }
+    if (rl == 1 && rootreal[0] == '/') {     /* the share is the whole file system */
+        return path[0] == '/' ? path + 1 : NULL;
+    }
+    if (pl < rl || strncmp(path, rootreal, rl) != 0) {
+        return NULL;
+    }
+    if (path[rl] == 0) {
+        return path + rl;
+    }
+    return path[rl] == '/' ? path + rl + 1 : NULL;
+}
+
+/*
+ * SHFL_FN_READLINK (see the Windows version for the model): the guest gets a path
+ * relative to the link's directory, and only when the object the link finally leads to
+ * (chains followed, ".." and absolute targets as the kernel resolves them) is under the
+ * share root's real path. The link is opened relative to the walked parent fd, so a
+ * concurrent rename above it cannot redirect the question; the answer is built from the
+ * kernel's own path names of two O_PATH fds. No other call ever follows a link.
+ */
+static int shfl_host_readlink(const char *root, const ShflPath *p, char *out, size_t cap)
+{
+    char rootreal[PATH_MAX + 1], parreal[PATH_MAX + 1], tgtreal[PATH_MAX + 1];
+    const char *last, *pr, *tr;
+    struct stat st;
+    int dfd = -1, rfd = -1, tfd = -1, rc;
+
+    if (p->n < 1) {
+        return SHFL_VERR_INVALID_PARAMETER;
+    }
+    rc = shfl_lx_parent(root, p, &dfd, &last);
+    if (rc) {
+        return rc;
+    }
+    rc = shfl_lx_lstat(dfd, last, &st);
+    if (rc) {
+        goto out;
+    }
+    if (!S_ISLNK(st.st_mode)) {
+        rc = SHFL_VERR_INVALID_PARAMETER;
+        goto out;
+    }
+    /* link followed: an O_PATH open has no side effects on the target */
+    tfd = openat(dfd, last, O_PATH | O_CLOEXEC);
+    if (tfd < 0) {
+        rc = (errno == ENOENT || errno == ENOTDIR) ? SHFL_VERR_FILE_NOT_FOUND
+                                                    : SHFL_VERR_ACCESS_DENIED;
+        goto out;
+    }
+    {   /* still the same link? (a link being unlinked can resolve to nonsense meanwhile) */
+        struct stat st2;
+        if (fstatat(dfd, last, &st2, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISLNK(st2.st_mode) ||
+            st2.st_ino != st.st_ino || st2.st_dev != st.st_dev) {
+            rc = SHFL_VERR_ACCESS_DENIED;
+            goto out;
+        }
+    }
+    rfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rfd < 0 || !shfl_lx_fdpath(rfd, rootreal, sizeof(rootreal)) ||
+        !shfl_lx_fdpath(dfd, parreal, sizeof(parreal)) ||
+        !shfl_lx_fdpath(tfd, tgtreal, sizeof(tgtreal))) {
+        rc = SHFL_VERR_ACCESS_DENIED;
+        goto out;
+    }
+    pr = shfl_lx_under(parreal, rootreal);
+    tr = shfl_lx_under(tgtreal, rootreal);
+    if (!pr || !tr) {
+        rc = SHFL_VERR_ACCESS_DENIED;            /* leads outside the share */
+        goto out;
+    }
+    if (!shfl_utf8_valid((const unsigned char *)tr, strlen(tr), &(size_t){ 0 }) ||
+        !shfl_utf8_valid((const unsigned char *)pr, strlen(pr), &(size_t){ 0 })) {
+        rc = SHFL_VERR_ACCESS_DENIED;
+        goto out;
+    }
+    rc = shfl_rel_path(pr, tr, out, cap);
+    if (!rc && !strcmp(out, last)) {
+        /* the entry itself: it stopped being a link while we looked (or is a loop) */
+        rc = SHFL_VERR_ACCESS_DENIED;
+    }
+out:
+    if (dfd >= 0) {
+        close(dfd);
+    }
+    if (rfd >= 0) {
+        close(rfd);
+    }
+    if (tfd >= 0) {
+        close(tfd);
     }
     return rc;
 }

@@ -653,6 +653,435 @@ static void test_races(void)
 }
 #endif
 
+/* ======================================================================== */
+/* Links inside the share: READLINK (NOTES 10ai.1)                          */
+/* ======================================================================== */
+
+static void host_rm_link(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *w = shfl_w_from_utf8(path);
+    if (!DeleteFileW(w)) {
+        RemoveDirectoryW(w);
+    }
+    free(w);
+#else
+    unlink(path);
+#endif
+}
+
+static bool host_rename(const char *a, const char *b)
+{
+#ifdef _WIN32
+    wchar_t *wa = shfl_w_from_utf8(a), *wb = shfl_w_from_utf8(b);
+    BOOL ok = MoveFileW(wa, wb);
+    free(wa);
+    free(wb);
+    return ok;
+#else
+    return rename(a, b) == 0;
+#endif
+}
+
+/* native separators for link targets written with '/' */
+static void nat(char *s)
+{
+#ifdef _WIN32
+    for (; *s; s++) {
+        if (*s == '/') {
+            *s = '\\';
+        }
+    }
+#else
+    (void)s;
+#endif
+}
+
+/* link `path` -> `target` (written as given, '/' converted on Windows). dir selects a
+ * directory link; junction makes a Windows junction (absolute directory targets only). */
+static bool mklink(const char *path, const char *target, bool dir, bool junction)
+{
+    char t[1500];
+    snprintf(t, sizeof(t), "%s", target);
+    nat(t);
+#ifdef _WIN32
+    if (junction && dir) {
+        char cmd[3200];
+        snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >NUL 2>&1", path, t);
+        return system(cmd) == 0 && host_exists(path);
+    } else {
+        wchar_t *l = shfl_w_from_utf8(path), *w = shfl_w_from_utf8(t);
+        BOOLEAN ok = CreateSymbolicLinkW(l, w, (dir ? 0x1 : 0) | 0x2);
+        free(l);
+        free(w);
+        return ok;
+    }
+#else
+    (void)dir;
+    (void)junction;
+    return symlink(t, path) == 0;
+#endif
+}
+
+static int do_readlink(const char *share, const char *path, char *out, size_t cap)
+{
+    ShflPath p;
+    int rc = pp(path, &p);
+    if (!rc) {
+        rc = shfl_host_readlink(share, &p, out, cap);
+    }
+    shfl_path_free(&p);
+    return rc;
+}
+
+static void check_rl(const char *share, const char *path, int want_rc, const char *want,
+                     const char *what)
+{
+    char out[4200] = "<untouched>";
+    int rc = do_readlink(share, path, out, sizeof(out));
+    if (want) {
+        check(rc == 0 && !strcmp(out, want), "readlink %s: '%s' (rc=%d, got '%s')", what, want,
+              rc, rc ? "" : out);
+    } else {
+        check(rc == want_rc, "readlink %s refused rc=%d (want %d)", what, rc, want_rc);
+    }
+}
+
+static void test_rel_path(void)
+{
+    char o[64];
+    check(shfl_rel_path("", "", o, sizeof(o)) == 0 && !strcmp(o, "."), "rel '' -> '' = '.'");
+    check(shfl_rel_path("a", "a", o, sizeof(o)) == 0 && !strcmp(o, "."), "rel a -> a = '.'");
+    check(shfl_rel_path("", "a/b", o, sizeof(o)) == 0 && !strcmp(o, "a/b"), "rel '' -> a/b");
+    check(shfl_rel_path("a/b", "", o, sizeof(o)) == 0 && !strcmp(o, "../.."), "rel a/b -> root");
+    check(shfl_rel_path("a/b", "a/c/d", o, sizeof(o)) == 0 && !strcmp(o, "../c/d"),
+          "rel a/b -> a/c/d");
+    check(shfl_rel_path("a/b", "a/b/c", o, sizeof(o)) == 0 && !strcmp(o, "c"), "rel a/b -> a/b/c");
+    check(shfl_rel_path("a/b", "a", o, sizeof(o)) == 0 && !strcmp(o, ".."), "rel a/b -> a");
+    check(shfl_rel_path("ab", "a/x", o, sizeof(o)) == 0 && !strcmp(o, "../a/x"),
+          "rel: 'ab' is not a prefix of 'a'");
+    check(shfl_rel_path("a/b", "a/b2", o, sizeof(o)) == 0 && !strcmp(o, "../b2"),
+          "rel: 'b' is not a prefix of 'b2'");
+    check(shfl_rel_path("a/b/c/d", "x", o, 8) == SHFL_VERR_BUFFER_OVERFLOW,
+          "rel: too small a buffer -> BUFFER_OVERFLOW");
+    check(shfl_rel_path("", "abcdefgh", o, 8) == SHFL_VERR_BUFFER_OVERFLOW,
+          "rel: exact fit refused (room for the NUL)");
+    check(shfl_rel_path("", "abcdef", o, 8) == 0, "rel: fits");
+}
+
+#ifdef _WIN32
+# include <process.h>
+typedef HANDLE shfl_thr_t;
+# define THR_RET unsigned __stdcall
+static bool thr_start(shfl_thr_t *t, unsigned (__stdcall *fn)(void *))
+{
+    *t = (HANDLE)_beginthreadex(NULL, 0, fn, NULL, 0, NULL);
+    return *t != NULL;
+}
+static void thr_join(shfl_thr_t t)
+{
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+static long now_ms(void)
+{
+    return (long)GetTickCount();
+}
+#else
+# include <pthread.h>
+# include <time.h>
+typedef pthread_t shfl_thr_t;
+# define THR_RET void *
+static bool thr_start(shfl_thr_t *t, void *(*fn)(void *))
+{
+    return pthread_create(t, NULL, fn, NULL) == 0;
+}
+static void thr_join(shfl_thr_t t)
+{
+    pthread_join(t, NULL);
+}
+static long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)(ts.tv_sec * 1000L + ts.tv_nsec / 1000000L);
+}
+#endif
+
+static char g_lsh[1300], g_lout[1300], g_flip[1400], g_flip_in[1400], g_flip_out[1400],
+            g_d[1400], g_d2[1400], g_dj[1400];
+static volatile int g_lstop;
+
+/* flips the link `flip` between a target in the share and one outside, by delete + create
+ * (atomic rename over a directory link is not possible on Windows) */
+static THR_RET flip_link_thread(void *arg)
+{
+    (void)arg;
+    while (!g_lstop) {
+        host_rm_link(g_flip);
+        mklink(g_flip, g_flip_in, true, false);
+        host_rm_link(g_flip);
+        mklink(g_flip, g_flip_out, true, false);
+    }
+    return 0;
+}
+
+/* swaps the real directory d (holding the link) with a link to the outside */
+static THR_RET flip_dir_thread(void *arg)
+{
+    (void)arg;
+    while (!g_lstop) {
+        host_rename(g_d, g_d2);         /* d (real) -> d2 */
+        host_rename(g_dj, g_d);         /* dj (link to the outside copy) -> d */
+        host_rename(g_d, g_dj);
+        host_rename(g_d2, g_d);
+    }
+    return 0;
+}
+
+static void test_links_inside(void)
+{
+    char base[1100], p1[1400], p2[1400], t[1500], out[4200];
+    int rc;
+    ShflInfo info;
+    ShflObj *o;
+    uint32_t res;
+
+    jp(base, sizeof(base), g_root, "lk");
+    jp(g_lsh, sizeof(g_lsh), base, "share");
+    jp(g_lout, sizeof(g_lout), base, "outside");
+    host_mkdir(base);
+    host_mkdir(g_lsh);
+    host_mkdir(g_lout);
+    jp(p1, sizeof(p1), g_lout, "secret.txt");
+    host_write(p1, "SECRET");
+    jp(p1, sizeof(p1), g_lsh, "real");
+    host_mkdir(p1);
+    jp(p2, sizeof(p2), p1, "f.txt");
+    host_write(p2, "in-share");
+    jp(p2, sizeof(p2), p1, "deep");
+    host_mkdir(p2);
+    jp(p1, sizeof(p1), p2, "g.txt");
+    host_write(p1, "deep");
+    jp(p1, sizeof(p1), g_lout, "dir");
+    host_mkdir(p1);
+
+#define LK(name) (jp(p1, sizeof(p1), g_lsh, name), p1)
+#define SH(rel) (jp(t, sizeof(t), g_lsh, rel), nat(t), t)
+    if (!mklink(LK("dl"), SH("real"), true, true)) {
+        skip("links inside the share (cannot create a directory link)");
+        return;
+    }
+    /* absolute links (junction / absolute symlink) staying inside */
+    check_rl(g_lsh, "/dl", 0, "real", "in-share directory link (absolute)");
+    mklink(LK("fl"), SH("real/f.txt"), false, false);
+    check_rl(g_lsh, "/fl", 0, "real/f.txt", "in-share file link (absolute)");
+    mklink(LK("dl2"), SH("real/deep"), true, false);
+    check_rl(g_lsh, "/dl2", 0, "real/deep", "in-share directory symlink to a subdirectory");
+    /* relative links, ".." inside the targets */
+    jp(p2, sizeof(p2), g_lsh, "real");
+    jp(p1, sizeof(p1), p2, "rel");
+    mklink(p1, "deep", true, false);
+    check_rl(g_lsh, "/real/rel", 0, "deep", "relative link to a sibling directory");
+    jp(p1, sizeof(p1), p2, "up");
+    mklink(p1, "../real", true, false);
+    check_rl(g_lsh, "/real/up", 0, ".", "relative '..' target back to its own directory");
+    jp(p1, sizeof(p1), p2, "dots");
+    mklink(p1, "../real/deep/../f.txt", false, false);
+    check_rl(g_lsh, "/real/dots", 0, "f.txt",
+             "'..' inside the target is resolved (canonical answer)");
+    jp(p1, sizeof(p1), p2, "deep");
+    jp(p2, sizeof(p2), p1, "upfile");
+    mklink(p2, "../f.txt", false, false);
+    check_rl(g_lsh, "/real/deep/upfile", 0, "../f.txt", "relative file link up one level");
+    jp(p2, sizeof(p2), p1, "rootrel");
+    mklink(p2, "../..", true, false);
+    check_rl(g_lsh, "/real/deep/rootrel", 0, "../..", "relative link to the share root itself");
+    /* links to the root itself */
+    mklink(LK("rootabs"), g_lsh, true, true);
+    check_rl(g_lsh, "/rootabs", 0, ".", "absolute link to the share root (from the root)");
+    mklink(LK("rootsym"), g_lsh, true, false);
+    check_rl(g_lsh, "/rootsym", 0, ".", "absolute symlink to the share root");
+    /* chains: the answer is the final object */
+    mklink(LK("chain2"), SH("real/f.txt"), false, false);
+    mklink(LK("chain1"), SH("chain2"), false, false);
+    mklink(LK("chain0"), "chain1", false, false);
+    check_rl(g_lsh, "/chain0", 0, "real/f.txt", "chain of three links resolves to the final file");
+    /* loops and dangling links */
+    mklink(LK("loopa"), "loopb", false, false);
+    mklink(LK("loopb"), "loopa", false, false);
+    check_rl(g_lsh, "/loopa", SHFL_VERR_ACCESS_DENIED, NULL, "a two-link loop");
+    mklink(LK("selfl"), "selfl", false, false);
+    check_rl(g_lsh, "/selfl", SHFL_VERR_ACCESS_DENIED, NULL, "a link to itself");
+    mklink(LK("dangle"), "nothing-here", false, false);
+    check_rl(g_lsh, "/dangle", SHFL_VERR_FILE_NOT_FOUND, NULL, "a dangling link");
+    /* long chain, beyond what a kernel follows */
+    {
+        char n1[40], n2[40];
+        bool ok = true;
+        for (int i = 0; i < 50 && ok; i++) {
+            snprintf(n1, sizeof(n1), "c%02d", i);
+            snprintf(n2, sizeof(n2), "c%02d", i + 1);
+            ok = mklink(LK(n1), i == 49 ? SH("real/f.txt") : n2, false, false);
+        }
+        rc = do_readlink(g_lsh, "/c00", out, sizeof(out));
+        check(!ok || rc == SHFL_VERR_ACCESS_DENIED || (rc == 0 && !strcmp(out, "real/f.txt")),
+              "a 50-link chain is either followed to the file or refused (rc=%d)", rc);
+    }
+    /* links to the outside stay refused, however they are written */
+    mklink(LK("o_abs"), g_lout, true, true);
+    check_rl(g_lsh, "/o_abs", SHFL_VERR_ACCESS_DENIED, NULL, "junction to the outside");
+    mklink(LK("o_sym"), g_lout, true, false);
+    check_rl(g_lsh, "/o_sym", SHFL_VERR_ACCESS_DENIED, NULL, "directory symlink to the outside");
+    jp(p2, sizeof(p2), g_lout, "secret.txt");
+    mklink(LK("o_file"), p2, false, false);
+    check_rl(g_lsh, "/o_file", SHFL_VERR_ACCESS_DENIED, NULL, "file link to the outside");
+    mklink(LK("o_rel"), "../outside/secret.txt", false, false);
+    check_rl(g_lsh, "/o_rel", SHFL_VERR_ACCESS_DENIED, NULL, "relative '..' link to the outside");
+    mklink(LK("o_up"), "../../../../../../../../../../etc", true, false);
+    check(do_readlink(g_lsh, "/o_up", out, sizeof(out)) < 0,
+          "readlink link with many '..' above the root refused");
+    mklink(LK("o_mid"), "real/../../outside/secret.txt", false, false);
+    check_rl(g_lsh, "/o_mid", SHFL_VERR_ACCESS_DENIED, NULL,
+             "target that starts inside and climbs out through '..'");
+    mklink(LK("o_chain"), SH("o_file"), false, false);
+    check_rl(g_lsh, "/o_chain", SHFL_VERR_ACCESS_DENIED, NULL, "chain whose last hop is outside");
+    {
+        /* an outside link pointing back inside: only the final target counts */
+        jp(p2, sizeof(p2), g_lout, "back");
+        mklink(p2, SH("real/f.txt"), false, false);
+        mklink(LK("o_bounce"), p2, false, false);
+        check_rl(g_lsh, "/o_bounce", 0, "real/f.txt",
+                 "link through an outside link that ends inside (final target counts)");
+        /* a sibling directory whose name starts with the root's name is outside */
+        snprintf(p2, sizeof(p2), "%s2", g_lsh);
+        host_mkdir(p2);
+        jp(p1, sizeof(p1), p2, "x.txt");
+        host_write(p1, "sibling");
+        mklink(LK("o_sib"), p1, false, false);
+        check_rl(g_lsh, "/o_sib", SHFL_VERR_ACCESS_DENIED, NULL,
+                 "sibling directory whose name starts with the share's name");
+    }
+    /* things that are not (usable) links */
+    check_rl(g_lsh, "/real/f.txt", SHFL_VERR_INVALID_PARAMETER, NULL, "a regular file");
+    check_rl(g_lsh, "/real", SHFL_VERR_INVALID_PARAMETER, NULL, "a directory");
+    check_rl(g_lsh, "/", SHFL_VERR_INVALID_PARAMETER, NULL, "the root");
+    check_rl(g_lsh, "/nosuch", SHFL_VERR_FILE_NOT_FOUND, NULL, "a missing name");
+    check_rl(g_lsh, "/o_sym/secret.txt", SHFL_VERR_ACCESS_DENIED, NULL,
+             "a path through a link to the outside");
+    check(do_readlink(g_lsh, "/dl", out, 4) == SHFL_VERR_BUFFER_OVERFLOW &&
+          do_readlink(g_lsh, "/dl", out, 5) == 0, "a small buffer is not overrun");
+    /* the other calls still never follow a link: the guest resolves it hop by hop */
+    check(do_create(g_lsh, false, "/dl", CF_OPENDIR, &o, &res) == SHFL_VERR_ACCESS_DENIED && !o,
+          "opendir of an in-share link is still refused (the guest resolves it itself)");
+    check(do_create(g_lsh, false, "/fl", CF_OPEN_R, &o, &res) == SHFL_VERR_ACCESS_DENIED && !o,
+          "open of an in-share file link is still refused");
+    rc = do_lookup(g_lsh, "/fl", &info);
+    check(rc == 0 && (info.mode & SHFL_RTFS_TYPE_MASK) == SHFL_RTFS_TYPE_SYMLINK,
+          "an in-share link is still reported as a symlink");
+    check(do_create(g_lsh, false, "/o_file", SHFL_CF_ACT_OVERWRITE_IF_EXISTS |
+                    SHFL_CF_ACT_CREATE_IF_NEW | SHFL_CF_ACCESS_WRITE, &o, &res) ==
+          SHFL_VERR_ACCESS_DENIED && !o, "overwrite through an outside link refused");
+    jp(p2, sizeof(p2), g_lout, "secret.txt");
+    {
+        FILE *f = fopen(p2, "rb");
+        char b[16] = { 0 };
+        if (f) {
+            if (fread(b, 1, sizeof(b) - 1, f) == 0) {
+                b[0] = 0;
+            }
+            fclose(f);
+        }
+        check(!strcmp(b, "SECRET"), "the file outside is unchanged");
+    }
+
+    /* ---- the link swapped while it is read -------------------------------------- */
+    {
+        char *secs = getenv("SHFL_RACE_SECONDS");
+        long dur = (secs ? atoi(secs) : 5) * 1000L, t0;
+        unsigned long it = 0, in_ok = 0, refused = 0, bad = 0;
+        shfl_thr_t th;
+
+        /* (a) the link's target flips between inside and outside */
+        jp(g_flip, sizeof(g_flip), g_lsh, "flip");
+        jp(g_flip_in, sizeof(g_flip_in), g_lsh, "real");
+        jp(g_flip_out, sizeof(g_flip_out), g_lout, "dir");
+        if (mklink(g_flip, g_flip_in, true, false)) {
+            g_lstop = 0;
+            if (thr_start(&th, flip_link_thread)) {
+                t0 = now_ms();
+                while (now_ms() - t0 < dur) {
+                    it++;
+                    rc = do_readlink(g_lsh, "/flip", out, sizeof(out));
+                    /* "real" is the inside target. On Linux the kernel itself sometimes
+                     * resolves a symlink that is being replaced as its own directory (or
+                     * even "/"; linux_kernel_symlink_swap_quirk.txt): that comes out as "."
+                     * (inside the share) or is refused, never an object outside. */
+                    if (rc == 0 && (!strcmp(out, "real") || !strcmp(out, "."))) {
+                        in_ok++;
+                    } else if (rc != 0) {
+                        refused++;
+                    } else {
+                        bad++;
+                        printf("   unexpected answer '%s'\n", out);
+                    }
+                }
+                g_lstop = 1;
+                thr_join(th);
+                check(bad == 0 && it > 0,
+                      "live: link flipped inside/outside while read (%lu calls: %lu answered "
+                      "'real', %lu refused, %lu other)", it, in_ok, refused, bad);
+            }
+            host_rm_link(g_flip);
+        } else {
+            skip("link flip race (cannot create a directory symlink)");
+        }
+
+        /* (b) the directory that holds the link is swapped for a link to the outside */
+        {
+            char lp[1400];
+            shfl_thr_t th2;
+            jp(g_d, sizeof(g_d), g_lsh, "swapd");
+            jp(g_d2, sizeof(g_d2), g_lsh, "swapd2");
+            jp(g_dj, sizeof(g_dj), g_lsh, "swapj");
+            host_mkdir(g_d);
+            jp(lp, sizeof(lp), g_d, "l");
+            mklink(lp, "../real", true, false);
+            jp(p1, sizeof(p1), g_lout, "swapout");
+            host_mkdir(p1);
+            jp(lp, sizeof(lp), p1, "l");
+            mklink(lp, g_lsh, true, false);       /* the outside "l" leads to the root */
+            if (mklink(g_dj, p1, true, true)) {
+                it = in_ok = refused = bad = 0;
+                g_lstop = 0;
+                if (thr_start(&th2, flip_dir_thread)) {
+                    t0 = now_ms();
+                    while (now_ms() - t0 < dur) {
+                        it++;
+                        rc = do_readlink(g_lsh, "/swapd/l", out, sizeof(out));
+                        if (rc == 0 && !strcmp(out, "../real")) {
+                            in_ok++;
+                        } else if (rc != 0) {
+                            refused++;
+                        } else {
+                            bad++;
+                            printf("   unexpected answer '%s'\n", out);
+                        }
+                    }
+                    g_lstop = 1;
+                    thr_join(th2);
+                    check(bad == 0 && it > 0,
+                          "live: directory above the link swapped for a link to the outside "
+                          "(%lu calls: %lu answered, %lu refused, %lu other)", it, in_ok,
+                          refused, bad);
+                }
+            } else {
+                skip("directory swap race (cannot create the outside link)");
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -662,6 +1091,8 @@ int main(int argc, char **argv)
     snprintf(g_root, sizeof(g_root), "%s", argv[1]);
     test_parse();
     test_fs();
+    test_rel_path();
+    test_links_inside();
 #ifdef _WIN32
     test_races();
 #endif

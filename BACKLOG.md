@@ -98,14 +98,13 @@ brackets). Move an item to NOTES when it lands.
   (0x415..0x418: tap, swipe, key, text, with hcall 62 replies) for scripted tests. Install ignores
   `.xapk`/`.apks` (adb installs splits); there is no UI for uninstall or clear data.
 - **Shared folder gaps** - the share works (one folder at `/mnt/windows/BstSharedFolder`,
-  Import/Export through it, NOTES 10ab). Open: host links (junctions, symlinks) are listed but
-  never followed, so `ls` shows "Protocol error" for them; following links whose target stays
-  inside the share (Windows: final-path check on the link itself; Linux: `openat2`
-  RESOLVE_BENEATH) and a share-relative READLINK would fix it. chmod is ignored. A read-only
-  share is still mounted "rw" by mountsf (writes fail per call with EROFS); answering the first
-  rw mount attempt with an error would make mountsf retry ro. One share only (BlueStacks also
-  offers Documents/Pictures read-only). Removing a USB drive while it is shared works (the
-  mount goes away cleanly, NOTES 10af); a share on Android 11 has not been reported on. The share itself is not indexed by MediaStore (`.nomedia`), only imports are.
+  Import/Export through it, NOTES 10ab); links inside the share are followed by the guest
+  and a read-only share mounts `ro` [10ai.1]. Open: links that lead outside the share are refused
+  on purpose (`ls` shows "Protocol error"), and dangling links show as missing. chmod is ignored.
+  One share only (BlueStacks also offers Documents/Pictures read-only). Removing a USB drive
+  while it is shared works (the mount goes away cleanly, NOTES 10af); a share on Android 11 has
+  not been reported on. The share itself is not indexed by MediaStore (`.nomedia`), only imports
+  are.
 - **Shared folder: asynchronous HGCM (phase 2)** - calls complete in the port write on the
   issuing vCPU (without the BQL, NOTES 10ab). A host operation that hangs (dead network share,
   stuck USB device) blocks that vCPU, and anything that pauses all vCPUs (reset, `stop`,

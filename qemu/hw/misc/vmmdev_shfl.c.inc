@@ -53,6 +53,24 @@
 #define SHFL_MAX_CLIENTS            8       /* vboxsf uses one; the rest are tools */
 
 static unsigned g_shfl_open_handles;
+
+/*
+ * Read-only shares: BlueStacks' mountsf mounts BstSharedFolder "rw" and retries "ro" only
+ * if that fails, and MAP_FOLDER does not say which one the guest wants. So the first MAP
+ * of a read-only share that is not mapped at all is refused (VERR_WRITE_PROTECT, a failed
+ * mount for mountsf) and the next one is let through: the retry. The slot is armed again
+ * when its last mapping goes away (UNMAP, client disconnect, device reset). Only the
+ * guest's mount flags change: the host refuses every write to a read-only share anyway.
+ */
+static unsigned g_shfl_map_total[VMMDEV_SF_SLOTS];     /* mappings, all clients */
+static bool g_shfl_ro_refused[VMMDEV_SF_SLOTS];        /* the rw attempt was answered */
+
+static void shfl_map_unref(uint32_t root)
+{
+    if (g_shfl_map_total[root] && --g_shfl_map_total[root] == 0) {
+        g_shfl_ro_refused[root] = false;
+    }
+}
 static unsigned g_shfl_max_total = SHFL_MAX_HANDLES_TOTAL;   /* shfl_limits_init */
 
 #ifndef _WIN32
@@ -124,6 +142,12 @@ static ShflClient *shfl_client_new(void)
 static void shfl_client_free(ShflClient *cl)
 {
     if (cl) {
+        for (uint32_t i = 0; i < VMMDEV_SF_SLOTS; i++) {
+            while (cl->map_refs[i]) {
+                cl->map_refs[i]--;
+                shfl_map_unref(i);
+            }
+        }
         g_hash_table_destroy(cl->handles);
         g_free(cl);
     }
@@ -321,7 +345,17 @@ static int shfl_fn_map_folder(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *
                         vmmdev_esc(name, esc, sizeof(esc)));
                 break;
             }
+            if (s->sf_ro[i] && g_shfl_map_total[i] == 0 && !g_shfl_ro_refused[i]) {
+                g_shfl_ro_refused[i] = true;     /* mountsf's rw attempt: it retries ro */
+                fprintf(stderr, "[vmmdev] shfl MAP '%s': read-only share, first (rw) attempt "
+                        "refused so mountsf retries ro\n", vmmdev_esc(name, esc, sizeof(esc)));
+                snprintf(log, ln, "name='%s' -> refused (read-only share, rw attempt)",
+                         vmmdev_esc(name, esc, sizeof(esc)));
+                rc = SHFL_VERR_WRITE_PROTECT;
+                break;
+            }
             cl->map_refs[i]++;
+            g_shfl_map_total[i]++;
             hgcm_set_u32(c, 1, i);
             snprintf(log, ln, "name='%s' -> root=%u%s", vmmdev_esc(name, esc, sizeof(esc)), i,
                      s->sf_ro[i] ? " (ro)" : "");
@@ -738,6 +772,43 @@ static int shfl_fn_information(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char 
     return SHFL_VINF_SUCCESS;
 }
 
+/*
+ * READLINK: root, path (in), buffer (out, the target as a NUL-terminated string). The
+ * answer is a path relative to the link's directory that stays inside the share, or an
+ * error (the guest turns any error into EPROTO); see shfl_host_readlink().
+ */
+static int shfl_fn_readlink(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *log, size_t ln)
+{
+    uint32_t root;
+    ShflPath p;
+    HgcmBuf b;
+    char tgt[SHFL_MAX_PATH_BYTES + 1];
+    int rc;
+
+    if (c->cparms != 3 || !hgcm_u32(c, 0, &root)) {
+        return SHFL_VERR_INVALID_PARAMETER;
+    }
+    rc = shfl_root_check(s, cl, root);
+    if (rc) {
+        return rc;
+    }
+    rc = shfl_get_path(c, cl, 1, &p);
+    if (rc) {
+        return rc;
+    }
+    if (hgcm_buf(c, 2, &b) || b.size < 2) {
+        shfl_path_free(&p);
+        return SHFL_VERR_INVALID_PARAMETER;
+    }
+    rc = shfl_host_readlink(s->sf_path[root], &p, tgt, MIN((size_t)b.size, sizeof(tgt)));
+    snprintf(log, ln, "depth=%d", p.n);
+    shfl_path_free(&p);
+    if (rc == 0 && !hgcm_buf_write(c, &b, 0, tgt, strlen(tgt) + 1)) {
+        rc = SHFL_VERR_INVALID_PARAMETER;
+    }
+    return rc;
+}
+
 static int shfl_fn_remove(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *log, size_t ln)
 {
     uint32_t root, flags;
@@ -831,6 +902,7 @@ static int shfl_dispatch(VMMDevState *s, ShflClient *cl, HgcmCtx *c, uint32_t fn
             cl->map_refs[root] == 0) {
             return SHFL_VERR_INVALID_PARAMETER;
         }
+        shfl_map_unref(root);
         if (--cl->map_refs[root] == 0) {
             /* release host handles (a removable drive must not stay busy) */
             g_hash_table_foreach_remove(cl->handles, shfl_handle_is_root,
@@ -883,8 +955,7 @@ static int shfl_dispatch(VMMDevState *s, ShflClient *cl, HgcmCtx *c, uint32_t fn
         /* symlink creation is not offered (VBox's default: the guest reports EPERM) */
         return SHFL_VERR_WRITE_PROTECT;
     case SHFL_FN_READLINK:
-        /* links are listed as links but never followed or resolved */
-        return SHFL_VERR_NOT_SUPPORTED;
+        return shfl_fn_readlink(s, cl, c, log, ln);
     default:
         (void)v;
         return SHFL_VERR_NOT_IMPLEMENTED;

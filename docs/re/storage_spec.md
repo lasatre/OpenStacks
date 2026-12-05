@@ -89,7 +89,9 @@ Android7/Pie64/Android11/Android13 (`frontend/logs/*.qemu.log`).
      | anything else (`Documents`, `Pictures`) | same as InputMapper | `nosuid,nodev,ro` |
 
      If the rw mount fails it retries once with `ro`, which is why each share is mapped twice in
-     our logs. uid 1000 = system, gid 1015 = sdcard_rw.
+     our logs. (A read-only OpenStacks share exploits this [built, NOTES 10ai.1]: MAP_FOLDER does
+     not say which mount the guest wants, so the first MAP of an unmapped read-only share
+     answers `VERR_WRITE_PROTECT` and the retry succeeds: the guest sees `ro`.) uid 1000 = system, gid 1015 = sdcard_rw.
    * creates `/mnt/windows/.nomedia` (root:sdcard_rw 0600) unless
      `/data/downloads/.tmp/.bstfolder_enable_media_scanner` exists.
 4. `/system/bin/mountvsf`: a static i386 build of VBox 6.1 `mount.vboxsf` (usage text
@@ -347,8 +349,18 @@ The plan below (3.1-3.7) was followed with these differences:
   `RESOLVE_BENEATH`, which would allow links that stay inside); the last component uses `*at()`
   calls with `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`; FIFOs, sockets and devices are never opened.
   Links are reported as symlinks (lstat), opening one is refused (`VERR_ACCESS_DENIED`),
-  READLINK answers `VERR_NOT_SUPPORTED` (the guest shows EPROTO for the entry) and SYMLINK
-  answers `VERR_WRITE_PROTECT` (EPERM). Removing or renaming a link acts on the link itself.
+  SYMLINK answers `VERR_WRITE_PROTECT` (EPERM). Removing or renaming a link acts on the link
+  itself. **READLINK [built, NOTES 10ai.1]** answers only for a link whose final target (every
+  hop followed, `..` and absolute targets as the host resolves them) lies under the share
+  root, with the path from the link's directory to that object (`../x/y`, `.` for the
+  directory itself; built from the final path names of two opened handles, never from the link's
+  own text; guests resolve relative targets against the link's directory). Links to the outside,
+  dangling links and loops are refused (guest: EPROTO / ENOENT). No other call follows a link:
+  the guest resolves each hop with LOOKUP + READLINK, so every hop is confined on its own.
+  Windows opens the target relative to the verified parent handle with reparse following and
+  checks `GetFinalPathNameByHandleW`; Linux opens it `O_PATH` relative to the walked parent fd
+  and compares `/proc/self/fd/N` paths (absolute in-share targets work, which
+  `RESOLVE_BENEATH` would refuse).
 * **Names.** Windows-only rejects as planned (3.4.3) plus `CONIN$`/`CONOUT$`/`CLOCK$`, `COM0`/
   `LPT0` and the superscript-digit `COM¹`-style names; components are limited to 255 UTF-16
   units on Windows, 255 bytes on Linux; listings skip names that are not valid UTF-8.
@@ -356,7 +368,7 @@ The plan below (3.1-3.7) was followed with these differences:
   attribute-write access or could create or truncate (as VBox: `CREATE_IF_NEW` even when the
   file exists), so `chmod`/`touch` also get EROFS.
 * **Not implemented:** mode changes (INFORMATION SET|FILE applies only the access and
-  modification times; the mount's dmode/fmode decide what the guest sees), READLINK/SYMLINK,
+  modification times; the mount's dmode/fmode decide what the guest sees), SYMLINK,
   COPY_FILE_PART (lastFn stays 24), QUERY_MAPPINGS/QUERY_MAP_NAME (the Linux guest never asks),
   LOCK, wildcard LIST filters (`VERR_NOT_SUPPORTED`; Linux guests never send one).
 * **Limits.** 1024 open handles per client, 1536 in all, 8 shared-folder clients; 8 KiB

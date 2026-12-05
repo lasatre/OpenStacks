@@ -1573,7 +1573,8 @@ def check_shfl_host_c_test() -> None:
     env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
     with tempfile.TemporaryDirectory(prefix="ostshfl_") as d:
         exe = Path(d) / ("shfl_host_test" + (".exe" if sys.platform == "win32" else ""))
-        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", "-o", str(exe), str(src)],
+        cflags = [] if sys.platform == "win32" else ["-pthread"]   # the link-swap threads
+        cc = subprocess.run([gcc, "-std=gnu11", "-O1", "-Wall", *cflags, "-o", str(exe), str(src)],
                             capture_output=True, text=True, env=env)
         if cc.returncode != 0:
             _record(FAIL, "shfl host C test", "compile failed: " + cc.stderr[-300:])

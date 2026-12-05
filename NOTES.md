@@ -2547,6 +2547,94 @@ Settings dialog by eye.
 `check_guestlink_ratelimit` with three launches and one refused, two installs, two agent requests),
 and live on Android13: install through the share completed, and three launches sent back to back (an app, Chrome, a package that does not exist) each got their own result in order (0, 0, -1). Not checked live: the `E <op> <tag>` path against a real refusal (selftest only).
 
+## 10ai. Backlog batch D (shared-folder links and read-only mount, rumble, bstaudio IRQ, AppImage QEMU copy)
+
+Four BACKLOG items, one commit each on `backlog-c2` (stacked on `backlog-c`). Evidence in
+`work/evidence/backlog-c2/`.
+
+### 10ai.1 Shared folder: links that stay inside the share, and a read-only share mounted `ro`
+
+**Links.** Host links (junctions, symlinks) were listed as symlinks (lstat) but READLINK answered
+NOT_SUPPORTED, so the guest's `ls` printed "Protocol error" for every one. Now READLINK answers
+for a link whose *final* target is inside the share, and nothing else changed: **no other call
+ever follows a link.** The guest kernel resolves a symlink itself, one hop at a time (LOOKUP of the
+link, READLINK, LOOKUP of what it said), so each hop goes through the same confined, handle-relative
+walk as before; a chain, a loop or a link into the outside is judged hop by hop, and the guest's
+own ELOOP limit handles loops. The junction-race design of 10ab is untouched: no path string is
+reopened, and neither READLINK nor anything else opens a link target for I/O.
+
+The answer is the relative path from the *link's directory* to the final target (`sub`,
+`../hello.txt`, `.` for the directory itself, `../..` for the root from two levels down), because
+that is what a guest kernel resolves against; "share-relative" would be wrong for a link in a
+subdirectory and an absolute guest path would need the mount point. It is built from two
+OS path names of opened objects (never from the link's own text), so `..` in a target, an
+absolute target that happens to lie in the share, a target in a sibling folder named like the
+share (`share2`) and a chain are all judged by where they really end up:
+* **Windows** (`shfl_host_readlink`): the verified parent handle (10ab) is used; the link is
+  opened relative to it without following (must be a link) and again *with* reparse following
+  (`NtCreateFile` without `FILE_OPEN_REPARSE_POINT`, relative to the same handle, access
+  `FILE_READ_ATTRIBUTES`); `GetFinalPathNameByHandleW` of the parent and of the followed handle
+  must both be under the root's final path (exact component-wise prefix), else ACCESS_DENIED. A
+  dangling link is FILE_NOT_FOUND, a loop ACCESS_DENIED. An answer equal to the entry's own name
+  means it stopped being a link while we looked (CreateSymbolicLink makes a plain directory
+  first) and is refused.
+* **Linux**: the parent is walked as before (`O_PATH|O_NOFOLLOW`, any link on the way refused); the
+  target is opened `openat(parent, name, O_PATH)` (links followed, no side effects on the target)
+  and `/proc/self/fd/N` of the root, the parent and the target are compared. `openat2`
+  `RESOLVE_BENEATH` was not used: it refuses every absolute link, including absolute targets that
+  lie in the share (what `ln -s $PWD/x link` makes). Needs `/proc`; without it every link stays
+  refused. The link's inode is re-checked after the open.
+  A kernel quirk found with this: `openat(O_PATH)` of a symlink that is being replaced concurrently
+  sometimes resolves to the parent directory or even `/` (a short reproduction: 28 of 546 685
+  successful opens, `linux_kernel_symlink_swap_quirk.c/.txt`). That is why the answer is only
+  ever trusted after the root-prefix check, and why the test accepts "." (inside) next to the
+  real target for the link-flip race.
+
+Answers are NUL-terminated and must fit the guest's buffer (BUFFER_OVERFLOW otherwise);
+`shfl_rel_path` is shared by both hosts and unit-tested (prefix components, `ab` vs `a`, exact
+fits).
+
+**Read-only mount.** BlueStacks' `mountsf` mounts `BstSharedFolder` rw and retries `ro` only if
+that fails; MAP_FOLDER does not carry the mount flags, so the device cannot see which one the
+guest wants. Now the first MAP_FOLDER of a read-only share that is not mapped at all answers
+`VERR_WRITE_PROTECT` (counted per share over all clients, armed again when the last mapping goes:
+UNMAP, disconnect, device reset); the retry succeeds and the guest mounts `ro`. A missing host
+folder does not use up the refusal. Side effects: a raw client (the probe) sees one refused MAP on
+a share nothing has mapped yet; a second guest mount of an already mapped share is not refused and
+can still be rw (writes fail with EROFS as before, the host decides). The retry exists on all four
+images (the `mountsf` script is identical, md5 `09bd0834`).
+
+**Tests.**
+* `qemu/tests/shfl_host_test.c`: 137 checks on Windows/NTFS, 132 on Linux (ASan + UBSan), up from
+  85/83. New: `shfl_rel_path` (12), READLINK for in-share directory/file links (junction, absolute
+  and relative symlinks), `..` inside targets, links to the root itself (absolute, from the root
+  and `../..` from two levels down), chains of 3 and 50, loops, a link to itself, dangling, outside
+  links in every form (junction, directory/file symlink, relative `..`, 10 levels of `..`, a target
+  that starts inside and climbs out, a chain ending outside, a sibling folder with the share's name
+  as prefix), an outside link that leads back inside (the final target counts), non-links, the
+  root, paths through an outside link, small buffers, and that open/opendir of an in-share link are
+  still refused. Races: a link flipped inside/outside by a thread while it is read (8 s: about 13 000
+  calls on Windows, 1.1 million on Linux, never an answer other than the inside target or a
+  refusal, plus the in-share "." quirk above on Linux), and the directory holding the link swapped
+  for a link to the outside (34 000 calls, 0 wrong answers). The selftest compiles the test with
+  `-pthread` on Linux.
+* `qemu/tests/shfl_probe.c` against a live Pie64 (raw HGCM as root, share with in-share and outside
+  links): the outside links, the loop, `..` in a target and a link inside an outside link all
+  refused; in-share answers `sub`, `hello.txt`, `../hello.txt`, `.`, `sub/inner.txt` (a 3-link
+  chain); regular file/directory/root EINVAL; `..` and a drive letter in the request INVALID_NAME; a
+  too-small buffer BUFFER_OVERFLOW; bad parameter counts and an unmapped root refused
+  (`pie_probe_links.txt`). Through the guest VFS: `cat` through the chain and through `in_dirlink`,
+  `ls in_root/in_root/sub`, `readlink -f`, a write through an in-share directory link landing in the
+  real folder, outside links still "Protocol error" (`pie_links_live.txt`). With `shared_folder_ro`:
+  the log shows the refused first MAP and the retry, `mount` says `ro`, `touch`/`>`/`rm` give
+  "Read-only file system", reads and links work (`pie_readonly_mount.txt`).
+
+**Not verified.** A Linux host live (the Windows QEMU was the live one; the Linux layer ran under
+the unit test only); the exFAT stick (D: was not plugged in; exFAT has no reparse points, so the
+new checks skip there anyway); reparse tags other than symlink/junction (OneDrive placeholders are
+not name surrogates and count as files, as before); the other images with a read-only share (the
+script is the same; Pie64 was the live image).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

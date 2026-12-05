@@ -2758,6 +2758,69 @@ camera tests of 10ad); user configs with their own device lists (the slots are p
 name, a custom order changes nothing); instances started by an older front-end keep their old slots
 until restarted.
 
+### 10ai.4 AppImage: QEMU runs from a copy outside the mount
+
+**The gap.** 10ad's AppRun wait kept the AppImage mounted while a QEMU from it ran, which covers a
+front-end crash, closing the app and a terminal's Ctrl+C, but not the runtime's own FUSE process
+being killed or the session's processes being ended at logout: the mount goes, and QEMU dies with
+SIGBUS on the first code page it had not touched.
+
+**What it does now** (`frontend/openstacks/qemucopy.py`; Linux, packaged build only): the first time
+the front-end needs QEMU's path (`GlobalSettings.resolved_qemu_path()`, so the engine, the checks
+and the selftests all get it), the bundled `qemu/` folder (executable, `lib/`, `pc-bios/`, the open
+renderer: 44 MB) is copied to `~/.cache/OpenStacks/qemu-<version>-<build id>/`
+(`$XDG_CACHE_HOME`; `OPENSTACKS_CACHE`, or `OPENSTACKS_HOME/cache` when that is set, move it;
+`OPENSTACKS_NO_QEMU_COPY=1` turns the whole thing off) and QEMU is started from there. Details:
+* **Build id and manifest.** `packaging/assemble.py` writes `qemu/MANIFEST` (sha256, size, exec bit,
+  path of the 115 files); the build id is the first 12 hex digits of its hash, so two builds with the
+  same `__version__` (local and CI builds) never share a folder.
+* **Atomic.** Copied into `.qemu-<name>.tmp-<pid>-<random>` next to the final folder, every source
+  file hashed while it is read (a bundle that does not match its manifest is refused, nothing is
+  left behind), the finished copy verified again, `.complete` written, then `rename()`d. Two
+  front-ends racing both end with the same folder (the loser discards its copy).
+* **Integrity.** An existing copy is verified (file list, sizes, exec bits, every sha256) the first
+  time a process uses it (about 0.3 s), and thrown away and re-made when anything differs or is
+  missing. The cache folder is `0700`; files are `0644`/`0755`.
+* **Old versions go.** After a successful `ensure()` every other `qemu-*` folder is removed unless
+  a process executes from it (`/proc/*/exe`) or it was used in the last 10 minutes (`.complete`'s
+  mtime, touched by `ensure()`), and so are dead copiers' temporary folders. A QEMU running from an
+  old copy keeps it (an updated front-end can adopt it, as before).
+* **Failure.** No room (needs 2x + 64 MiB), a read-only cache, a corrupt bundle, a copy that does not
+  start (`qemu --version` is run once per process: a `noexec` home or an SELinux denial): `ensure()` returns the
+  bundled path and says why (`qemucopy.last_note`); QEMU then runs from the mount as before.
+* The smoke test (`run_player.py --smoke`, which CI runs on the AppImage's AppDir) fails unless the
+  copy was made.
+
+**AppRun's wait stays**, unchanged in behaviour: it only waits for a QEMU whose executable is on
+the mount, so with the copy it finds none and exits at once; without a copy (the fallback above) it
+is still what keeps such a QEMU alive. Removing it would leave the fallback exposed to the old bug
+for no gain.
+
+**Checked** (WSL `OpenStacksDev`, AppImage `0.4.1-c2.test` built by `packaging/build_linux.sh` with
+the cache, the FUSE mount from `--appimage-mount`; `appimage_test.txt`, `frozen_resolve.txt`):
+* The AppImage's `--smoke` copies on the first run (whole run 1.0 s) and reuses the copy on the
+  second (verified, not copied); the cache holds `qemu-0.4.1-3d244c5909b9/` with `MANIFEST` and
+  `.complete`, 0700 parent.
+* Control: a QEMU started from the mount (`-S`, QMP socket, `-device bstaudio`), then the runtime
+  and its FUSE child SIGKILLed (mounts left: 0): the next QMP commands (`qom-list-types`,
+  `query-qmp-schema`, `device-list-properties`...) end in `Bus error (core dumped)`. The same
+  QEMU from the cache copy, killed-mount at the same moment, answers all ten commands and stays alive.
+* AppRun with a QEMU from the copy running: the front-end's exit returns in 0.38 s, no "waiting"
+  line. With a QEMU from the mount (started from `--appimage-mount`): "waiting for 1 running
+  instance(s) started from this AppImage", it exits when that QEMU does.
+* A 2-day-old extra copy is removed on the next run; the in-place source frozen-emulation
+  (`sys.frozen`, the AppDir's executable) resolves QEMU to the cache path, sees the five OpenStacks
+  devices through it (`-device help`), `checks.run()` has no problems, the opt-out env works.
+* Selftest `check_qemucopy` (synthetic bundle, Windows and Linux): copy with exec bit, reuse, a
+  damaged copy and a missing file re-made, a bundle file that no longer matches its manifest ->
+  bundle used and nothing left in the cache, old copy and dead temporary folder removed, a recent
+  copy kept, a copy a process runs from kept (Linux), two racing threads, `..` in the manifest refused.
+
+**Not verified.** The Fedora laptop (not available): its real logout / `kill` of the runtime and the
+SELinux labels of `~/.cache` and `noexec` homes: the `--version` start check falls back to the bundle
+for them, but it was only exercised for the working case. A full instance start from the AppImage (no display and no assets in WSL): the engine
+code path was exercised through `resolved_qemu_path` and `-device help`, not a boot.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

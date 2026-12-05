@@ -45,7 +45,7 @@ import secrets
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from . import paths
+from . import __version__, paths, qemucopy
 
 REPO_ROOT = paths.CONF_DIR                           # <repo>/frontend | <data>
 PROJECT_ROOT = paths.APP_DIR                         # <repo> | <app>
@@ -112,7 +112,11 @@ class GlobalSettings:
     def resolved_qemu_path(self) -> str:
         if self.qemu_path:
             return self.qemu_path
-        return _first_existing(DEFAULT_QEMU_CANDIDATES)
+        found = _first_existing(DEFAULT_QEMU_CANDIDATES)
+        if found and Path(found) == paths.QEMU_EXE and qemucopy.active():
+            # the AppImage's mount goes away with its runtime: QEMU runs from a copy (10ai.4)
+            return str(qemucopy.ensure(paths.QEMU_EXE, __version__))
+        return found
 
     def resolved_adb_path(self) -> str:
         if self.adb_path:

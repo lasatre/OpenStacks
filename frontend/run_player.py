@@ -52,6 +52,14 @@ def smoke(report: str = "") -> int:
     for k, p in need.items():
         ok &= p.exists()
         lines.append(f"{'ok  ' if p.exists() else 'FAIL'} {k}: {p}")
+    if paths.FROZEN and sys.platform.startswith("linux"):
+        # QEMU runs from a verified copy outside the AppImage's mount (NOTES 10ai.4); the smoke
+        # test's OPENSTACKS_HOME holds the cache, so nothing is left in the user's ~/.cache
+        from openstacks import qemucopy
+        exe = qemucopy.ensure(paths.QEMU_EXE, __version__)
+        good = exe != paths.QEMU_EXE and exe.exists() and (exe.parent / "pc-bios").is_dir()
+        ok &= good
+        lines.append(f"{'ok  ' if good else 'FAIL'} qemu copy: {exe} ({qemucopy.last_note})")
     try:
         import truststore
         lines.append(f"ok   truststore {truststore.__version__} (OS certificate verification)")

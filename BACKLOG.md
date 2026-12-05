@@ -117,12 +117,11 @@ brackets). Move an item to NOTES when it lands.
 - **Camera gaps** - the camera works (bstcamera, off by default, setting + indicator, NOTES
   10ad; Linux live-tested on Fedora 45 after the GLX-abort fix), upright in portrait too
   (10ag.2). Open: rotations 2/3 and camera apps other than AOSP Camera were not checked.
-- **AppImage: QEMU after the runtime itself dies** - AppRun keeps the AppImage mounted while
-  a QEMU started from it runs (NOTES 10ad), which covers front-end crashes, closing the app and
-  a terminal's Ctrl+C. Killing the runtime's FUSE process (or a logout ending the session's
-  processes) still unmounts under a running QEMU, which then dies with SIGBUS. Covering that
-  needs QEMU off the mount: copy `qemu/` (with its libraries and pc-bios) once per version to
-  e.g. `~/.cache/OpenStacks/qemu-<version>/` and launch it from there.
+- **AppImage: untested on the real desktop** - QEMU now runs from a verified copy in
+  `~/.cache/OpenStacks` [10ai.4], so a dying runtime no longer takes it down (WSL: a killed FUSE
+  mount killed a mount-based QEMU and not the copy). Not tried on Fedora / with SELinux or a
+  `noexec` home (the start check falls back to the mount); copies of old versions are only
+  removed by the next run of a newer one.
 - **Microphone gaps** - capture works (off by default, setting + indicator, NOTES 10aa); open: no host input device choice / input volume (Linux `pa`/PipeWire capture confirmed, NOTES 10af).
 - **Shared clipboard gaps** - text works both ways on the native and the VNC display (NOTES 10ae,
   10ag.6). Open: no images/files; Android -> host text is cut at 16351 UTF-16 units by the guest's native hook

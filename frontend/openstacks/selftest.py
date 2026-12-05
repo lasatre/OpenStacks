@@ -2418,6 +2418,147 @@ def check_gamepad_rumble() -> None:
         g.close()
 
 
+def check_qemucopy() -> None:
+    """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
+    with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
+    manifest refused (the caller then runs from the bundle), old versions and dead temporary
+    folders removed, a copy that a process executes from kept, two threads racing."""
+    import os
+    import shutil
+    import tempfile
+    import threading
+    from . import qemucopy as qc
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    with tempfile.TemporaryDirectory(prefix="ostqc_") as d:
+        d = Path(d)
+        src = d / "bundle" / "qemu"
+        (src / "lib").mkdir(parents=True)
+        (src / "pc-bios" / "keymaps").mkdir(parents=True)
+        exe = src / "qemu-system-x86_64"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(exe, 0o755)
+        (src / "lib" / "libx.so.1").write_bytes(os.urandom(300000))
+        (src / "pc-bios" / "bios-256k.bin").write_bytes(os.urandom(70000))
+        (src / "pc-bios" / "keymaps" / "en-us").write_text("keymap")
+        manifest = qc.build_manifest(src)
+        (src / qc.MANIFEST).write_text(manifest, encoding="utf-8")
+        cache = d / "cache"
+        os.environ["OPENSTACKS_CACHE"] = str(cache)
+        try:
+            qc._result.clear()
+            qc._verified.clear()
+            e1 = qc.ensure(exe, "9.9.9")
+            copy = e1.parent
+            ok(e1 != exe and e1.exists() and copy.parent == cache, "copied to the cache")
+            ok(copy.name == f"qemu-9.9.9-{qc.build_id(manifest)}", f"folder name {copy.name}")
+            ok(qc.verify(copy, qc.parse_manifest(manifest)) is None, "copy verifies")
+            ok(sys.platform == "win32" or os.access(e1, os.X_OK), "exec bit kept")
+            ok((copy / "pc-bios" / "keymaps" / "en-us").read_text() == "keymap", "subfolders")
+            ok(not [p for p in cache.iterdir() if p.name.startswith(".")], "no temporary folder left")
+            n_before = qc.last_note
+            qc._result.clear()                       # a new process: verified again, not copied
+            e2 = qc.ensure(exe, "9.9.9")
+            ok(e2 == e1 and "cached copy" in qc.last_note, f"reuse ({n_before} / {qc.last_note})")
+            # damage: same size, other bytes; and a missing file
+            lib = copy / "lib" / "libx.so.1"
+            raw = bytearray(lib.read_bytes())
+            raw[1000] ^= 0xFF
+            lib.write_bytes(bytes(raw))
+            qc._result.clear()
+            qc._verified.clear()
+            e3 = qc.ensure(exe, "9.9.9")
+            ok(e3 == e1 and qc.verify(copy, qc.parse_manifest(manifest)) is None,
+               "a damaged copy is made again")
+            (copy / "pc-bios" / "bios-256k.bin").unlink()
+            qc._result.clear()
+            qc._verified.clear()
+            qc.ensure(exe, "9.9.9")
+            ok((copy / "pc-bios" / "bios-256k.bin").exists(), "a missing file is made again")
+            # a bundle file that no longer matches its manifest: nothing is copied, bundle used
+            (src / "pc-bios" / "keymaps" / "en-us").write_text("KEYMAP")
+            qc._result.clear()
+            qc._verified.clear()
+            shutil.rmtree(copy)
+            e4 = qc.ensure(exe, "9.9.9")
+            ok(e4 == exe and not copy.exists() and "failed" in qc.last_note,
+               f"corrupt bundle -> run from the bundle ({qc.last_note})")
+            ok(not [p for p in cache.iterdir()], "nothing left behind by the failed copy")
+            (src / "pc-bios" / "keymaps" / "en-us").write_text("keymap")
+            # old versions and dead temporary folders go; a copy in use or just used stays
+            old = cache / "qemu-0.0.1-aaaaaaaaaaaa"
+            old.mkdir()
+            (old / qc.DONE).write_text("x")
+            os.utime(old / qc.DONE, (1, 1))
+            fresh = cache / "qemu-0.0.2-bbbbbbbbbbbb"
+            fresh.mkdir()
+            (fresh / qc.DONE).write_text("x")
+            deadtmp = cache / ".qemu-0.0.1-aaaaaaaaaaaa.tmp-999999-abc"
+            deadtmp.mkdir()
+            os.utime(deadtmp, (1, 1))
+            qc._result.clear()
+            qc._verified.clear()
+            e5 = qc.ensure(exe, "9.9.9")
+            ok(e5.exists() and not old.exists() and not deadtmp.exists(),
+               "old copy and dead temporary folder removed")
+            ok(fresh.exists(), "a copy used in the last 10 minutes is kept")
+            if sys.platform.startswith("linux"):
+                busy = cache / "qemu-0.0.3-cccccccccccc"
+                busy.mkdir()
+                (busy / qc.DONE).write_text("x")
+                os.utime(busy / qc.DONE, (1, 1))
+                shutil.copy2("/bin/sleep", busy / "sleeper")
+                p = subprocess.Popen([str(busy / "sleeper"), "30"])
+                try:
+                    time.sleep(0.2)
+                    qc._result.clear()
+                    qc._verified.clear()
+                    qc.ensure(exe, "9.9.9")
+                    ok(busy.exists(), "a copy a process executes from is kept")
+                finally:
+                    p.kill()
+                    p.wait()
+            if sys.platform.startswith("linux"):
+                # a copy that does not start (noexec home, SELinux) -> the bundle is used
+                bad_src = d / "bundle2" / "qemu"
+                bad_src.mkdir(parents=True)
+                (bad_src / "qemu-system-x86_64").write_text("#!/bin/sh\nexit 3\n")
+                os.chmod(bad_src / "qemu-system-x86_64", 0o755)
+                (bad_src / qc.MANIFEST).write_text(qc.build_manifest(bad_src), encoding="utf-8")
+                qc._result.clear()
+                qc._verified.clear()
+                e6 = qc.ensure(bad_src / "qemu-system-x86_64", "9.9.9")
+                ok(e6 == bad_src / "qemu-system-x86_64" and "does not start" in qc.last_note,
+                   f"a copy that does not start -> bundle ({qc.last_note})")
+            # two front-ends at once end with one copy
+            shutil.rmtree(cache)
+            qc._result.clear()
+            qc._verified.clear()
+            res: list[Path] = []
+            ths = [threading.Thread(target=lambda: res.append(qc.ensure(exe, "9.9.9")))
+                   for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
+            ok(len(res) == 2 and res[0] == res[1] and qc.verify(
+                res[0].parent, qc.parse_manifest(manifest)) is None, "racing ensure() calls")
+            # the manifest parser refuses paths that leave the folder
+            try:
+                qc.parse_manifest("0" * 64 + " 1 0 ../x")
+                ok(False, "manifest path with ..")
+            except ValueError:
+                pass
+        finally:
+            os.environ.pop("OPENSTACKS_CACHE", None)
+    _record(PASS if not bad else FAIL, "qemu copy outside the AppImage (atomic, verified, cleaned)",
+            "; ".join(bad) if bad else "copy, reuse, repair, corrupt bundle, cleanup, race")
+
+
 def check_clipboard_helpers() -> None:
     """Shared clipboard (NOTES 10ae): guest encoding, cut, lenient decode, loop rules."""
     import base64
@@ -2764,6 +2905,7 @@ def main() -> int:
     check_gamepad_guide()
     check_gamepad_virtual_sdl()
     check_gamepad_rumble()
+    check_qemucopy()
     check_home_rotation()
     check_guestlink_helpers()
     check_guestlink_commands()

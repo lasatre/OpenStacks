@@ -351,12 +351,14 @@ class InstanceEditDialog(QDialog):
             return str(e)
         if self._store is None:
             return ""
+        if self._inst is not None and port == self._inst.adb_port:
+            return ""                    # not changed: not judged (its other ports may already overlap)
         if self._inst is None:
             # a new instance: its VNC/monitor ports are chosen at creation, so judge only ADB
             who = self._store._taken_ports().get(port)
             return f"ADB port {port} is already used by {who}" if who else ""
         probe = replace(self._inst, adb_port=port)
-        return "\n".join(self._store.port_conflicts(probe))
+        return "\n".join(self._store.changed_port_problems(self._inst, probe))
 
     def accept(self) -> None:
         msg = self.port_problem()
@@ -419,6 +421,12 @@ class ManagerWindow(QMainWindow):
         hotfix.configure(self.store.global_settings)    # online_refresh etc. for image installs too
         self.statusMsg.connect(lambda m: self.statusBar().showMessage(m, 15000))
         qemu_engine.status = self.statusMsg.emit
+        try:                    # a 0.5.0 clone got another instance's ports (NOTES 10ao.8)
+            fixed = self.store.repair_ports(qemu_engine.is_running)
+        except (ValueError, OSError):
+            fixed = []
+        if fixed:
+            QTimer.singleShot(0, lambda: self.statusBar().showMessage("; ".join(fixed), 20000))
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 
@@ -803,7 +811,12 @@ class ManagerWindow(QMainWindow):
                  else "Also delete this instance's disks and data")
         ck = QCheckBox(label)
         ck.setChecked(False)
-        ck.setEnabled(size > 0)
+        folder = self.store.instance_dir(name)
+        ck.setEnabled(folder is not None)         # an empty folder can go too
+        if folder is not None:
+            ck.setToolTip(str(folder))
+            box.setInformativeText(box.informativeText() +
+                                   f"\n\nFolder: {folder}\nOnly this folder is touched.")
         box.setCheckBox(ck)
         if box.exec() != QMessageBox.Yes:
             return
@@ -931,7 +944,8 @@ class ManagerWindow(QMainWindow):
         from dataclasses import fields
         work = replace(inst)                 # validate a copy: a rejected dialog changes nothing
         dlg.apply_to(work)
-        errs = work.validate()
+        errs = [e for e in work.validate() if e not in work.port_range_errors()]
+        errs += self.store.changed_port_problems(inst, work)
         if errs:
             QMessageBox.critical(self, "Invalid", "\n".join(errs))
             return
@@ -953,7 +967,11 @@ class ManagerWindow(QMainWindow):
                          != (inst.shared_folder, inst.shared_folder_ro))
         for f in fields(work):
             setattr(inst, f.name, getattr(work, f.name))
-        self.store.update(inst)
+        try:
+            self.store.update(inst)
+        except ValueError as e:
+            QMessageBox.critical(self, "Invalid", str(e))
+            return
         if share_changed and qemu_engine.is_running(inst):
             self.statusBar().showMessage(
                 f"{inst.name}: the shared folder changes at the next start of the instance",

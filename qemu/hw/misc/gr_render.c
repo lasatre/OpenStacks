@@ -2854,11 +2854,12 @@ bool ost_input_focus(void)
 
 /* Player shortcuts (NOTES 10ao.6). Keys typed into this window never reach the front-end's Qt
  * shortcuts, so the front-end registers its combinations ("hot" line) and a matching key press
- * goes there as "H <index>" instead of to the guest; its repeats and release are taken too.
- * Modifiers are tracked here from the key stream (evdev codes, both display backends), the
- * ones the guest sees stay as they are (a lone Ctrl does nothing in Android). Ctrl+Shift
- * combinations are always the player's; a plain Ctrl+key yields to the game controls when
- * they map that key, so Ctrl (crouch) + S (back) in a game is not a screenshot. */
+ * goes there as "Y <code>" instead of to the guest (not "H": that prefix carries guest-call
+ * completions); its repeats and release are taken too. Modifiers are tracked here from the key
+ * stream (evdev codes, both display backends); the ones the guest sees stay as they are (a lone
+ * Ctrl does nothing in Android). A combination yields to the game controls, whatever its
+ * modifiers, when they map the letter or one of the modifiers held: Ctrl (crouch) + S (back),
+ * or Ctrl + Shift (sprint) + R, in a game is not the player's screenshot or rotate. */
 static unsigned g_modKeys;           /* bit per modifier key held: LCtrl RCtrl LShift RShift LAlt RAlt */
 static uint64_t g_hotHeld[12];       /* evdev keys whose press went to the front-end as a shortcut */
 
@@ -2870,6 +2871,18 @@ static unsigned gr_mod_bit(unsigned lnx)
     case 56: return 16; case 100: return 32;     /* KEY_LEFTALT, KEY_RIGHTALT */
     }
     return 0;
+}
+
+static const unsigned gr_mod_evdev[6] = { 29, 97, 42, 54, 56, 100 };
+
+static bool gr_mods_mapped_by_controls(void)
+{
+    for (unsigned i = 0; i < 6; i++) {
+        if ((g_modKeys >> i & 1) && ost_input_wants_key(gr_mod_evdev[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static unsigned gr_hot_mods(void)
@@ -2901,15 +2914,15 @@ static bool gr_hotkey_taken(unsigned lnx, bool down)
         return true;                              /* auto-repeat */
     }
     unsigned mods = gr_hot_mods();
-    unsigned idx = mods ? ost_input_hotkey(lnx, mods) : 0;
-    if (!idx) {
+    unsigned code = mods ? ost_input_hotkey(lnx, mods) : 0;
+    if (!code) {
         return false;
     }
-    if (mods != 3 && ost_input_wants_key(lnx)) {  /* plain Ctrl+key: a mapped key stays the game's */
-        return false;
+    if (ost_input_wants_key(lnx) || gr_mods_mapped_by_controls()) {
+        return false;                             /* the game's: its controls map the key or a held modifier */
     }
     g_hotHeld[lnx / 64] |= 1ull << (lnx % 64);
-    ost_input_printf("H %u", idx - 1);
+    ost_input_printf("Y %u", code);
     return true;
 }
 
@@ -3381,8 +3394,19 @@ static bool gr_input_msg(HWND h, UINT m, WPARAM w, LPARAM l)
         int sc = (int)((l >> 16) & 0xff);
         bool ext = (l >> 24) & 1;
         if (sc == 0) {                  /* injected by VK only (some automation): derive the scan code */
-            sc = (int)MapVirtualKeyW((UINT)w, MAPVK_VK_TO_VSC);
-            if (sc == 0) return true;
+#ifndef MAPVK_VK_TO_VSC_EX
+#define MAPVK_VK_TO_VSC_EX 4
+#endif
+            UINT r = MapVirtualKeyW((UINT)w, MAPVK_VK_TO_VSC_EX);
+            sc = (int)(r & 0xff);
+            /* MapVirtualKey answers the numpad scan code for the arrow/navigation VKs and does not
+             * set the 0xE0 prefix for them (VK_LEFT -> 0x4B = KP4); they are extended keys */
+            ext = (r >> 8) == 0xE0 ||
+                  (((UINT)w >= VK_PRIOR && (UINT)w <= VK_DOWN) ||      /* PgUp PgDn End Home arrows */
+                   (UINT)w == VK_INSERT || (UINT)w == VK_DELETE || (UINT)w == VK_SNAPSHOT ||
+                   (UINT)w == VK_RCONTROL || (UINT)w == VK_RMENU || (UINT)w == VK_DIVIDE ||
+                   (UINT)w == VK_NUMLOCK || (UINT)w == VK_LWIN || (UINT)w == VK_RWIN || (UINT)w == VK_APPS);
+            if (sc == 0 || (r >> 8) == 0xE1) return true;
         }
         gr_input_post((GrInputEv){ .kind = 1, .qnum = ext ? (0x80 | sc) : sc,
                                    .down = (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) });

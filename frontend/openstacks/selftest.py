@@ -3249,6 +3249,18 @@ def _port_dialog_checks() -> int:
     _ok(dn.port_problem() == "", "new dialog suggestion is free")
     dn.ed_adbport.setText(str(a.adb_port))
     _ok("already used" in dn.port_problem(), "new dialog: taken port refused")
+    # the unchanged ADB port of an instance whose other ports overlap is not judged (10ao.8.2)
+    d2 = InstanceEditDialog(st.get_instance("B"), None, store=st)
+    _ok(d2.port_problem() == "", f"unchanged port: {d2.port_problem()!r}")
+    # the shortcut line from QEMU: "Y <code>" only; "H <id> ..." (guest-call completions) is not one
+    from .controls.engine import Engine
+    eng = Engine(65000)
+    got: list[str] = []
+    eng.hotkey.connect(got.append)
+    eng.set_hotkeys(["Ctrl+L", "Ctrl+Shift+L", "Bogus"])
+    for line in ("Y 1062", "Y 3110", "Y 3110 x", "H 26", "H 1062", "H 1062 AAAA", "Y 1", "Y x", "Y"):
+        eng._on_line(line)
+    _ok(got == ["Ctrl+L", "Ctrl+Shift+L"], f"engine shortcut lines: {got}")
     print("; ".join(bad) or "ok", flush=True)
     os._exit(1 if bad else 0)
 
@@ -3336,6 +3348,41 @@ def check_port_validation() -> None:
             ok(st3._free_port(held, {}) != held, "host-busy port skipped")
         finally:
             srv.close()
+        # 0.5.0 clones: the same ports as another instance (and some out of range). They can still be
+        # edited (a RAM change saves), and the start-up repair gives the later one free ports.
+        st4 = Store(Path(tempfile.mkdtemp()) / "s.conf")
+        st4.check_host_ports = False
+        st4.global_settings.instances_dir = tempfile.mkdtemp(prefix="ostrep_")
+        o = st4.create("Orig")
+        (Path(st4.global_settings.instances_dir) / "Orig").mkdir()          # the older folder
+        time.sleep(0.05)
+        for n in ("Clone1", "Clone2"):
+            (Path(st4.global_settings.instances_dir) / n).mkdir()
+        before = dict(o.port_map())
+        c1 = replace(o, name="Clone1")
+        c2 = replace(o, name="Clone2", vnc_port=70000, monitor_port=100)
+        st4._instances["Clone1"], st4._instances["Clone2"] = c1, c2
+        for n in ("Clone1", "Clone2"):
+            cur = st4.get_instance(n)
+            st4.update(replace(cur, ram_mb=2048))             # no exception
+            ok(st4.get_instance(n).ram_mb == 2048, f"{n}: RAM change saved with clashing ports")
+        try:
+            st4.update(replace(st4.get_instance("Clone1"), adb_port=o.vnc_port))
+            bad.append("changing to a taken ADB port was accepted")
+        except ValueError:
+            pass
+        msgs = st4.repair_ports(lambda n: False)
+        allp = [p for i in st4._instances.values() for p in i.port_map().values()]
+        ok(len(msgs) == 2 and len(allp) == len(set(allp)) and not any(i.validate() for i in st4._instances.values()),
+           f"repair: {msgs} ports {allp}")
+        ok(st4.get_instance("Orig").port_map() == before, "repair: the oldest instance keeps its ports")
+        ok(st4.repair_ports(lambda n: False) == [], "repair is a one-time thing")
+        st5 = Store(Path(tempfile.mkdtemp()) / "t.conf")
+        st5.check_host_ports = False
+        a5 = st5.create("A5")
+        st5._instances["B5"] = replace(a5, name="B5")
+        ok(st5.repair_ports(lambda n: n == "B5") == [] and st5.get_instance("B5").adb_port == a5.adb_port,
+           "repair leaves a running instance alone")
         # the dialog: its own process (a QApplication does not belong in the headless run)
         import subprocess
         pr = subprocess.run([sys.executable, "-m", "openstacks.selftest", "--port-dialog"],
@@ -3418,6 +3465,29 @@ def check_delete_instance_data() -> None:
                 os.rmdir(inst_dir / "D")
         else:
             bad.append("could not make a folder link for the test")
+        # names that differ only by case share a folder on Windows; another instance's data disk inside the folder
+        st.create("Gam")
+        st.create("gam")
+        (inst_dir / "Gam").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Gam", delete_data=True)
+            bad.append("case-clash instance deleted its folder")
+        except ValueError:
+            pass
+        ok((inst_dir / "Gam").exists() and "Gam" in st._instances, "case clash: nothing removed")
+        st.create("Host")
+        st.create("Guest", data_disk=str(inst_dir / "Host" / "Data.vhdx"))
+        (inst_dir / "Host").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host", delete_data=True)
+            bad.append("folder holding another instance's data disk deleted")
+        except ValueError:
+            pass
+        ok((inst_dir / "Host").exists(), "foreign data disk inside: folder kept")
+        st.create("Empty")
+        (inst_dir / "Empty").mkdir(parents=True, exist_ok=True)
+        ok(st.instance_dir("Empty") is not None and st.delete("Empty", delete_data=True) == 0
+           and not (inst_dir / "Empty").exists(), "an empty folder is removed")
         # custom data disk outside the instances dir is not touched; odd names are refused
         e = st.create("E", data_disk=str(outside / "Data.vhdx"))
         (outside / "Data.vhdx").write_bytes(b"z")

@@ -64,7 +64,7 @@ class Engine(QObject):
         self.ch = InputChannel(port, self, token=token)
         self.ch.line.connect(self._on_line)
         self.ch.connected.connect(self._on_connected)
-        self._hot: list[tuple[int, str]] = []     # (mods << 10 | evdev, key sequence) given to QEMU
+        self._hot: dict[int, str] = {}            # mods << 10 | evdev -> key sequence, given to QEMU
         self.ch.disconnected.connect(self.release_all)
         self.ch.disconnected.connect(lambda: setattr(self, "qemu_focus", False))
         self.pads = Gamepads()
@@ -394,16 +394,16 @@ class Engine(QObject):
     def set_hotkeys(self, seqs) -> None:
         """The player's own shortcuts. Keys typed into the QEMU window never reach Qt, so QEMU
         is told the combinations and answers `H <n>` instead of passing the key to the guest."""
-        self._hot = []
+        self._hot = {}
         for s in seqs:
             c = self.hot_code(s)
-            if c and all(c != x for x, _ in self._hot):
-                self._hot.append((c, s))
+            if c and c not in self._hot:
+                self._hot[c] = s
         self._send_hot()
 
     def _send_hot(self) -> None:
         if self.ch.is_open:
-            self.ch.send("hot " + " ".join(str(c) for c, _ in self._hot))
+            self.ch.send("hot " + " ".join(str(c) for c in self._hot))
             self.ch.flush()
 
     def _on_connected(self) -> None:
@@ -562,8 +562,9 @@ class Engine(QObject):
         p = line.split()
         kind = p[0]
         try:
-            if kind == "H":
-                self.hotkey.emit(self._hot[int(p[1])][1])
+            if kind == "Y":                      # "Y <code>": a registered player shortcut (not "H": that
+                if len(p) == 2 and int(p[1]) in self._hot:        # is guestlink's hcall completion)
+                    self.hotkey.emit(self._hot[int(p[1])])
             elif kind == "K":
                 for n in keys.names_for_code(int(p[1])):
                     self.dispatch(n, p[2] == "1")

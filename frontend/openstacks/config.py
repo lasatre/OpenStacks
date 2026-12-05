@@ -547,6 +547,18 @@ class Store:
         d = self.instance_dir(name)
         if d is None:
             return 0
+        for other, oi in self._instances.items():
+            if other != name and other.lower() == name.lower():
+                raise ValueError(f"{other!r} differs from {name!r} only by case, so on this computer "
+                                 "they share one folder; not deleting it")
+            if other != name and oi.data_disk:
+                try:
+                    inside = os.path.normcase(os.path.realpath(oi.data_disk)).startswith(
+                        os.path.normcase(os.path.realpath(d)) + os.sep)
+                except OSError:
+                    inside = False
+                if inside:
+                    raise ValueError(f"the data disk of {other!r} is inside this folder; not deleting it")
         size = _tree_size(d)
         _remove_tree(d)
         return size
@@ -568,10 +580,9 @@ class Store:
         if inst.name not in self._instances:
             raise KeyError(f"no instance named {inst.name!r}")
         old = self._instances[inst.name]
-        if old.port_map() != inst.port_map():           # only judge ports that changed
-            problems = inst.port_range_errors() + self.port_conflicts(inst)
-            if problems:
-                raise ValueError("\n".join(problems))
+        problems = self.changed_port_problems(old, inst)    # unchanged ports are not judged
+        if problems:
+            raise ValueError("\n".join(problems))
         self._instances[inst.name] = inst
         self.save()
 
@@ -603,6 +614,87 @@ class Store:
             if p in taken:
                 out.append(f"{what} port {p} is already used by {taken[p]}")
         return out
+
+    def changed_port_problems(self, old: Instance, new: Instance) -> list[str]:
+        """Range and collision problems of the ports that differ between old and new (the ADB
+        port is the only one the dialog edits; an instance whose other ports already overlap
+        or are out of range can still be edited, NOTES 10ao.8)."""
+        om, nm = old.port_map(), new.port_map()
+        changed = {k for k in nm if nm[k] != om.get(k)}
+        if not changed:
+            return []
+        rng = [e for e in new.port_range_errors()
+               if (e.startswith("ADB") and "ADB" in changed)
+               or (e.startswith("VNC") and "VNC" in changed)
+               or (e.startswith("Monitor") and any(k.startswith("monitor") or k.startswith("game")
+                                                   or k.startswith("camera") for k in changed))]
+        out = list(rng)
+        taken = self._taken_ports(ignore=new.name)
+        for what in changed:
+            p = nm[what]
+            if p in taken:
+                out.append(f"{what} port {p} is already used by {taken[p]}")
+            for other, q in nm.items():
+                if other != what and q == p and what < other:      # each pair once
+                    out.append(f"{what} port {p} is the same as the {other} port")
+        return out
+
+    def repair_ports(self, running=None) -> list[str]:
+        """One-time repair on start-up for instances whose ports clash with another instance's (a
+        0.5.0 clone got the defaults) or are out of range, ports the edit dialog cannot change.
+        Instances are taken oldest folder first (then by name); a later one gives way. The ADB port is kept when it is
+        not the one in conflict. An instance that is running is left alone (QEMU holds its ports).
+        Returns messages for the status bar; saves the conf when something changed. NOTES 10ao.8."""
+        if running is None:
+            from .qemu_engine import ENGINE
+            running = ENGINE.is_running
+        taken: dict[int, str] = {}
+        msgs: list[str] = []
+        def born(n: str) -> float:
+            """When the instance's folder was made: the oldest keeps its ports (a clone is newer)."""
+            try:
+                return os.stat(Path(self.global_settings.resolved_instances_dir()) / n).st_ctime
+            except OSError:
+                return float("inf")
+        for name in sorted(self._instances, key=lambda n: (born(n), n)):
+            i = self._instances[name]
+            mine: dict[int, str] = {}
+
+            def clash(ps) -> bool:
+                return any(p in taken or p in mine for p in ps)
+            ok_adb = PORT_MIN <= i.adb_port <= PORT_MAX and not clash((i.adb_port,))
+            ok_vnc = (VNC_PORT_MIN <= i.vnc_port <= PORT_MAX and not clash((i.vnc_port,))
+                      and (not ok_adb or i.vnc_port != i.adb_port))
+            m = i.monitor_port
+            derived = (m, m + 2000, m + 3000)
+            ok_mon = (PORT_MIN <= m <= PORT_MAX - 3000 and not clash(derived)
+                      and len(set(derived + ((i.adb_port,) if ok_adb else ()) +
+                                  ((i.vnc_port,) if ok_vnc else ()))) == 3 + (1 if ok_adb else 0) + (1 if ok_vnc else 0))
+            if (ok_adb and ok_vnc and ok_mon) or running(name):
+                for p in (i.adb_port, i.vnc_port, *derived):
+                    taken[p] = name
+                continue
+            old = dict(i.port_map())
+            pool = dict(taken)
+            for p in ((i.adb_port,) if ok_adb else ()) + ((i.vnc_port,) if ok_vnc else ()) + (derived if ok_mon else ()):
+                pool[p] = name
+            if not ok_adb:
+                i.adb_port = self._free_port(5555, pool)
+                pool[i.adb_port] = name
+            if not ok_vnc:
+                i.vnc_port = self._free_port(5901, pool)
+                pool[i.vnc_port] = name
+            if not ok_mon:
+                i.monitor_port = self._free_monitor(4446, pool)
+            for p in i.port_map().values():
+                taken[p] = name
+            now = i.port_map()
+            msgs.append(f"{name}: ports changed to avoid a clash (" +
+                        ", ".join(f"{k.split(' ')[0]} {old[k]} -> {now[k]}" for k in ("ADB", "VNC", "monitor")
+                                  if old[k] != now[k]) + ")")
+        if msgs:
+            self.save()
+        return msgs
 
     def _host_busy(self, port: int) -> bool:
         if not self.check_host_ports:

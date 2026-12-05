@@ -1366,6 +1366,7 @@ class PlayerWindow(QMainWindow):
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
+        self._acting_pane = None            # set while a shortcut from a screen runs (10ao.8.3)
         from . import hotfix
         hotfix.configure(store.global_settings)      # online_refresh / follow_lib_updates (10aj.6)
         self.setWindowTitle("OpenStacks Player")
@@ -1576,7 +1577,13 @@ class PlayerWindow(QMainWindow):
             return
         for a in self._host_actions():
             if a.shortcut().toString() == seq:
-                QTimer.singleShot(0, a.trigger)        # not inside the channel's read slot
+                def run(a=a, pane=pane) -> None:
+                    self._acting_pane = pane           # the pane that sent it, not the tab in front
+                    try:
+                        a.trigger()
+                    finally:
+                        self._acting_pane = None
+                QTimer.singleShot(0, run)              # not inside the channel's read slot
                 return
 
     def current_pane(self) -> Optional[PlayerPane]:
@@ -1598,7 +1605,8 @@ class PlayerWindow(QMainWindow):
         m.exec(bar.mapToGlobal(pos))
 
     def _with_pane(self, method: str) -> None:
-        pane = self.current_pane()
+        pane = self._acting_pane or self.current_pane()     # a shortcut typed into a popped-out screen
+        self._acting_pane = None
         if pane is None:
             self.statusBar().showMessage("No instance tab focused.", 3000)
             return

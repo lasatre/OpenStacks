@@ -90,7 +90,7 @@ const uint8_t *gr_render_frame(unsigned *seq, int *w, int *h);
 bool ost_input_connected(void);
 bool ost_input_focus(void);          /* the screen window has input focus (the last "F" line) */
 bool ost_input_wants_key(unsigned evdev);
-unsigned ost_input_hotkey(unsigned evdev, unsigned mods);   /* 1-based index of a player shortcut, 0 = none */
+unsigned ost_input_hotkey(unsigned evdev, unsigned mods);   /* code (mods << 10 | evdev) of a player shortcut, 0 = none */
 unsigned ost_input_buttons(void);    /* OST_BTN_* the front-end captures */
 void ost_input_printf(const char *fmt, ...) G_GNUC_PRINTF(1, 2);
 void ost_input_send_line(const char *line);   /* any length; adds the newline */

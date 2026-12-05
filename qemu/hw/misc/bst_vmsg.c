@@ -1264,16 +1264,18 @@ bool ost_input_wants_key(unsigned evdev)
 
 /* Player shortcuts (Ctrl+L ...). The front-end can't see keys typed into our window (it is a
  * foreign window), so it hands over the combinations: "hot <mods << 10 | evdev> ..." with mods
- * 1 ctrl, 2 shift, 4 alt, at most VMSG_HOTKEYS. Returns the 1-based index of the entry that
- * matches this key with exactly these modifiers, else 0. NOTES 10ao.6. */
+ * 1 ctrl, 2 shift, 4 alt, at most VMSG_HOTKEYS. Returns the combination's code when this key
+ * with exactly these modifiers is one of them (it goes back as "Y <code>"), else 0.
+ * NOTES 10ao.6, 10ao.8.3. */
 unsigned ost_input_hotkey(unsigned evdev, unsigned mods)
 {
     if (!ost_input_connected()) {
         return 0;
     }
+    unsigned code = (mods << 10) | evdev;
     for (unsigned i = 0; i < g_vmsg->nhot; i++) {
-        if (g_vmsg->hotkeys[i] == ((mods << 10) | evdev)) {
-            return i + 1;
+        if (g_vmsg->hotkeys[i] == code) {
+            return code;
         }
     }
     return 0;

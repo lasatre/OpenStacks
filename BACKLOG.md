@@ -60,8 +60,9 @@ brackets). Move an item to NOTES when it lands.
   Linux desktops.
 
 ## Performance
-- **Full host CPU model** - SSE4, AVX/AVX2, FMA, BMI, F16C and MOVBE are exposed on a qemu64
-  base. `-cpu host` (AVX-512 etc.) is untested since the CPUID 0xD fix [10p].
+- **Full host CPU model: more hosts** - `cpu_model=host` (-cpu host, AVX-512 etc.) is a per-instance
+  option and was stable on a Zen 4 / WHPX box with Android 9 and 13 [10aj.4]; Intel hosts, KVM and a long
+  game session are untested.
 - **BAR1 (small-slot windows) is still uncachable** - it sits in the 32-bit PCI hole (MTRR UC),
   and surfaceflinger/systemui traffic goes through it. Moving it above 4 GiB needs the guest's
   bstpgaipc.ko to accept a 64-bit BAR at index 1 [10n].

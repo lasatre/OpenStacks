@@ -3013,6 +3013,26 @@ Linux with ASan 139).
   release and hid it on Dismiss (`item3_manager_notice.txt`); live call returned v0.4.1 = ours, so no notice
   (`item3_live_check.txt`). Not checked: the notice bar's look on a real desktop.
 
+### 10aj.4 `-cpu host` on WHPX: works, now a per-instance option
+
+- Test (Ryzen 7 7800X3D, Zen 4; WHPX; QEMU with the CPUID 0xD fix of 10p), `-cpu host,+invtsc,vmware-cpuid-freq=on` (set with
+  `OST_CPU`; the same extras as the compatible model so the clock stays the TSC):
+  - **Pie64** (Android 9, kernel 4.19, 4 vCPUs) and **Android13** (Tiramisu64, 5.15, 10 vCPUs, 8 GB), the dev box's own instances.
+  - Boot to the home screen as usual; `/proc/cpuinfo` lists avx, avx2, **avx512f/dq/cd/bw/vl/ifma/vbmi/vbmi2/vnni/bitalg/vpopcntdq
+    (+bf16 on 5.15)**, vaes, vpclmulqdq, gfni, sha_ni, fma, bmi1/2, adx, rdseed. Kernel: `Enabled xstate features 0xe7, context
+    size is 2432 bytes, using 'compacted' format` (XCR0 0xe7 = x87|SSE|AVX|opmask|ZMM_Hi256|Hi16_ZMM; the 10p fix is what makes
+    the size right), clocksource `tsc`.
+  - A static workload (`work/bs522/cpu/avx.c`: AVX2 FMA + AVX-512 integer loops, one thread per vCPU, it queries CPUID and XCR0
+    first): 240 s on both guests, 5.15 M rounds (4 threads) and 10.5 M rounds (10 threads), no dmesg oops/GP/lockup lines, no
+    crash-buffer FATAL/SIGILL/SIGSEGV, system_server alive, load average 3.7 / 9.1 at the end. After it, Android13 launched
+    Free Fire MAX, Roblox and Stardew Valley (houdini ARM translation, the user's installed apps): all three processes alive 20 s
+    later, nothing in the crash log. Evidence: `work/evidence/backlog-d/item4_*`.
+- Implemented: `Instance.cpu_model` = `compatible` (default, exactly the old `QEMU_CPU`) | `host` (`HOST_CPU`); manager Edit
+  dialog "CPU model"; `OST_CPU` still overrides both. Takes effect at the next start. The default is unchanged.
+- Not covered: Intel hosts (AVX-512 there is a different feature set), other AMD parts, KVM on Linux, a long game session.
+  The compatible model's feature set is the same on every PC; `host` is per machine, so a data disk moved to another PC keeps
+  working but apps may have cached their CPU feature detection (e.g. which native lib variant they picked).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

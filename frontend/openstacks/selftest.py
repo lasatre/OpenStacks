@@ -2651,6 +2651,56 @@ def check_hotfix_refresh() -> None:
             "; ".join(bad))
 
 
+def check_cpu_model_option() -> None:
+    """Per-instance `cpu_model` (NOTES 10aj.4): the default leaves the -cpu argument exactly as
+    before, `host` selects -cpu host, OST_CPU still overrides, bad values fail validation."""
+    import os
+    import tempfile
+    from . import qemu_engine as qe
+    from .config import Instance
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    old_cpu = os.environ.pop("OST_CPU", None)
+    try:
+        eng = QemuEngine(logs_dir=tempfile.mkdtemp())
+        g = GlobalSettings()
+        base = Instance(name="selftest_opts")
+        ok(base.cpu_model == "compatible", "default is compatible")
+
+        def cpu_arg(inst):
+            try:
+                argv, _ = eng.build_argv(inst, g)
+            except Exception:
+                return None         # no QEMU in this environment
+            return argv[argv.index("-cpu") + 1]
+        a = cpu_arg(base)
+        if a is not None:
+            ok(a.startswith(qe.QEMU_CPU) and not a.startswith("host"), f"compatible model kept: {a[:40]}")
+            h = cpu_arg(Instance(name="selftest_opts", cpu_model="host"))
+            ok(h.startswith(qe.HOST_CPU), f"host model: {h[:50]}")
+            os.environ["OST_CPU"] = "qemu64"
+            ok(cpu_arg(Instance(name="selftest_opts", cpu_model="host")).startswith("qemu64"),
+               "OST_CPU still wins")
+            os.environ.pop("OST_CPU")
+        ok(Instance(name="x", cpu_model="host").validate() == []
+           and Instance(name="x", cpu_model="fast").validate(), "validation")
+        cp = Path(tempfile.mkdtemp()) / "c.conf"
+        Store(cp).create("rt", cpu_model="host")
+        st2 = Store(cp)
+        st2.load()
+        ok(st2.get_instance("rt").cpu_model == "host", "conf round trip")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-200:]}")
+    finally:
+        if old_cpu is not None:
+            os.environ["OST_CPU"] = old_cpu
+    _record(FAIL if bad else PASS, "per-instance CPU model (compatible | host)", "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -3200,6 +3250,7 @@ def main() -> int:
     check_gamepad_rumble()
     check_qemucopy()
     check_update_check()
+    check_cpu_model_option()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

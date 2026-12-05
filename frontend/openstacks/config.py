@@ -180,6 +180,7 @@ class Instance:
     gamepad: str = "auto"              # where gamepads go: auto | controls (game controls) | android
     notifications: bool = True         # show Android notifications on the desktop
     image: str = "Pie64"               # engine image: Pie64 (Android 9), Rvc64 (11), Nougat*
+    cpu_model: str = "compatible"      # guest CPU: compatible (qemu64 + a fixed feature set) | host (-cpu host; 10aj.4)
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)
     is_default: bool = False
 
@@ -215,6 +216,8 @@ class Instance:
             errs.append("cpus too small")
         if self.android_id and not re.match(r"^[0-9a-fA-F]{8,32}$", self.android_id):
             errs.append("android_id should be hex")
+        if self.cpu_model not in ("compatible", "host"):
+            errs.append(f"bad cpu_model {self.cpu_model!r} (compatible | host)")
         known = set(KNOWN_DEVICES)
         unknown = [d for d in self.device_list() if d not in known]
         if unknown:

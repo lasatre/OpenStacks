@@ -87,6 +87,9 @@ def host_cpu_name() -> str:
     return ""
 
 
+# -cpu host (instance setting cpu_model=host, NOTES 10aj.4): everything the host CPU has (AVX-512,
+# VAES, ...). The same clock flags as the compatible model; the 0xD fix in apply_to_tree.py is needed.
+HOST_CPU = "host,+invtsc,vmware-cpuid-freq=on"
 QEMU_CPU = ("qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+invtsc,vmware-cpuid-freq=on,+xsave,+avx,"
             "+avx2,+fma,+f16c,+bmi1,+bmi2,+movbe,+aes,+pclmulqdq,+sha-ni,+rdrand,+rdseed,+adx,"
             "+abm")
@@ -438,7 +441,7 @@ class QemuEngine:
         argv += ["-machine", "pc", "-accel", accel]
         # Phase-73: QEMU's default qemu64 model has no SSSE3/SSE4/POPCNT/AVX;
         # libhoudini (ARM translation) and games abort without them.
-        cpu = getattr(g, "cpu_model", "") or os.environ.get("OST_CPU", QEMU_CPU)
+        cpu = os.environ.get("OST_CPU") or (HOST_CPU if inst.cpu_model == "host" else QEMU_CPU)
         name = host_cpu_name()
         if name and "model-id=" not in cpu:
             cpu += ",model-id=" + name.replace(",", ",,")

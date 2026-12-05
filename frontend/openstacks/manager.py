@@ -186,6 +186,17 @@ class InstanceEditDialog(QDialog):
         else:
             self.cb_renderer.hide()
 
+        self.cb_cpu = QComboBox()
+        self.cb_cpu.addItem("Compatible (default)", "compatible")
+        self.cb_cpu.addItem("Host CPU (AVX-512 etc.)", "host")
+        self.cb_cpu.setCurrentIndex(max(0, self.cb_cpu.findData(i.cpu_model)))
+        self.cb_cpu.setToolTip(
+            "Compatible: a fixed feature set (SSE4, AVX2, ...) that boots the same on every PC. "
+            "Host: the guest sees your CPU's own features (AVX-512, VAES, ...). Tested on AMD "
+            "Zen 4 with Android 9 and 13; try it if a game wants more instructions, and go back "
+            "to Compatible if anything misbehaves. Takes effect at the next start.")
+        form.addRow("CPU model", self.cb_cpu)
+
         self.ck_notes = QCheckBox("Show Android notifications on the desktop")
         self.ck_notes.setChecked(bool(getattr(i, "notifications", True)))
         form.addRow("Notifications", self.ck_notes)
@@ -310,6 +321,7 @@ class InstanceEditDialog(QDialog):
         inst.devices = self.ed_devices.text().strip()
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
+        inst.cpu_model = self.cb_cpu.currentData()
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
         cam = self.cb_camera.currentData()
@@ -720,7 +732,7 @@ class ManagerWindow(QMainWindow):
                               dpi=inst.dpi, resolution=inst.resolution,
                               adb_port=inst.adb_port, devices=inst.devices,
                               extra_append=inst.extra_append, image=inst.image,
-                              data_disk="")
+                              data_disk="", cpu_model=inst.cpu_model)
         except ValueError as e:
             QMessageBox.critical(self, "Create failed", str(e))
         self.refresh()

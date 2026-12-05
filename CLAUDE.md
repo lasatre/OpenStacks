@@ -6,8 +6,9 @@ through Google's gfxstream (or BlueStacks' own renderer DLL, per instance), and 
 front-end replaces the BlueStacks app. Images are downloaded from BlueStacks' CDN and patched
 locally. The repo is `lasatre/OpenStacks` on GitHub; this folder (`dev/`) is the whole repo.
 
-Read in this order when you pick up work: this file, `BACKLOG.md` (open problems), then the
-relevant section of `NOTES.md` (the engineering log, numbered sections) and `docs/re/` (protocol
+Read in this order when you pick up work: this file, `BACKLOG.md` (open work),
+`TESTSTORUN.md` (what still needs a run on a real host) and `GAPS.md` (known limitations that are
+not planned), then the relevant section of `NOTES.md` (the engineering log, numbered sections) and `docs/re/` (protocol
 specs). `README.md` is user-facing.
 
 ## Layout
@@ -102,7 +103,9 @@ work (e.g. a DLL dropped by `packaging/openstacks.spec`), so check those too.
   accounts (e.g. don't press START in Free Fire). Anti-tamper/HPP replication beyond what
   BlueStacks itself ships is off the table.
 - Keep `NOTES.md` (new numbered section per finding/fix) and `BACKLOG.md` (remove landed
-  items, add new gaps) current in the same commit as the change.
+  items, add new gaps) current in the same commit as the change. Also keep `TESTSTORUN.md`
+  (add what the change needs tested on another host; remove it once run) and `GAPS.md`
+  (accepted limitations and blocked items) current.
 
 ## Open threads
 

@@ -201,4 +201,5 @@ brackets). Move an item to NOTES when it lands.
   `getdownloadnow` redirect).
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one
   installed. Lawnchair 15 on Pie64 needs a build that fixes Android 9. System apps (e.g.
-  com.bluestacks.settings) would need a Root.vhd-level patch path [10r].
+  com.bluestacks.settings) would need a Root.vhd-level patch path [10r].- **WHPX xsave read on other CPUs** - the 10ao.5 fix retries with the size WHP reports (2472 B against CPUID's 2432 on a Ryzen
+  7 7800X3D). Not tried on an Intel host or an older Windows; watch the QEMU log for `failed to get xsave state: hr=...` [10ao.8.1].

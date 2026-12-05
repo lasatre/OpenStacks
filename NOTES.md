@@ -3592,3 +3592,23 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
 **10ao.5 addendum (regression run).** After the xsave fix, with the state really read back: Android13 cold boot, Brawl Stars alive after
 90 s and Free Fire MAX at its login screen after 60 s, no `Fatal signal` in logcat (`a13_regress.txt`, `a13_post_xsave_*.png`), and
 no `xsave` line in that instance's QEMU log over the boot, both games and a normal stop (`a13_qemu_after_xsave_fix.log`).
+
+## 10ao.8 Review fixes for fix-050
+
+### 10ao.8.1 `apply_to_tree.py`: line endings, failing hunks, the xsave write-back (review H1, L9)
+
+- **H1.** The CPUID 0xD hunk read and wrote `whpx-all.c` in text mode: on Windows that turned the file's LF into CRLF, and the 10ao.5
+  xsave hunk (read with `newline=""`) then no longer matched its LF anchors, printed a WARNING and exited 0. The dev tree was
+  already patched, so only a fresh tree showed it (CI would have shipped without the xsave fix). Now every whpx hunk reads and
+  writes through `read_lf`/`write_lf` (match on LF text, write back with the file's own line ending), each hunk has its own "already
+  patched" marker (`Rcx == 0 /* bst-patch */`, `bst-patch: xsave get size`, `bst-patch: xsave unread`), and a hunk that does not
+  apply is a failure: `fail()` collects it and `main()` returns 1 (`build.cmd`/`build.sh` stop on it). The main-loop warnings
+  went through `fail()` too.
+- **Verified** on a fresh copy of `deps/qemu-11.1.0.tar.xz` unpacked in a temp dir, with the MSYS2 ucrt64 Python (the CI one): all
+  three whpx hunks apply, the file stays LF, a second run is idempotent (`fresh_tree_apply1.txt`, `fresh_tree_apply2.txt`); a tree with
+  an anchor broken on purpose gives `FAILED: ... hunk not found`, exit 1.
+- **L9.** If the xsave read fails for real (not the size case, which retries) QEMU's copy of the vCPU's FPU/SSE/AVX state is stale and
+  the next register write would have pushed it into the guest. A per-vCPU flag (`bst_xsave_unread`) is set on a failed read
+  (or failed decompact), cleared on a good one, and `whpx_set_xsave_state` is skipped while it is set.
+- **Only seen on one CPU.** The 2432 vs 2472 byte sizes were measured on an AMD Ryzen 7 7800X3D (Windows 11, WHPX). The retry takes
+  the size from the API, so it should hold on other CPUs, but no Intel host was tried (BACKLOG).

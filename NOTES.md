@@ -2699,6 +2699,65 @@ feedback aside, none was run). The Pie64 tab did not take part in the ownership 
 with controls was found for it in the harness), so Pie's rumble was verified only up to
 the forwarded line.
 
+### 10ai.3 bstaudio has an interrupt line to itself (the "Unknown cmd = 0" spam is gone)
+
+**The problem.** bstaudio's guest ISR (`bstaudio.ko`) prints `bstaudio_isr Unknown cmd = 0` for
+every interrupt on its line that is not its own (10m/10n): about 920 lines in 2 minutes on Android 13
+(`a13_irq_before.txt`; the kernel cmdline's `loglevel=3` only hides them from the console).
+
+**What the earlier fix got wrong.** Phase 76 pinned bstaudio to slot 0x0c and bstpgaipc to slot 5
+on the theory "slot 12 -> IRQ 11, slot 5 -> IRQ 10". The guests show otherwise: on Android 13 and
+Pie64 bstaudio sat on IRQ 10 with virtio-net and vboxguest, and IRQ 11 held bstvmsg, bstpgaipc and
+bstcamera (`/proc/interrupts`, `/sys/bus/pci/devices/*/irq`). The facts:
+* QEMU's i440FX wires INTx to PIRQ link `(slot - 1 + pin) & 3` (pin A = 0): `pci_slot_get_pirq`
+  has the `- 1`.
+* There are only two IRQ numbers for PCI devices on these guests (10 and 11, the ACPI PCI link
+  driver's choices; 5 is never taken), so four links share two lines. SeaBIOS had programmed the
+  PIIX3 routing registers (config 0x60..0x63) to `0b 0a 0b 0a`, links A, B, C, D = 11, 10, 11, 10;
+  the old layout (slots 2, 3, 5, 6, 0x0c, 0x0d) therefore gave IRQ 10 to links B (virtio-net,
+  vmmdev) and D (bstaudio), IRQ 11 to C (bstvmsg) and A (bstpgaipc, camera).
+* But the kernel's ACPI link driver gives IRQs to the links in use, and which link gets which IRQ
+  changes with the device set: a first try (bstaudio alone on D, bstvmsg on C, the rest on A) put
+  C and D on the same IRQ 11 (`bstvmsg, bstaudio`). So the only robust thing to control is which
+  devices share a *link*: with two links in use there are two IRQs.
+
+**The fix** (`qemu_engine.py`, constants `SLOT_*`): bstaudio keeps slot 0x0c (link D) and no other
+INTx device is on link D or any link but A: bstpgaipc 5, bstvmsg 9, camera 0x0d, virtio-net 0x11,
+vmmdev 0x15 (slot - 1 = 0 mod 4), hvmem 4 (no INTx). virtio-net is now `-netdev user,...` +
+`-device virtio-net-pci,...,addr=0x11` instead of `-nic` (which cannot take `addr`); same MAC and
+`hostfwd`. Every device is pinned: an unpinned one takes the first free slot, 2 (link B), which
+would be a third link (it was what bstvmsg got once virtio-net moved away). The guest drivers do
+not care about their slot. Selftest `check_irq_slots`: every device pinned, no duplicate slot, one
+link for all but bstaudio, none for bstaudio.
+
+**Results** (muted instances, `work/evidence/backlog-c2/<image>_irq_after.txt`, run by
+`irq_check.sh`):
+
+| image | kernel | bstaudio IRQ | shared with | `Unknown cmd` lines | gateway/8.8.8.8 ping | playback |
+|---|---|---|---|---|---|---|
+| Android 13 | 5.15.119 | 11 | nothing | 0 (920 before) | 0% loss, 15 ms | 275 writes, IRQ 11: 0 -> 271 |
+| Pie64 (9) | 4.19.195 | 11 | nothing | 0 | 0% loss | 134 writes, IRQ 11: 0 -> 129 |
+| Android 11 | 4.19.195 | 11 | nothing | 0 | 0% loss | 156 writes, IRQ 11: 0 -> 152 |
+| Android 7 | 4.9.95 | 11 | nothing | 0 | 0% loss | 133 writes, IRQ 11: 0 -> 129 |
+
+IRQ 10 carries bstvmsg, bstpgaipc, bstcamera and vboxguest on all four. virtio-net is on
+MSI-X (`virtio0-config/input/output`, IRQs 24-26) on all four now; before, Android 13 and Pie
+used its INTx on IRQ 10 (reason not looked into: probably the kernel only enables MSI-X for the
+device when it is not sharing a link it owns; it works the same).
+
+Playback was checked without any sound: `app_process` runs a 20-line `AudioTrack` probe
+(`work/play.dex`, stream music, 44.1 kHz stereo) that writes 3 s of digital silence; AudioFlinger's
+`Total writes` / `Frames written` and bstaudio's own IRQ counter move (the new private line
+counts exactly its period interrupts). The instances were muted too. Nougat needs a `--min-api 24`
+dex (the 28 one aborts the runtime). No sound was played on the host.
+
+**Not verified.** The 32-bit Nougat image (Nougat32, `bar2-64=off`), which was not booted (Android 7
+here is the 64-bit one); gfxstream-heavy games for the interrupt load on IRQ 10 (it carries the
+graphics interrupts together with vboxguest and the camera, all well-behaved sharers as in the
+camera tests of 10ad); user configs with their own device lists (the slots are pinned per device
+name, a custom order changes nothing); instances started by an older front-end keep their old slots
+until restarted.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

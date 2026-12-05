@@ -68,10 +68,6 @@ brackets). Move an item to NOTES when it lands.
   (`bar2-64=off`), so the HPP big-slot path is slower there [10r].
 - **kvm-clock instead of the VMware TSC leaf** - BlueStacks uses the KVM paravirt clock. The
   VMware-leaf TSC works; kvm-clock would need MSR handling in the WHPX backend [10n].
-- **bstaudio ISR spam** - its ISR logs `Unknown cmd = 0` for every interrupt on its shared
-  line. Harmless with loglevel=3, but it fills dmesg [10m, 10n]. On Android 13 it shares IRQ 10
-  with virtio-net and vboxguest (about 300 lines in 15 s of camera use, from network traffic;
-  bstcamera is on IRQ 11) [10ad].
 
 ## Peripherals
 - **Gamepad: several pads at once** - physical pads work on Windows and Linux, hot-plug

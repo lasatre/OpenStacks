@@ -161,6 +161,21 @@ def resolve_data_disk(inst: Instance, g: GlobalSettings, create: bool = True) ->
     return p
 
 
+# PCI slots decide the interrupt sharing (NOTES 10ai.3). QEMU's i440FX wires INTx to the PIRQ
+# link (slot - 1 + pin) & 3 (pin A = 0); the guest kernel's ACPI link driver then gives each
+# link in use an IRQ (10 or 11 on every image; which link gets which varies per boot and per
+# device set, so only "which devices share a link" is controlled here). bstaudio's ISR logs
+# "Unknown cmd = 0" for every interrupt that is not its own, so it sits alone on link D (slot
+# 0x0c) and every other INTx device on link A (slots 5, 9, 0x0d, 0x11, 0x15: slot - 1 = 0 mod 4).
+# Two links in use means two IRQs. Unpinned devices would take the first free slot (2: link B).
+SLOT_AUDIO = "0x0c"
+SLOT_PGAIPC = "0x05"
+SLOT_VMSG = "0x09"
+SLOT_CAMERA = "0x0d"
+SLOT_NET = "0x11"
+SLOT_VMMDEV = "0x15"
+SLOT_HVMEM = "0x04"            # no INTx
+
 DEFAULT_BST_DEVICES = ("bstvmsg", "bstpgaipc", "bstaudio", "hvmem", "vbox-vmmdev")
 
 # Kernel args the pristine BlueStacks initramfs needs (per FINDINGS.md:
@@ -445,8 +460,13 @@ class QemuEngine:
             argv += disk_args(str(root), str(data) if has_data else None,
                               disk_format(data) if has_data else "vhdx")
 
-        argv += ["-nic", f"user,model=virtio-net-pci,mac={guest_mac(inst.name)},"
-                         f"hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555"]
+        # PCI slots decide the interrupt line (NOTES 10ai.3): PIRQ = (slot - 1 + pin) & 3 and the
+        # guests see A, C -> IRQ 11 and B, D -> IRQ 10. bstaudio (slot 0x0c, PIRQ D) is alone on
+        # IRQ 10 because its ISR logs "Unknown cmd = 0" for every interrupt that is not its own:
+        # every other INTx device sits at a slot with PIRQ A or C (IRQ 11).
+        argv += ["-netdev", f"user,id=ostnet0,hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555",
+                 "-device", f"virtio-net-pci,netdev=ostnet0,mac={guest_mac(inst.name)},"
+                            f"addr={SLOT_NET}"]
 
         # bst* paravirt devices, with stock-QEMU fallback. Device options match
         # the proven shapes: bstpgaipc gets gr=on when inst.pgaipc_gr, and
@@ -467,16 +487,19 @@ class QemuEngine:
             opts = f",id={BST_DEVICE_IDS.get(dev, 'ost-' + dev)}"
             if dev == "bstpgaipc" and inst.pgaipc_gr:
                 opts += ",gr=on"
-            # Phase-76: pin the slots so bstaudio (PIRQ via slot 12 -> IRQ 11) never
-            # shares bstpgaipc's line (slot 5 -> IRQ 10): its ISR printk()s on every
-            # foreign IRQ, flooding dmesg and the serial console.
+            # Phase-76, corrected in 10ai.3: pin the slots so bstaudio has an IRQ line to
+            # itself (see SLOT_* below): its ISR printk()s on every foreign interrupt.
             if dev == "bstpgaipc":
                 from .images import pgaipc_opts
-                opts += ",addr=0x05" + pgaipc_opts(kernel)
+                opts += f",addr={SLOT_PGAIPC}" + pgaipc_opts(kernel)
             if dev == "bstaudio":
-                opts += ",addr=0x0c"
+                opts += f",addr={SLOT_AUDIO}"
+            if dev == "vbox-vmmdev":
+                opts += f",addr={SLOT_VMMDEV}"
+            if dev == "bstvmsg":
+                opts += f",addr={SLOT_VMSG}"      # not "first free slot": that is 2 (link B)
             if dev == "hvmem":
-                opts += f",ram_size_mib={int(inst.hvmem_mb)}"
+                opts += f",ram_size_mib={int(inst.hvmem_mb)},addr={SLOT_HVMEM}"
             if dev == "bstvmsg":
                 from .images import kernel_version
                 if kernel_version(kernel)[0] >= 5:
@@ -518,13 +541,12 @@ class QemuEngine:
         # camera (NOTES 10ad): bstcamera is not part of the `devices` list (older configs list
         # their devices explicitly); it is attached whenever the build has it, whatever the
         # setting, and the setting gates the host camera at run time (`camera` property).
-        # Slot 0x0d: its INTx shares bstpgaipc's line (slot 5), never bstaudio's (slot 0x0c,
-        # whose ISR logs every foreign IRQ).
+        # Slot 0x0d: link A with bstpgaipc, never bstaudio's link D.
         if "bstcamera" in supported:
             from .images import kernel_is_64bit
             argv += ["-chardev", f"socket,id=ostcam,host=127.0.0.1,port={camera_port(inst)},"
                                  "server=on,wait=off,nodelay=on"]
-            argv += ["-device", "bstcamera,id=bstcam0,addr=0x0d,chardev=ostcam"
+            argv += ["-device", f"bstcamera,id=bstcam0,addr={SLOT_CAMERA},chardev=ostcam"
                                 + self._tokenfile_opt(inst, qemu, "bstcamera", warnings)
                                 + f",shm={qemu_opt_escape(camera_shm_name(inst))}"
                                 f",camera={'on' if self.camera_effective(inst) else 'off'}"

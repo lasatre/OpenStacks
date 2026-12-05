@@ -130,7 +130,7 @@ def check_argv_shape(store: Store | None = None) -> None:
     expect = [
         "-machine", "pc", "-accel", store.global_settings.acceleration or "whpx",
         "-kernel", "-initrd",
-        "-nic", "-serial", "-monitor", "-vnc", "-no-reboot", "-no-shutdown",
+        "-netdev", "-serial", "-monitor", "-vnc", "-no-reboot", "-no-shutdown",
         "-display", "none",
     ]
     joined = " ".join(argv)
@@ -158,6 +158,37 @@ def check_argv_shape(store: Store | None = None) -> None:
     # serial-log alignment with the player's Console pane
     _record(PASS, "serial path alignment",
             f"-serial -> {eng.serial_log_path(inst)}")
+
+
+def check_irq_slots(store: Store | None = None) -> None:
+    """bstaudio has an interrupt line to itself (NOTES 10ai.3): QEMU wires INTx (pin A) to PIRQ
+    link (slot - 1) & 3 and the guest gives each link its own IRQ, so bstaudio's link must carry
+    no other device. Every device's slot is pinned (an unpinned one would take slot 2)."""
+    import re
+    store = store or Store()
+    inst = (store.get_instance(store.default_name()) if store.default_name()
+            else (store.instances()[0] if store.instances() else None))
+    if inst is None:
+        _record(SKIP, "irq slots", "no instances in conf")
+        return
+    try:
+        argv, _w = QemuEngine().build_argv(inst, store.global_settings)
+    except Exception as e:
+        _record(SKIP, "irq slots", f"cannot build argv: {e}")
+        return
+    seen: dict[str, int] = {}
+    for i, a in enumerate(argv):
+        if a == "-device" and i + 1 < len(argv):
+            name = argv[i + 1].split(",")[0]
+            m = re.search(r",addr=(0x[0-9a-fA-F]+)", argv[i + 1])
+            seen[name] = int(m.group(1), 16) if m else -1
+    unpinned = [n for n, s in seen.items() if s < 0]
+    link = {n: (s - 1) & 3 for n, s in seen.items() if s >= 0}
+    others = {n: v for n, v in link.items() if n not in ("bstaudio", "hvmem")}
+    ok = (not unpinned and "bstaudio" in link and len(set(seen.values())) == len(seen)
+          and len(set(others.values())) == 1 and link["bstaudio"] not in others.values())
+    _record(PASS if ok else FAIL, "irq slots: bstaudio alone on its PIRQ link",
+            f"bstaudio link {link.get('bstaudio')}, others {others}, unpinned {unpinned}")
 
 
 def check_microphone_argv(store: Store | None = None) -> None:
@@ -2702,6 +2733,7 @@ def main() -> int:
     check_store_roundtrip()
     check_append()
     check_argv_shape()
+    check_irq_slots()
     check_microphone_argv()
     check_microphone_none_backend()
     check_adopted_audio_driver()

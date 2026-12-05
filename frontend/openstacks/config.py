@@ -267,6 +267,64 @@ def parse_port(text: str, label: str, lo: int = PORT_MIN, hi: int = PORT_MAX) ->
     return v
 
 
+def _is_link(p) -> bool:
+    """A symlink or, on Windows, any reparse point (junction, mount point)."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    import stat
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0)
+                                            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _tree_size(d) -> int:
+    total = 0
+    stack = [str(d)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if _is_link(e.path):
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _remove_tree(d) -> None:
+    """Depth-first delete that never follows a link: a link is removed itself."""
+    import stat
+    d = str(d)
+    with os.scandir(d) as it:
+        entries = list(it)
+    for e in entries:
+        if _is_link(e.path):
+            try:
+                os.unlink(e.path)
+            except OSError:
+                os.rmdir(e.path)           # a directory junction
+        elif e.is_dir(follow_symlinks=False):
+            _remove_tree(e.path)
+        else:
+            try:
+                os.unlink(e.path)
+            except PermissionError:
+                os.chmod(e.path, stat.S_IWRITE)
+                os.unlink(e.path)
+    if _is_link(d):                        # swapped for a link while we worked: leave it
+        raise OSError(f"{d} became a link; not removed")
+    os.rmdir(d)
+
+
 def _snd(a: str, b: str) -> str:
     """bool-ish parser tolerant of true/false/1/0/yes/no."""
     t = a.strip().lower()
@@ -457,13 +515,53 @@ class Store:
         self.save()
         return dst
 
-    def delete(self, name: str) -> None:
+    # -- an instance's own data folder (NOTES 10ao.4) -------------------------------------
+    def instance_dir(self, name: str) -> Path | None:
+        """<instances dir>/<name> when it exists as a real folder whose parent is the instances
+        dir (a name that would leave it, a link or a junction in its place: None)."""
+        if not NAME_RE.match(name or "") or name in (".", ".."):
+            return None
+        root = Path(self.global_settings.resolved_instances_dir())
+        d = root / name
+        try:
+            if not d.is_dir() or _is_link(d):
+                return None
+            if os.path.realpath(d) != os.path.join(os.path.realpath(root), name)                     and os.path.normcase(os.path.realpath(d)) !=                     os.path.normcase(os.path.join(os.path.realpath(root), name)):
+                return None
+        except OSError:
+            return None
+        return d
+
+    def instance_data_size(self, name: str) -> int:
+        """Bytes under the instance's own folder (links are not followed or counted); 0 if none."""
+        d = self.instance_dir(name)
+        return _tree_size(d) if d else 0
+
+    def delete_instance_data(self, name: str, running: bool = False) -> int:
+        """Delete only <instances dir>/<name> (the data disk and scratch files in it). Refuses a
+        running instance, a folder outside the instances dir and links/junctions at the top;
+        links found inside are removed as links, never followed. Returns the bytes freed.
+        A data disk configured elsewhere is not touched."""
+        if running:
+            raise ValueError(f"{name} is running; stop it first")
+        d = self.instance_dir(name)
+        if d is None:
+            return 0
+        size = _tree_size(d)
+        _remove_tree(d)
+        return size
+
+    def delete(self, name: str, delete_data: bool = False, running: bool = False) -> int:
+        """Remove the configuration; with delete_data also the instance's own folder (first: a
+        failure there leaves the configuration in place). Returns the bytes freed."""
         if name not in self._instances:
             raise KeyError(f"no instance named {name!r}")
+        freed = self.delete_instance_data(name, running) if delete_data else 0
         del self._instances[name]
         if self._default_name == name:
             self._default_name = next(iter(sorted(self._instances)), "")
         self.save()
+        return freed
 
     def update(self, inst: Instance) -> None:
         """Replace an instance config and persist."""

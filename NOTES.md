@@ -3512,3 +3512,19 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
 - **Verified** (`fix-050/status_check.py`, source app with Pie64 and Android13 open, tab switched every 12 s, bar sampled every
   2 s for 36 s): the bar always named the tab in front (`item3_status_after.txt`). The failing state of 0.5.0 was not re-run
   side by side; the cause is read from the code.
+
+### 10ao.4 Delete can remove the instance's disks
+
+- **Before.** Delete removed only the configuration; the data disk stayed in `instances/<name>/` with no way to remove it from the app.
+- **Now.** The confirmation has "Also delete this instance's disks and data (N GB)", off by default (disabled when there is
+  nothing to delete). `Store.delete(name, delete_data, running)` removes the configuration, after the data when asked (a failure there
+  leaves the configuration so it can be retried).
+- **Safety** (`config.py`): the folder is exactly `<instances dir>/<name>` (name must match the instance-name rule, its real path must
+  equal the real instances dir + name); a folder that is itself a symlink or a Windows junction/reparse point is refused; the walk
+  never follows links: a link inside is removed as a link (target untouched), and it is not counted in the size; a running instance is
+  refused (the manager checks before and after the dialog, the store checks again); a data disk configured outside the instance's
+  folder is not touched (only `<instances dir>/<name>` is). Read-only files are made writable to delete.
+- Selftest "delete with disks" uses a temp data dir with real junctions: size, running refused, default keeps disks, the checkbox
+  removes only that folder, an inner link's target and a linked instance folder's target survive, an outside data disk survives,
+  names like `..` are refused.
+- Not verified: the dialog by hand on screen.

@@ -3349,6 +3349,88 @@ def check_port_validation() -> None:
     _record(FAIL if bad else PASS, "port fields: range, collisions, clone gets free ports", "; ".join(bad))
 
 
+def check_delete_instance_data() -> None:
+    """Delete with disks (NOTES 10ao.4) on a temp data dir: only the instance's own folder goes,
+    links/junctions are never followed, a running instance is refused, the size is reported."""
+    import os
+    import tempfile
+    from .config import Store
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    def link(src: Path, target: Path) -> bool:
+        try:
+            os.symlink(target, src, target_is_directory=True)
+            return True
+        except (OSError, NotImplementedError):
+            if sys.platform != "win32":
+                return False
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", str(src), str(target)],
+                               capture_output=True)
+            return r.returncode == 0
+    try:
+        base = Path(tempfile.mkdtemp(prefix="ostdel_"))
+        inst_dir, outside = base / "instances", base / "outside"
+        outside.mkdir()
+        (outside / "precious.txt").write_text("keep")
+        st = Store(base / "c.conf")
+        st.global_settings.instances_dir = str(inst_dir)
+        st.check_host_ports = False
+        for n in ("A", "B", "C", "D"):
+            st.create(n)
+            (inst_dir / n / "tmp").mkdir(parents=True)
+            (inst_dir / n / "Data.vhdx").write_bytes(b"x" * (3 << 20))
+            (inst_dir / n / "tmp" / "vl.1").write_bytes(b"y" * 1000)
+        ok(st.instance_data_size("A") == (3 << 20) + 1000, f"size {st.instance_data_size('A')}")
+        try:
+            st.delete("A", delete_data=True, running=True)
+            bad.append("running instance deleted")
+        except ValueError:
+            pass
+        ok("A" in [i for i in st._instances] and (inst_dir / "A" / "Data.vhdx").exists(), "running: nothing removed")
+        freed = st.delete("A")
+        ok(freed == 0 and (inst_dir / "A" / "Data.vhdx").exists() and "A" not in st._instances,
+           "default: config only, disks stay")
+        # the checkbox on: only B's folder
+        freed = st.delete("B", delete_data=True)
+        ok(freed == (3 << 20) + 1000 and not (inst_dir / "B").exists() and (inst_dir / "C").exists()
+           and (inst_dir / "A").exists(), f"B's folder only, freed {freed}")
+        # a link inside the folder is removed as a link, its target survives
+        if link(inst_dir / "C" / "tmp" / "lnk", outside):
+            st.delete("C", delete_data=True)
+            ok(not (inst_dir / "C").exists() and (outside / "precious.txt").exists(),
+               "link inside: target untouched")
+        else:
+            bad.append("could not make a link for the test")
+        # the instance's own folder is a link out: refused, nothing followed
+        import shutil
+        shutil.rmtree(inst_dir / "D")
+        if link(inst_dir / "D", outside):
+            ok(st.instance_dir("D") is None and st.instance_data_size("D") == 0, "linked folder: not an instance dir")
+            st.delete("D", delete_data=True)
+            ok((outside / "precious.txt").exists(), "linked folder: target untouched")
+            try:
+                os.unlink(inst_dir / "D")
+            except OSError:
+                os.rmdir(inst_dir / "D")
+        else:
+            bad.append("could not make a folder link for the test")
+        # custom data disk outside the instances dir is not touched; odd names are refused
+        e = st.create("E", data_disk=str(outside / "Data.vhdx"))
+        (outside / "Data.vhdx").write_bytes(b"z")
+        st.delete("E", delete_data=True)
+        ok((outside / "Data.vhdx").exists() and (outside / "precious.txt").exists(), "outside data disk kept")
+        for odd in ("..", ".", "a/../../outside", ""):
+            ok(st.instance_dir(odd) is None, f"refused name {odd!r}")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "delete with disks: own folder only, no links followed", "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -3903,6 +3985,7 @@ def main() -> int:
     check_cpu_model_option()
     check_reported_version_option()
     check_port_validation()
+    check_delete_instance_data()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

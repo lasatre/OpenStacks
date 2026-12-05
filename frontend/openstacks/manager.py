@@ -788,16 +788,35 @@ class ManagerWindow(QMainWindow):
         name = self._selected_name()
         if not name:
             return
-        if QMessageBox.question(self, "Delete instance",
-                                f"Delete configuration '{name}'?\n(disks are NOT deleted)") \
-                == QMessageBox.Yes:
-            if self._is_running(name):
-                QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
-                return
-            try:
-                self.store.delete(name)
-            except KeyError as e:
-                QMessageBox.critical(self, "Delete failed", str(e))
+        if self._is_running(name):
+            QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
+            return
+        size = self.store.instance_data_size(name)
+        box = QMessageBox(QMessageBox.Question, "Delete instance",
+                          f"Delete the instance '{name}'?", QMessageBox.Yes | QMessageBox.No,
+                          self)
+        box.setDefaultButton(QMessageBox.No)
+        box.setInformativeText("Its configuration is removed. Its disks and data stay on the "
+                               "computer unless you tick the box below.")
+        gb = size / 2**30
+        label = (f"Also delete this instance's disks and data ({gb:.1f} GB)" if size >= 2**20
+                 else "Also delete this instance's disks and data")
+        ck = QCheckBox(label)
+        ck.setChecked(False)
+        ck.setEnabled(size > 0)
+        box.setCheckBox(ck)
+        if box.exec() != QMessageBox.Yes:
+            return
+        if self._is_running(name):                 # it may have been started meanwhile
+            QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
+            return
+        try:
+            freed = self.store.delete(name, delete_data=ck.isChecked(),
+                                     running=self._is_running(name))
+            if freed:
+                self.statusBar().showMessage(f"{name}: deleted, {freed / 2**30:.1f} GB freed", 8000)
+        except (KeyError, ValueError, OSError) as e:
+            QMessageBox.critical(self, "Delete failed", str(e))
         self.refresh()
 
     def _new(self) -> None:

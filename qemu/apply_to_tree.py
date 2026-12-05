@@ -185,6 +185,72 @@ def main() -> int:
             print("whpx-all.c already patched" if "bst-patch" in src
                   else "WARNING: whpx-all.c CPUID 0xD hunk not found")
 
+    # WHPX xsave read: whpx_get_xsave_state sizes its buffer from CPUID 0xD sub-leaf 0 ECX (the
+    # host's non-compacted maximum, 2432 B here) but WHvGetVirtualProcessorState(XsaveState)
+    # wants a few bytes more (2472): it answered WHV_E_INSUFFICIENT_BUFFER (0x80370301) with the
+    # needed size in BytesWritten, upstream printed "failed to get xsave state: No error" (errno
+    # was never set) once per vCPU at every stop, returned success and leaked the buffer, and the
+    # guest's FPU/SSE/AVX state was never read back. Retry once with the size the call reports;
+    # a real failure still prints, with the HRESULT, and frees the buffer. NOTES 10ao.5.
+    if os.path.exists(whpx):
+        with open(whpx, "r", encoding="utf-8", newline="") as f:
+            src = f.read()
+        old_get = (
+            "    xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "    memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "\n"
+            "    if (!whpx_is_legacy_os()) {\n"
+            "        hr = whp_dispatch.WHvGetVirtualProcessorState(\n"
+            "            whpx->partition, cpu->cpu_index,\n"
+            "            WHvVirtualProcessorStateTypeXsaveState,\n"
+            "            xsavec_buf,\n"
+            "            xsavec_buf_len, &bytes_written);")
+        new_get = (
+            "    xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "    memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "    bool bst_retried = false; /* bst-patch: xsave get size */\n"
+            "\n"
+            "bst_xsave_again:\n"
+            "    if (!whpx_is_legacy_os()) {\n"
+            "        hr = whp_dispatch.WHvGetVirtualProcessorState(\n"
+            "            whpx->partition, cpu->cpu_index,\n"
+            "            WHvVirtualProcessorStateTypeXsaveState,\n"
+            "            xsavec_buf,\n"
+            "            xsavec_buf_len, &bytes_written);")
+        old_err = (
+            "    if (FAILED(hr) || bytes_written == 0) {\n"
+            "        error_report(\"failed to get xsave state: %s\", strerror(errno));\n"
+            "        return -errno;\n"
+            "    }\n"
+            "\n"
+            "    ret = decompact_xsave_area(")
+        new_err = (
+            "    if (!bst_retried && hr == (HRESULT)0x80370301 /* WHV_E_INSUFFICIENT_BUFFER */\n"
+            "        && bytes_written > xsavec_buf_len && bytes_written <= (1u << 20)) {\n"
+            "        bst_retried = true;\n"
+            "        qemu_vfree(xsavec_buf);\n"
+            "        xsavec_buf_len = bytes_written;\n"
+            "        xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "        memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "        goto bst_xsave_again;\n"
+            "    }\n"
+            "    if (FAILED(hr) || bytes_written == 0) {\n"
+            "        error_report(\"failed to get xsave state: hr=0x%lx, %u bytes (buffer %zu)\",\n"
+            "                     (long)hr, (unsigned)bytes_written, xsavec_buf_len);\n"
+            "        qemu_vfree(xsavec_buf);\n"
+            "        return -EIO;\n"
+            "    }\n"
+            "\n"
+            "    ret = decompact_xsave_area(")
+        if "bst-patch: xsave get size" in src:
+            print("whpx-all.c xsave get already patched")
+        elif old_get in src and old_err in src:
+            with open(whpx, "w", encoding="utf-8", newline="") as f:
+                f.write(src.replace(old_get, new_get, 1).replace(old_err, new_err, 1))
+            print("patched target/i386/whpx/whpx-all.c (xsave state read: retry with the reported size)")
+        else:
+            print("WARNING: whpx-all.c xsave get hunk not found")
+
     # Windows main loop: slirp's sockets are polled with one select() whose fd_set
     # holds FD_SETSIZE (64 with MinGW) sockets, and FD_SET silently skips the rest.
     # With many guest TCP connections open (a game downloading assets), the later

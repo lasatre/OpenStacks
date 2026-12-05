@@ -3528,3 +3528,22 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   removes only that folder, an inner link's target and a linked instance folder's target survive, an outside data disk survives,
   names like `..` are refused.
 - Not verified: the dialog by hand on screen.
+
+### 10ao.5 "failed to get xsave state: No error" at every stop (WHPX)
+
+- **Symptom.** `logs/<name>.qemu.log` had `qemu-system-x86_64.exe: failed to get xsave state: No error` once per vCPU at every stop
+  (hundreds of lines over a few weeks of runs).
+- **Where.** QEMU proper, `target/i386/whpx/whpx-all.c` `whpx_get_xsave_state` (not our CPUID 0xD patch from 10p). A temporary
+  diagnostic build printed `hr=0x80370301` (`WHV_E_INSUFFICIENT_BUFFER`), `written=2472`, `len=2432`: the buffer is sized from
+  CPUID 0xD sub-leaf 0 ECX (2432 bytes on this host) but `WHvGetVirtualProcessorState(XsaveState)` needs 2472 and reports the
+  size it wants. Upstream then reports `strerror(errno)` (errno is not set by a COM-style HRESULT, hence "No error"), returns
+  `-errno` = 0 (success), leaks the buffer, and the caller ignores the result: the guest's FPU/SSE/AVX state was never read back at
+  these syncs (the state QEMU held stayed stale).
+- **Fix.** `qemu/apply_to_tree.py` (`bst-patch: xsave get size`): on `WHV_E_INSUFFICIENT_BUFFER` with a plausible reported size
+  (<= 1 MiB) reallocate that size and ask once more. A remaining failure still prints, now with the HRESULT and sizes, frees the buffer and
+  returns `-EIO`. No change to the set path or the CPUID patch.
+- **Verified.** Built with `OST_NO_KILL=1` (`fix-050/qemu_build_xsave.log`). Android7: cold boot to `sys.boot_completed`, `stop`,
+  `cont`, `quit`: zero `xsave` lines in the QEMU log (`a7_qemu_after_xsave_fix.log`); the same sequence with the diagnostic build
+  printed three. Because the state is now really read back at those syncs, the later live runs in this batch (Android 13 games,
+  item 6 tests) double as a regression check.
+- Windows/WHPX only: the file is not built on Linux, so there is no Linux compile check for it.

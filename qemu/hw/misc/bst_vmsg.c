@@ -464,13 +464,13 @@ static void bst_vmsg_sync_time(BstVmsgState *s)
 /* Guest calls whose result or request the front-end wants, forwarded as "H <id> <base64 of
  * the message after its 8-byte header>" (a longer one goes as "H <id> -", 4 KiB cap). The front-end parses them; they are
  * never logged here. 26 OpenUrl (the front-end asks the user first), the completions of the
- * gcalls it sends: 35 locale, 38 install, 39 uninstall, 40 launch, 42 clear data, 49 stop,
+ * gcalls it sends: 30 OnVibrate (pad rumble, NOTES 10ai.2), 35 locale, 38 install, 39 uninstall, 40 launch, 42 clear data, 49 stop,
  * 54 custom orientation, 62 CommonCommand (code 10 only), 69 UI dump, 70 agent file
  * transfer, 71 relaunch. */
 static bool bst_hcall_forwarded(uint32_t method)
 {
     switch (method) {
-    case 26: case 35: case 38: case 39: case 40: case 42: case 49: case 54:
+    case 26: case 30: case 35: case 38: case 39: case 40: case 42: case 49: case 54:
     case 62: case 69: case 70: case 71:
         return true;
     }

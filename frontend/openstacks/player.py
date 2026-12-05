@@ -361,12 +361,17 @@ class PlayerPane(QWidget):
             self.clipboard = ClipboardBridge(inst, ch, self._clip_active, parent=self)
         # host <-> guest calls (NOTES 10ah): the host time zone, URLs an app asks to open
         self.guestlink = None
+        self._vib_checked = 0.0            # last read of bst.enable_gamepad_vibration (hcall 30)
+        self._vib_on = True
         if ch is not None:
             from .guestlink import GuestLink
             self.guestlink = GuestLink(inst, ch, parent=self,
                                        flash=lambda t: self.flash(t, guest=True),
                                        widget=lambda: self.window(),
                                        on_block=self._save_guest_links)
+            if self.controls is not None:
+                from .guestlink import HC_VIBRATE
+                self.guestlink.on_hcall(HC_VIBRATE, self._on_vibrate)
 
         self._vnc_state = f"vnc 127.0.0.1:{inst.vnc_port}: idle"
         self._adb_threads: list[_CallThread] = []
@@ -918,6 +923,25 @@ class PlayerPane(QWidget):
             self.store.save()
         except OSError:
             pass
+
+    def _on_vibrate(self, raw: bytes) -> None:
+        """hcall 30: the guest's Vibrator -> rumble on the pads of this tab, as HD-Player does
+        when `bst.enable_gamepad_vibration` is set (NOTES 10ai.2). Rate-limited by SDL itself."""
+        from .guestlink import props_flag, vibrate_ms
+        ms = vibrate_ms(raw)
+        if ms is None or self.controls is None or getattr(self.inst, "gamepad", "auto") == "off":
+            return
+        now = time.monotonic()
+        if now - self._vib_checked > 5.0:               # the props file is tiny, but not per call
+            self._vib_checked = now
+            try:
+                f = qemu_engine.serial_log_path(self.inst).with_name(f"{self.inst.name}.bst.props")
+                self._vib_on = props_flag(f.read_text(encoding="utf-8", errors="replace"),
+                                          "bst.enable_gamepad_vibration")
+            except OSError:
+                self._vib_on = True
+        if self._vib_on:
+            self.controls.engine.vibrate(ms)
 
     def _agent(self):
         """The guest's own file agent (Android 13's BstCommandProcessor, gcall 0x419/0x41a) as a

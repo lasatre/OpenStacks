@@ -77,9 +77,10 @@ brackets). Move an item to NOTES when it lands.
 - **Gamepad: several pads at once** - physical pads work on Windows and Linux, hot-plug
   included (owner's testing, NOTES 10af). Not reported yet: two or more pads at once, and
   which models/connections (Bluetooth, DualSense, Switch Pro) were covered.
-- **Gamepad: rumble** - the guest device has no EV_FF, so Android apps cannot rumble. HD-Player
-  vibrates from its controls engine (`bst.enable_gamepad_vibration`); OpenStacks does not.
-  Would need either that (SDL_GameControllerRumble from control events) or an EV_FF device.
+- **Gamepad: rumble gaps** - the guest's Vibrator drives the pad (hcall 30, Android 9/11 images,
+  NOTES 10ai.2). Open: a physical pad has not been tried; Android 13 has no Vibrator hook (its apps
+  never rumble) and Android 7 was not checked; the guest device has no EV_FF (kernel module), so
+  apps using the input framework's force feedback cannot rumble; intensity is always full.
 - **Gamepad: a flagged game** - no installed game makes the guest send `nativeGamepad=1`
   (hcall 22); that route was only tested with an injected `N` line. Re-check with Minecraft or
   another config.db title that matches `oems` `nxt`.

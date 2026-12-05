@@ -2326,6 +2326,67 @@ def check_gamepad_virtual_sdl() -> None:
         g.close()
 
 
+def check_gamepad_rumble() -> None:
+    """Pad rumble from the guest's Vibrator (hcall 30, NOTES 10ai.2): the payload parser, the
+    props switch and the SDL call, with SDL's virtual pad recording what it was asked to do."""
+    import struct
+    import time
+    from . import guestlink as gl
+    from .controls.gamepad import RUMBLE_MAX_MS, Gamepads
+    msg = lambda ms, pkg=b"com.x\0": struct.pack("<II", ms, len(pkg)) + pkg
+    ok_fmt = (gl.vibrate_ms(msg(250)) == 250 and gl.vibrate_ms(msg(0)) == 0
+              and gl.vibrate_ms(b"\x01\x00") is None and gl.vibrate_ms(msg(0xffffffff)) is None
+              and gl.vibrate_ms(struct.pack("<II", 5, 9) + b"abc") is None)
+    pf = gl.props_flag
+    k = "bst.enable_gamepad_vibration"
+    ok_flag = (pf(k + '="1"\n', k) and not pf(k + '="0"\n', k) and pf("x=1\n", k)
+               and not pf("x=1\n", k, False))
+    g = Gamepads()
+    if not g.available:
+        _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                "SDL missing: rumble itself not run")
+        return
+    try:
+        from .controls.vpad_test import VirtualPad
+        vp = VirtualPad(g.sdl)
+        res = vp.attach()
+    except AttributeError:
+        _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                "SDL lacks virtual joysticks: rumble itself not run")
+        g.close()
+        return
+    try:
+        if res != "ok" or not hasattr(g.sdl, "SDL_JoystickAttachVirtualEx"):
+            _record(PASS if ok_fmt and ok_flag else FAIL, "gamepad rumble: payload and props switch",
+                    "no virtual rumble callback in this SDL: rumble itself not run")
+            return
+        for _ in range(3):
+            g._scan_countdown = 0
+            g.pump()
+        first = g.rumble(150)
+        got = list(vp.rumbles)
+        time.sleep(0.35)
+        for _ in range(3):
+            g.pump()
+        expired = list(vp.rumbles)
+        vp.rumbles.clear()
+        g.rumble(5000)
+        g.rumble(0)                                   # Vibrator.cancel(): stop at once
+        cancel = list(vp.rumbles)
+        vp.rumbles.clear()
+        g.rumble(10 ** 9)
+        longcut = g.sdl.SDL_JoystickGetPlayerIndex is not None and RUMBLE_MAX_MS == 5000
+        ok = (first >= 1 and got == [(0xFFFF, 0xFFFF)] and expired == [(0xFFFF, 0xFFFF), (0, 0)]
+              and cancel[-1] == (0, 0) and cancel[0] == (0xFFFF, 0xFFFF) and longcut)
+        g.rumble(0)
+        _record(PASS if ok and ok_fmt and ok_flag else FAIL,
+                "gamepad rumble: Vibrator payload, props switch, SDL rumble on the virtual pad",
+                f"fmt={ok_fmt} flag={ok_flag} start={got} after={expired} cancel={cancel}")
+    finally:
+        vp.detach()
+        g.close()
+
+
 def check_clipboard_helpers() -> None:
     """Shared clipboard (NOTES 10ae): guest encoding, cut, lenient decode, loop rules."""
     import base64
@@ -2670,6 +2731,7 @@ def main() -> int:
     check_gamepad_native()
     check_gamepad_guide()
     check_gamepad_virtual_sdl()
+    check_gamepad_rumble()
     check_home_rotation()
     check_guestlink_helpers()
     check_guestlink_commands()

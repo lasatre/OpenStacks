@@ -138,7 +138,7 @@ reject (writes 0/-1 at out+in[8] / +4, out+0 stale), `R0` reject that writes not
 | 27 | CreateDesktopShortcut | s pkg | BlueStacks launcher (stripped) | - | 0x1402d8db0 | R | none | 0 |
 | 28 | SetGoogleAdId | s id | BCP (:1793) | log | 0x1402dced0 | R | low | 0 (never forward: an ad id) |
 | 29 | LaunchBsx | - | BlueStacks launcher (stripped) | - | 0x1402da080 | R0 | none | 0 |
-| 30 | OnVibrate | i ms, s pkg | VibratorService (R :842) | none | 0x1402dc3e0 | R | low | 0 (optional: pad rumble, BACKLOG) |
+| 30 | OnVibrate | i ms, s pkg | VibratorService (R :842) | none | 0x1402dc3e0 (needs player state 3, `bst.enable_gamepad_detection` and `_vibration`; then both motors of every pad at 0xFFFF for `ms`, loop 0x14043ec60) | R | low | 0 + forward `H 30` (pad rumble, NOTES 10ai.2) |
 | 31 | AvailableNowggAccounts | i, s json | now.gg (absent); Pie libgcall `_gcallGetNowggAccountsClbk` | - | 0x1402d88a0 | R | none | 0 |
 | 32/33 | OnNowggAccountAdded/Removed | s | AccountManagerService (now.gg type) | - | 0x1402dbc80/0x1402dbda0 | R | none | 0 |
 | 34 | OnSetDeviceProfileCompleted | i status | libgcall after gcall 0x3e8/0x3e9 | log | 0x1402dc120 | R | none | 0 |

@@ -238,6 +238,13 @@ class Engine(QObject):
                 self.native_pads.attach(iid)
             self.ch.flush()
 
+    def vibrate(self, ms: int) -> int:
+        """The guest's Vibrator (hcall 30) -> rumble on the pads this tab owns (HD-Player
+        does the same for the foreground player). Returns how many pads rumbled."""
+        if not self._owns:
+            return 0
+        return self.pads.rumble(ms)
+
     def _pad_attached(self, iid: int, name: str) -> None:
         if self.native and self._owns and self.ch.is_open:
             self.native_pads.attach(iid)

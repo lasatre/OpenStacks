@@ -2635,6 +2635,70 @@ new checks skip there anyway); reparse tags other than symlink/junction (OneDriv
 not name surrogates and count as files, as before); the other images with a read-only share (the
 script is the same; Pie64 was the live image).
 
+### 10ai.2 Gamepad rumble: the guest's Vibrator drives the pad (hcall 30)
+
+**What HD-Player does** (REA on `HD-Player.exe` 5.21.550, `work/HD-Player.exe`): the earlier
+notes said vibration was "driven by the controls engine". It is not; there are no vibration points
+in a keymap (`kmm_controls.md` has none). The source is the guest's own Vibrator:
+* `hcallOnVibrateClbk` (0x1402dc3e0, hcall 30, `[i ms][s package]`): when the player is running and
+  both `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are set, it stores the
+  duration and a timestamp (0x140442a60). Otherwise it does nothing; it always answers 0.
+* A 16 ms loop (0x14043ec60) walks every pad: while `now - timestamp < duration` it sets both XInput
+  motors to 0xFFFF (`XInputSetState` goes through the pad objects' vtable), after that to 0.
+  So: **full strength, both motors, all pads, for the duration**. The package name is only logged.
+* Guest side: `VibratorService.doVibratorOn` (Android 11 and 9: `bstSendVibrationToHost`, "Sending
+  vibrate host call, Package : ... duration: ..."; sources in `work/re_backlog/svc_R`) calls it at
+  the start of every one-shot or waveform step with that step's duration (`vibrate()`, i.e. from
+  `Vibrator.vibrate()` in apps and games, also touch feedback when enabled). `cancel()` does not
+  call the host (neither in HD-Player), so a cancelled long vibration runs out.
+
+**What OpenStacks does.** QEMU forwards hcall 30 (`bst_hcall_forwarded`) as an `H 30 <base64>` line
+(the package name stays on the token-protected controls channel and is not logged). The player
+(`Player._on_vibrate`) parses the duration (`guestlink.vibrate_ms`), checks
+`bst.enable_gamepad_vibration` in the props file the guest was started with
+(`guestlink.props_flag`, default on; re-read at most every 5 s) and the instance's gamepad setting
+not being "off", then `engine.vibrate(ms)` -> `Gamepads.rumble(ms)`: `SDL_GameControllerRumble` on
+every open pad, both motors 0xFFFF, capped at 5 s (`RUMBLE_MAX_MS`; a 0 ms call stops it). Only the
+tab that owns the pads rumbles (the one in front), as the pads only feed that tab's guest; hot-
+plugged pads work like any other input. Not done: intensity (Android amplitude is ignored, as in
+HD-Player), per-pad choice, a settings switch (the prop decides; it is always 1 unless the
+user's own `bluestacks.conf` says otherwise).
+
+**EV_FF on the guest device (confirmed not possible).** The guest controller is `bstinput`'s evdev
+device made by the guest kernel module; its capability set is fixed by that module (no `EV_FF`,
+`FF_*` bits, no `ff_effects_max`, nothing handles `EVIOCSFF`/`EVIOCRMFF` upload ioctls), so an
+Android app using the input framework's force feedback (`InputDevice.getVibrator()`) finds no
+vibrator. Changing it needs a rebuilt `bstinput.ko` for each of the four kernels (`modversions`
+checked, BlueStacks' exact config unknown: 10ab, USB paragraph) and, even then, QEMU would need
+a back channel for the effect play events. The Vibrator route covers what BlueStacks itself
+supports.
+
+**Which images.** Android 11 and Android 9 have the hook in `VibratorService` and were seen
+calling the host live (`hcal 30 (OnVibrate) answered 0, forwarded`). Android 13's
+`VibratorManagerService` has no BlueStacks code and no vibrator HAL (`cmd vibrator_manager list`:
+"No vibrator found", every request `ignored_unsupported`), so Android 13 apps never rumble pads
+(the Android 13 framework sources have no hcall 30 caller either, `hcalls_spec.md`). Android 7: not
+checked (no shell command to vibrate, the service is odex-only).
+
+**Test.** SDL's virtual joystick is created with `SDL_JoystickAttachVirtualEx` now (SDL 2.0.16+),
+whose rumble callback records `(low, high)` per request; the test hook (`vpad_test.py`) adds
+`rumbles` / `rumbles clear`. SDL starts a rumble with `(0xFFFF, 0xFFFF)` and sends `(0, 0)` when
+the duration is over or it is cancelled. Selftest `check_gamepad_rumble`: payload parser
+(malformed, truncated, > 2^31), the props switch, a 150 ms rumble gives `(65535, 65535)` and after
+350 ms `(0, 0)`, `rumble(0)` stops at once, 10^9 ms is capped. Live (the real app, `OST_VIRTUAL_PAD`,
+Android 11, muted): `cmd vibrator vibrate 700 com.android.shell` ->
+`rumbles` = `65535,65535`, 1.2 s later `65535,65535 0,0` (`a11_vibrate_rumble.txt`); Pie64 forwarded
+hcall 30 as well (`pie_vibrate.txt`); a vibration from a guest whose tab does not own the pad
+produced no rumble. (A `cmd vibrator` call needs a real package as description on Android 11: the
+description becomes the op package, and a made-up one is an AppOps error.)
+
+**Not verified.** A physical pad (SDL maps XInput / DualShock / DualSense / Switch Pro rumble
+itself; Linux needs the pad's force-feedback evdev node writable, Bluetooth DualSense rumble
+depends on SDL's HIDAPI driver): needs the owner's hardware. Rumble from a real game (touch
+feedback aside, none was run). The Pie64 tab did not take part in the ownership check (no pane
+with controls was found for it in the harness), so Pie's rumble was verified only up to
+the forwarded line.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

@@ -28,6 +28,7 @@ _BUTTONS = {0: "GamepadA", 1: "GamepadB", 2: "GamepadX", 3: "GamepadY", 4: "Game
             12: "GamepadDpadDown", 13: "GamepadDpadLeft", 14: "GamepadDpadRight"}
 _AX_LX, _AX_LY, _AX_RX, _AX_RY, _AX_LT, _AX_RT = range(6)
 
+RUMBLE_MAX_MS = 5000                 # a longer Vibrator call (alarms, 10 s patterns) is cut
 DEADZONE = 0.15                      # stick radius treated as centred
 STICK_PRESS = 0.5                    # a stick direction counts as a "key" past this
 TRIGGER_PRESS = 0.3
@@ -116,6 +117,12 @@ class Gamepads:
         s.SDL_GameControllerName.argtypes = [ctypes.c_void_p]
         s.SDL_GameControllerName.restype = ctypes.c_char_p
         s.SDL_JoystickGetDeviceInstanceID.argtypes = [ctypes.c_int]
+        try:                             # SDL 2.0.9+; older libraries just cannot rumble
+            s.SDL_GameControllerRumble.argtypes = [ctypes.c_void_p, ctypes.c_uint16,
+                                                   ctypes.c_uint16, ctypes.c_uint32]
+            s.SDL_GameControllerRumble.restype = ctypes.c_int
+        except AttributeError:
+            pass
         s.SDL_NumJoysticks.restype = ctypes.c_int
         s.SDL_IsGameController.argtypes = [ctypes.c_int]
         s.SDL_GetError.restype = ctypes.c_char_p
@@ -146,6 +153,20 @@ class Gamepads:
 
     def pad_ids(self) -> list[int]:
         return list(self._pads)
+
+    def rumble(self, ms: int) -> int:
+        """Both motors at full strength on every pad for `ms` milliseconds, 0 = stop: what
+        HD-Player does for the guest's Vibrator (hcall 30, docs/re/gamepad_spec.md 7). Returns
+        how many pads accepted it (a pad without rumble, or an SDL without it, says no)."""
+        if not self.sdl or not hasattr(self.sdl, "SDL_GameControllerRumble"):
+            return 0
+        ms = max(0, min(int(ms), RUMBLE_MAX_MS))
+        n = 0
+        for pad in list(self._pads.values()):
+            level = 0xFFFF if ms else 0
+            if self.sdl.SDL_GameControllerRumble(pad, level, level, ms) == 0:
+                n += 1
+        return n
 
     def _scan(self) -> None:
         s = self.sdl

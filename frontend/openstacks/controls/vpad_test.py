@@ -17,6 +17,9 @@ controller (the app then treats it as any other pad):
     owner <instance name>    give the pads to that tab's engine (as selecting the tab does)
     native <package> <0|1>   as an "N" line from QEMU (hcall 22: enableNativeGamePad of an app),
                              for packages no image reports a flag for
+    rumbles | rumbles clear  the rumble requests the pad received (SDL calls the virtual pad's
+                             rumble callback with (low, high) at the start, and (0, 0) when the
+                             duration ran out or was cancelled): "ok 65535,65535 0,0"
     ping                     answers "ok"
 
 Replies "ok" or "err ...". Not used in normal runs.
@@ -28,6 +31,22 @@ import socket
 import threading
 
 _JOYSTICK_TYPE_GAMECONTROLLER = 1
+
+
+class _VirtualDesc(ctypes.Structure):
+    """SDL_VirtualJoystickDesc (SDL 2.0.16+, version 1): the callbacks make rumble testable."""
+    _fields_ = [("version", ctypes.c_uint16), ("type", ctypes.c_uint16),
+                ("naxes", ctypes.c_uint16), ("nbuttons", ctypes.c_uint16),
+                ("nhats", ctypes.c_uint16), ("vendor_id", ctypes.c_uint16),
+                ("product_id", ctypes.c_uint16), ("padding", ctypes.c_uint16),
+                ("button_mask", ctypes.c_uint32), ("axis_mask", ctypes.c_uint32),
+                ("name", ctypes.c_char_p), ("userdata", ctypes.c_void_p),
+                ("Update", ctypes.c_void_p), ("SetPlayerIndex", ctypes.c_void_p),
+                ("Rumble", ctypes.c_void_p), ("RumbleTriggers", ctypes.c_void_p),
+                ("SetLED", ctypes.c_void_p), ("SendEffect", ctypes.c_void_p)]
+
+
+_RUMBLE_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16)
 _started = False
 
 
@@ -88,6 +107,8 @@ class VirtualPad:
         self.index = -1
         self.iid = -1                    # SDL instance id (what Gamepads reports as the pad id)
         self.joy = None
+        self.rumbles: list[tuple[int, int]] = []     # (low, high) per callback, in order
+        self._rumble_cb = _RUMBLE_CB(self._on_rumble)
         sdl.SDL_JoystickAttachVirtual.argtypes = [ctypes.c_int] * 4
         sdl.SDL_JoystickAttachVirtual.restype = ctypes.c_int
         sdl.SDL_JoystickDetachVirtual.argtypes = [ctypes.c_int]
@@ -98,10 +119,25 @@ class VirtualPad:
         sdl.SDL_JoystickSetVirtualAxis.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int16]
         sdl.SDL_JoystickInstanceID.argtypes = [ctypes.c_void_p]
 
+    def _on_rumble(self, _ud, low: int, high: int) -> int:
+        self.rumbles.append((low, high))
+        return 0
+
     def attach(self) -> str:
         if self.joy:
             return "err already attached"
-        self.index = self.sdl.SDL_JoystickAttachVirtual(_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0)
+        if hasattr(self.sdl, "SDL_JoystickAttachVirtualEx"):
+            d = _VirtualDesc()
+            d.version = 1
+            d.type = _JOYSTICK_TYPE_GAMECONTROLLER
+            d.naxes, d.nbuttons, d.nhats = 6, 15, 0
+            d.name = b"OpenStacks virtual pad"
+            d.Rumble = ctypes.cast(self._rumble_cb, ctypes.c_void_p).value
+            self.sdl.SDL_JoystickAttachVirtualEx.argtypes = [ctypes.POINTER(_VirtualDesc)]
+            self.sdl.SDL_JoystickAttachVirtualEx.restype = ctypes.c_int
+            self.index = self.sdl.SDL_JoystickAttachVirtualEx(ctypes.byref(d))
+        else:
+            self.index = self.sdl.SDL_JoystickAttachVirtual(_JOYSTICK_TYPE_GAMECONTROLLER, 6, 15, 0)
         if self.index < 0:
             return "err attach failed"
         self.joy = self.sdl.SDL_JoystickOpen(self.index)
@@ -129,6 +165,11 @@ class VirtualPad:
                 return self.attach()
             if p[0] == "detach":
                 return self.detach()
+            if p[0] == "rumbles":
+                if len(p) > 1 and p[1] == "clear":
+                    self.rumbles.clear()
+                    return "ok"
+                return "ok " + " ".join(f"{a},{b}" for a, b in self.rumbles)
             if p[0] == "native" and len(p) == 3 and p[2] in ("0", "1") and self.bridge:
                 self.bridge.native.emit(f"{p[2]} {p[1]}")
                 return "ok"

@@ -35,6 +35,7 @@ DEFAULT_MAX = 0x412
 
 # hcall ids QEMU forwards (bstvmsg.c bst_hcall_forwarded)
 HC_OPEN_URL = 26
+HC_VIBRATE = 30                  # i ms, s package: the guest's Vibrator (pad rumble)
 HC_LOCALE_DONE = 35
 HC_INSTALL_DONE = 38
 HC_UNINSTALL_DONE = 39
@@ -94,6 +95,24 @@ def read_strings(raw: bytes, ints: int = 0, count: int = 1) -> Optional[tuple[li
             return None
         pos += n
     return vals, out
+
+
+def vibrate_ms(raw: bytes) -> Optional[int]:
+    """hcall 30 OnVibrate `[i ms][s package]` -> the duration in ms (0 = cancel), or None when the
+    message is malformed. Only the number is used; the package name is not kept."""
+    r = read_strings(raw, ints=1, count=1)
+    if r is None or r[0][0] > 0x7fffffff:
+        return None
+    return r[0][0]
+
+
+def props_flag(text: str, key: str, default: bool = True) -> bool:
+    """One 0/1 key of the props file the guest was started with (`bst.enable_gamepad_vibration=1`)."""
+    for line in text.splitlines():
+        k, _, v = line.partition("=")
+        if k.strip() == key:
+            return v.strip().strip('"') not in ("0", "false", "")
+    return default
 
 
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet")

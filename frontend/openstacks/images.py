@@ -70,6 +70,21 @@ CLIENT_BUILDS = {
             "Tiramisu64": ("13", 815153759, "b089fcfae345cec6ad84d271c17f289c"),
         },
     },
+    # 5.22.296.1002 = what BlueStacks' download page serves in December 2026. Its key is the
+    # guid in the installer's own URL path and the only 32-hex string in its
+    # HD-MultiInstanceManager.exe (NOTES 10aj.1). Images verified live (HEAD, md5 =
+    # x-amz-meta-md5) and byte-identical to the ones inside its offline installer.
+    "5.22.296.1002": {
+        "oem": "nxt",
+        "key": "3de000da711e8c12d50d59d87dce73a8",
+        "images": {
+            "Nougat32": ("7 (32-bit)", 549072585, "1144825588b5a7ae616faac858f343ab"),
+            "Nougat64": ("7", 760638294, "ddb2ed134951d4806d9fa7f367e614c4"),
+            "Pie64": ("9", 656298204, "39175a649de129a38446569fef93ccd7"),
+            "Rvc64": ("11", 690103628, "3cce46d13a336eacedf1377a68c6da5b"),
+            "Tiramisu64": ("13", 744978289, "96902e26afe60795ced96d5b5c9c0762"),
+        },
+    },
 }
 # Images come from DEFAULT_BUILD when it has them (it matches the installed renderer DLL,
 # 5.21.550); images only a newer build offers (Tiramisu64) come from the newest such build.
@@ -464,6 +479,23 @@ def build_assets(src: Path, image: str, out_root: Path = ASSETS_ROOT, move: bool
     if progress:
         progress("assets", 0, 3)
     if (src / "initramfs.bin").exists() and (src / "kernel.bin").exists():
+def uses_mt_touch(kernel: Path) -> bool:
+    """Does this image's bstinput.ko take the multi-touch frame (type 5, bstvmsg touch-mt=on)
+    instead of the 16-slot type 2? Read from the module itself (it carries the
+    `inpMtTouchDispatch` symbol): the kernel's version is no guide, 5.22.296's Pie64 has a
+    4.19 kernel and type 5 only (NOTES 10aj.1). Without a readable ramdisk: kernel >= 5."""
+    for name in ("initramfs.orig.bin", "initramfs.bin"):
+        rd = kernel.parent / name
+        try:
+            data = __import__("gzip").decompress(rd.read_bytes())
+        except (OSError, EOFError, zlib.error):
+            continue
+        i = data.find(b"bstinput")
+        if i >= 0:
+            return b"inpMtTouchDispatch" in data
+    return kernel_version(kernel)[0] >= 5
+
+
         # already cut (and possibly patched) by install_image
         for name in ("kernel.bin", "initramfs.bin", "initramfs.orig.bin"):
             if (src / name).exists():

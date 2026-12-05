@@ -2892,6 +2892,59 @@ Linux with ASan 139).
   ours discarded; simulated by completing the final folder from inside the copy), `block=False`,
   the `.complete` refresh and (Linux) a symlinked cache folder.
 
+## 10aj. Backlog batch E (5.22 builds, hotfix data refresh, update notice, host CPU, bst.version)
+
+### 10aj.1 BlueStacks 5.22.296: build, key, images, a touch protocol change
+
+- Finding the current build without installing anything: `GET https://cloud.bluestacks.com/api/
+  getdownloadnow?platform=win&win_version=&mac_version=&client_uuid=&app_pkg=&platform_cloud=`
+  (the download page's own call, no ids) answers 302 to
+  `https://ak-build.bluestacks.com/public/app-player/windows/nxt/5.22.296.1002/3de000da711e8c12d50d59d87dce73a8/
+  BlueStacksMicroInstaller_5.22.296.1002_native.exe` (a 955 KB web stub). The offline installer sits
+  next to it: `.../FullInstaller/x64/BlueStacksFullInstaller_5.22.296.1002_amd64_native.exe`
+  (2,255,187,104 B, HEAD 200). The guid in that path IS the image-download key.
+- Taken apart with 7-Zip only (nothing run): `7z x -t7z` on the full installer (a PE with a 7z behind
+  the stub) gives `BlueStacks-Installer_*.exe` (itself a 7z: `PF.zip` = program files,
+  `PD.zip`, `CommonInstallUtils.zip`, `oem.cfg`), `BSX-Setup_10.42.296.1001.exe` (BlueStacks X) and
+  three images: Nougat32, Pie64, Tiramisu64 (their md5 = the CDN files' `x-amz-meta-md5`).
+  `PF.zip/HD-MultiInstanceManager.exe`: the only 32-hex string is `3de000da...e73a8` (same as the URL
+  guid) and the only version string 5.22.296.1002. Config.txt of the installer: `-installBSX`.
+- Added to `images.CLIENT_BUILDS` (5.22.296.1002): per CDN (HEAD, md5 header, all five from
+  cdn3.bluestacks.com/downloads/windows/nxt/5.22.296.1002/<key>/Android/<Image>/<Image>.exe):
+
+  | image | bytes | md5 |
+  |---|---|---|
+  | Nougat32 | 549,072,585 | 1144825588b5a7ae616faac858f343ab |
+  | Nougat64 | 760,638,294 | ddb2ed134951d4806d9fa7f367e614c4 |
+  | Pie64 | 656,298,204 | 39175a649de129a38446569fef93ccd7 |
+  | Rvc64 | 690,103,628 | 3cce46d13a336eacedf1377a68c6da5b |
+  | Tiramisu64 | 744,978,289 | 96902e26afe60795ced96d5b5c9c0762 |
+
+  Tiramisu32 / Hirsute64 are 404. 5.22.290.1031 is still served (Tiramisu64 815,153,759 B).
+  The default build stays 5.21.550.1031 (opt-in `--build 5.22.296.1002`); Tiramisu64 exists only in
+  5.22 builds, so by the existing rule it now comes from the newest one, 296 (existing Android13
+  instances keep the 290 image they have).
+- Renderer: `libOpenglRender.dll` and `HD-Opengl-Native.dll` of 5.22.296 differ from the installed
+  5.21.550 ones (sha256 8e4d55f3... vs af2c643c..., 2ecbb056... vs febd8847...). Instances with
+  `renderer=bluestacks` use the installed DLL, so a 5.22 image would run against the older DLL there
+  (untested; gfxstream, the default, is unaffected).
+- Test (throwaway `OPENSTACKS_HOME=work/bs522/home`, instances T522 Tiramisu64 / P522 Pie64, own
+  assets and ports 5610/5611, the user's instances untouched): both images download (md5 ok),
+  patch and boot to the home screen in 47 s / 50 s (`ro.build.version.release` 13 / 9, kernels 5.15.119+ and
+  4.19.195, both built 2026-11-25), 1600x900@240, `bstaudio` card with playback and capture PCMs,
+  BlueStacks Virtual Touch present, screenshots non-black. `bst.version` still reads 5.21.550.1031
+  (what we report, 10aj.5). Evidence: `work/evidence/backlog-d/item1_*`.
+- **Found by the test: 5.22 Pie64's bstinput takes only the multi-touch frame.** Touch on the new Pie64
+  did nothing (`bstinput: Cannot handle input event type 2` in dmesg): its 4.19 kernel is the first
+  one with `inpMtTouchDispatch`. The choice `touch-mt=on` was keyed to the kernel's major version
+  (>= 5), so 4.19 + type 5 was missed. `images.uses_mt_touch(kernel)` now looks for that symbol in
+  the ramdisk's `bstinput.ko` (present: Tiramisu64 both builds, Pie64 5.22.296; absent: 5.21 Pie64,
+  Rvc64, Nougat32/64). Verified: `getevent` in the guest shows ABS_MT_SLOT/TRACKING_ID/POSITION and
+  BTN_TOUCH DOWN/UP for a tap through the controls channel on both new images, and still on the old
+  Pie64.
+- Cleanup: the test instances, their assets and the downloaded packages were deleted afterwards
+  (see the report for what was kept).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

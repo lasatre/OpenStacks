@@ -172,10 +172,13 @@ brackets). Move an item to NOTES when it lands.
 ## Images
 - **Android 7 beyond boot** - has not been tested much
 - **Newer BlueStacks builds** - each client build has its own download key (the only 32-hex
-  string in its HD-MultiInstanceManager.exe), so add the version and key to
-  `images.CLIENT_BUILDS`. Known builds: 5.21.550, and 5.22.290 (adds Tiramisu64). Their
-  renderer DLL may differ from the installed one, so newer image re-releases are opt-in
-  (`--build`) [10q].
+  string in its HD-MultiInstanceManager.exe, also the guid in its installer URL), so add the
+  version and key to `images.CLIENT_BUILDS`. Known builds: 5.21.550 (default), 5.22.290 (adds
+  Tiramisu64) and 5.22.296.1002 (current in Dec 2026, all five images, tested on Pie64 and
+  Tiramisu64). Newer image re-releases stay opt-in (`--build`) because their renderer DLL differs
+  from the installed one [10aj.1]. Open: the new images with `renderer=bluestacks`, Rvc64/Nougat
+  of 296 not booted, and nothing watches for newer builds (find them through the
+  `getdownloadnow` redirect).
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one
   installed. Lawnchair 15 on Pie64 needs a build that fixes Android 9. System apps (e.g.
   com.bluestacks.settings) would need a Root.vhd-level patch path [10r].

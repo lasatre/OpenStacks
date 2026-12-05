@@ -498,9 +498,9 @@ class QemuEngine:
             if dev == "hvmem":
                 opts += f",ram_size_mib={int(inst.hvmem_mb)},addr={SLOT_HVMEM}"
             if dev == "bstvmsg":
-                from .images import kernel_version
-                if kernel_version(kernel)[0] >= 5:
-                    opts += ",touch-mt=on"      # Phase-80: kernel 5.x bstinput (type 5)
+                from .images import uses_mt_touch
+                if uses_mt_touch(kernel):
+                    opts += ",touch-mt=on"      # Phase-80: bstinput with type 5 (10aj.1)
                 # game controls channel (docs/keymapping_plan.md): the player's key
                 # mapping engine connects here to inject touches / receive mapped keys
                 argv += ["-chardev", f"socket,id=ostin,host=127.0.0.1,"

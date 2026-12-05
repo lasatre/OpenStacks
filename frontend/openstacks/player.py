@@ -134,20 +134,26 @@ def _dropped_paths(msg) -> Optional[list[str]]:
     return [p for p in ctypes.wstring_at(cds.lpData, cds.cbData // 2).split("\n") if p]
 
 
-def snap_target(aw: int, ah: int, last: tuple[int, int], gw: int, gh: int) -> tuple[int, int]:
+def snap_target(aw: int, ah: int, last: Optional[tuple[int, int]], gw: int, gh: int,
+                min_w: int = 0) -> tuple[int, int]:
     """Linux aspect snap (no WM_SIZING): the screen area size aw x ah brought to gw:gh. The
-    side the user changed most since `last` (the previous snap) drives, except that a window
-    the user made smaller (both sides) never gets a side bigger than asked: with a portrait
-    guest the window's minimum width keeps the width from following a shrinking height, and
-    the width-driven size put a window dragged down to 400 px back at 950 px (10an). The other
-    side then drives; a width below the window's minimum is left to Qt (pillarbox strips)."""
+    side the user changed most since `last` (the size the previous snap left; None = none yet)
+    drives, except that a window the user made smaller (both sides) never gets a side bigger
+    than asked: with a portrait guest the window's minimum width keeps the width from following
+    a shrinking height, and the width-driven size put a window dragged down to 400 px back at
+    950 px (10an). The other side then drives. min_w: the narrowest area the window allows; a
+    narrower target is clamped to it (pillarbox strips), so what the caller records as `last`
+    is the size the window really gets, and an unchanged size is left alone."""
+    if last is not None and (aw, ah) == tuple(last):
+        return aw, ah
+    last = last or (aw, ah)
     dw, dh = aw - last[0], ah - last[1]
     by_w = (aw, round(aw * gh / gw))
     by_h = (round(ah * gw / gh), ah)
     pick = by_w if abs(dw) >= abs(dh) else by_h
     if dw < 0 and dh < 0 and (pick[0] > aw or pick[1] > ah):
         pick = by_h if pick is by_w else by_w     # made smaller: no side ends up bigger
-    return pick
+    return max(pick[0], min_w), pick[1]
 
 
 def _keep_aspect(msg, hwnd: int, aw: int, ah: int, extra_w: int = 0, extra_h: int = 0,
@@ -1857,8 +1863,9 @@ class PlayerWindow(QMainWindow):
             return
         gw, gh = pane._screen_size()
         aw, ah = area.width(), area.height()
-        last = self._snap_size or (aw, ah)
-        tw, th = snap_target(aw, ah, last, gw, gh)
+        chrome_w = self.width() - aw
+        min_w = max(self.minimumSizeHint().width(), self.minimumWidth()) - chrome_w
+        tw, th = snap_target(aw, ah, self._snap_size, gw, gh, max(0, min_w))
         self._snap_size = (tw, th)
         if (tw, th) != (aw, ah):
             self._resize_area(area, tw, th)

@@ -3440,3 +3440,16 @@ user_rotation 1 and landscape): the drags above plus single steps 1200x1400 -> 5
 minimum and back (`wd_*.png`, `wl_*.png`, `win_after_drag_*.png`): picture fills its box at every step.
 Not done: a real interactive KWin drag on the laptop (XTest does not work in that session; the test drives
 our window with XResizeWindow bursts, which give the same ConfigureNotify stream).
+
+**Review fixes.** (1) The layout's XQueryTree round trip reads events that arrived during the 25-40 ms layout
+into Xlib's queue, where poll() cannot see them: the last ConfigureNotify/Expose (or a click) could wait for
+the 500 ms poll timeout. The poll timeout is now 0 while `XEventsQueued(QueuedAlready)` is non-zero. Laptop
+(rs2), 100-step drags, polled every 5 ms until the subwindow matched the display window: release -> match
+0-30 ms over 12 drags (portrait and landscape, shrinking to the minimum and growing to 1400x1000); the first
+fix was only checked at 0.3 s after release, not timed finely. (2) A click, wheel or touch-move in the same batch as a resize runs the pending layout first, so
+it maps through the new picture rect. (3) `snap_target` takes the narrowest area width the window allows and
+clamps to it (pillarbox) so `_snap_size` records the size the window really gets; an unchanged size is left
+alone (a later ConfigureNotify with no change made the width drive and grew the height back to 964). The
+selftest gains cases the old rule fails: (542x400 from 1200x600, portrait) -> 225x400, old 542x964;
+(1500x820 from 1600x900, landscape) -> 1458x820, old 1500x844; a target under the minimum width -> 542x600,
+old 400x711; unchanged 542x600 -> kept, old 542x964.

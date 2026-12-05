@@ -151,6 +151,17 @@ static void grx_layout(void)
     }
 }
 
+/* the layout grx_thread would run after this batch of events, run now: a click or motion
+ * in the same batch as a resize must map through the new picture rect (g_cx..g_ch) */
+static void grx_layout_if_due(void)
+{
+    if (g_xLayoutDue) {
+        g_xLayoutDue = false;
+        g_xRepaintDue = false;
+        grx_layout();
+    }
+}
+
 /* GR_SHOW: a top-level window follows the guest's aspect, like the Win32 one */
 static void grx_fit_shown(int o)
 {
@@ -250,6 +261,7 @@ static void grx_event(XEvent *e)
     case ButtonPress:
     case ButtonRelease: {
         bool down = e->type == ButtonPress;
+        grx_layout_if_due();
         unsigned b = e->xbutton.button;
         if (down) x11.XSetInputFocus(g_xdpy, (Window)g.hwnd, RevertToParent, CurrentTime);
         if (b == Button1) {
@@ -273,6 +285,7 @@ static void grx_event(XEvent *e)
         break;
     }
     case MotionNotify:
+        if (g_xMouseDown || g_xLockOn || gr_hover_wanted()) grx_layout_if_due();
         if (g_xLockOn) {
             int dx = e->xmotion.x - g_xw / 2, dy = e->xmotion.y - g_xh / 2;
             if (dx || dy) {
@@ -357,7 +370,9 @@ static void *grx_thread(void *arg)
             { .fd = g_xpipe[0], .events = POLLIN },
         };
         int o;
-        poll(p, 2, 500);
+        /* events Xlib already read off the socket (the layout's XQueryTree round trip
+         * pulls them in) are invisible to poll(): don't sleep on them (10an) */
+        poll(p, 2, x11.XEventsQueued(g_xdpy, QueuedAlready) ? 0 : 500);
         if (p[1].revents & POLLIN) {
             char buf[64];
             while (read(g_xpipe[0], buf, sizeof(buf)) == (ssize_t)sizeof(buf)) {
@@ -371,9 +386,7 @@ static void *grx_thread(void *arg)
         /* coalesced: one layout for the latest size and one repaint for any number of
          * Expose events (each is a full present); a layout presents the frame anyway */
         if (g_xLayoutDue) {
-            g_xLayoutDue = false;
-            g_xRepaintDue = false;
-            grx_layout();
+            grx_layout_if_due();
         } else if (g_xRepaintDue) {
             g_xRepaintDue = false;
             if (gr_gfx()) gx_repaint();

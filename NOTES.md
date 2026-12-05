@@ -3339,3 +3339,50 @@ The old canon personifies it ("she/her"); don't carry that over.
   laptop or the WSL QEMU tree).
 - Player window: the frame-correction loop (`_move_frame_to`) stops when the frame is not where the last
   correction should have put it (the user dragged the window).
+
+### 10am.2 Stale camera frame files
+
+`/dev/shm/openstacks-cam-<uid>-<instance>-<nonce>` is created by QEMU's bstcamera and unlinked only by this
+app (gr_render leaves through `_exit`, QEMU's own unlink never runs: 10ad). Every app path that stops an
+instance removes the file, so what stayed on the laptop (A11T, Android11, T522, T522b) came from QEMUs that
+ended without the app: killed from a script or monitor `quit`, the guest powering off while the app was
+closed, or the app itself killed. The only other cleanup was the starting instance's own prefix, so other
+instances' leftovers (and instances since deleted) were never removed.
+`qemu_engine.sweep_stale_camera_shm(is_running)` removes every file of this user's pattern whose instance is
+not running and that no process has open (`/proc/*/fd`), and runs at app start (`run_app`) and in
+`QemuEngine.start`. A live instance is safe twice over (by name via the engine, by an open fd). Checked in
+the OpenStacksDev WSL (`work/evidence/backlog-d-final/camera_sweep_wsl.txt`) and in the selftest.
+
+### 10am.3 One app per user; clean SIGTERM
+
+`--launch <name>` with the app already running started a second manager and player. `single.py`: the first
+process listens on a `QLocalServer` named `openstacks-<user>-<hash of the data folder>`; later starts
+(`run_manager`, used by `run_player.py`, `--launch` and `python -m openstacks.player`) connect, send one JSON line
+(`{"launch": name}` or `{"show": true}`), wait for "ok" and exit 0. The running app raises its manager and
+launches the instance (`ManagerWindow.handle_request`). A stale socket file is removed at listen. If the
+socket cannot be created the app runs without the guard. Selftest: a real second process forwards to a
+listener. Checked by hand on Windows with the source app (`work/evidence/backlog-d-final/single_*.txt`: the
+second start returned at once, one app process remained).
+SIGTERM / SIGINT / SIGHUP (not Windows): a handler sets a flag, a 200 ms timer in the Qt loop (Python gets no
+signal otherwise while Qt runs) calls `terminate_app`: windows close, the app exits, instances are NOT stopped
+(a QEMU is its own session and the next start adopts it; stopping them stays the job of the manager's close).
+Before, nothing handled the signal while Qt ran, which is how the laptop got leftover processes. Not run on
+Linux (no PySide6 in the OpenStacksDev distro): laptop re-test.
+
+### 10am.4 Unclean-kill boot hang and the first-boot panic (findings, no fix)
+
+`work/evidence/laptop-retest/boot_hang_A13_native.serial.log`: the data disk replays its journal and clears
+orphaned inodes ("recovering journal", "Clearing orphaned inode ...", then "clean"): that is the unclean kill
+and ext4 handled it. From there it is the same as a normal boot up to 3.169 s (linkerconfig, keystore
+`earlyBootEnded -68`, logd reset: all present in healthy boots such as `frontend/logs/Android13.serial.log`,
+which also replays a journal). Then the serial console is silent (userspace logs go to logcat, not the
+serial port) until the sysrq dumps someone triggered at 78 s and later; the only other lines are
+hwservicemanager looking for audio HALs at 78 s and 223 s. So the hang is in Android userland
+(system_server/zygote) with nothing in the serial log to tell why; the matching `qemu.log` of that boot is
+not among the evidence. Not clearly ours, not changed.
+The panic string is in the boot ramdisk's stage 1 (`Cannot mount system directory`): the loop mount
+`mount -o loop /boot/android/android/system system` of the system image inside Root.vhd (read through the
+`snapshot=on` overlay) failed. Candidates: the loop device not ready yet (busybox `mount -o loop` needs
+`/dev/loop*`), a timing matter that `-cpu host` could shift; the system image is not written by the guest, so
+a dirty kill cannot corrupt it. Not reproducible; BACKLOG has what to keep and the one cheap mitigation to
+try if it returns (retry the loop mount a few times in the patched stage 1).

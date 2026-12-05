@@ -156,15 +156,10 @@ def main() -> int:
             print(f"FAILED: {e!r}", file=log, flush=True)
             return 1
     if len(sys.argv) > 2 and sys.argv[1] == "--launch":
-        # OpenStacks.exe --launch <instance>: manager + start that instance (shortcuts)
-        from PySide6.QtCore import QTimer
-        from openstacks.manager import ManagerWindow, run_app
-        app = run_app()
-        win = ManagerWindow()
-        win.show()
-        name = " ".join(sys.argv[2:])          # unquoted names with spaces still work
-        QTimer.singleShot(600, lambda: win.launch_by_name(name))
-        return app.exec()
+        # OpenStacks.exe --launch <instance>: manager + start that instance (shortcuts); when the
+        # app already runs, the request goes to it and this process ends (NOTES 10am.3)
+        from openstacks.manager import run_manager
+        return run_manager(" ".join(sys.argv[2:]))     # unquoted names with spaces still work
     from openstacks.player import main as player_main
     player_main()
     return 0

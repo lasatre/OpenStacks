@@ -3006,6 +3006,99 @@ def check_hotfix_refresh() -> None:
             "; ".join(bad))
 
 
+def check_backlog_d_fixes() -> None:
+    """NOTES 10am: stale camera frame files are swept (a live instance's never), a second app
+    start forwards its request to the first (single.py), a closed VNC socket is a clean
+    ConnectionError, ensure_stopped's process lookup does not trust a missing pidof, and package
+    names are matched whole (no trailing newline)."""
+    import os
+    import socket
+    import threading
+    from PySide6.QtCore import QCoreApplication
+    from . import qemu_engine as qe, single
+    from .guestlink import PKG_RE
+    from .vnc import RfbClient
+    bad: list[str] = []
+    if os.name == "posix" and os.path.isdir("/dev/shm"):
+        uid = os.getuid()
+        mk = lambda n, nonce: f"/dev/shm/openstacks-cam-{uid}-{n}-{nonce}"
+        stale, live, run_f, other = (mk("st_old", "0123456789abcdef"), mk("st_live", "fedcba9876543210"),
+                                     mk("st_run", "00000000000000aa"), "/dev/shm/openstacks-cam-x")
+        for f in (stale, live, run_f, other):
+            open(f, "wb").close()
+        holder = open(live, "rb")                       # a process holds this one open (a live QEMU)
+        try:
+            gone = qe.sweep_stale_camera_shm(lambda n: n == "st_run")
+            if os.path.exists(stale) or "openstacks-cam-%d-st_old-0123456789abcdef" % uid not in gone:
+                bad.append(f"stale camera file kept: {gone}")
+            if not os.path.exists(live) or not os.path.exists(run_f) or not os.path.exists(other):
+                bad.append("sweep removed a live/running/foreign file")
+        finally:
+            holder.close()
+            for f in (stale, live, run_f, other):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+    app = QCoreApplication.instance() or QCoreApplication([])
+    got: list[dict] = []
+    name = single.server_name(tempfile.mkdtemp(prefix="ostsi_")) + "t"
+    ln = single.Listener(got.append, name=name)
+    if not ln.listen():
+        bad.append("single-instance listener cannot listen")
+    else:
+        code = chr(10).join(["import sys", "from PySide6.QtCore import QCoreApplication",
+                          "from openstacks import single", "app = QCoreApplication([])",
+                          "sys.exit(0 if single.forward({'launch': 'A 13'}, sys.argv[1]) else 3)"])
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        cwd = str(Path(__file__).resolve().parents[1])
+        pr = subprocess.Popen([sys.executable, "-c", code, name], cwd=cwd, env=env,
+                              stderr=subprocess.PIPE)
+        end = time.monotonic() + 30
+        while pr.poll() is None and time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+        for _ in range(20):
+            app.processEvents()
+        err = pr.stderr.read().decode(errors="replace") if pr.poll() is not None else "timeout"
+        if pr.poll() != 0 or got != [{"launch": "A 13"}] or err.strip():
+            bad.append(f"forwarded request (second process): rc {pr.poll()}, got {got}, {err[:200]}")
+        ln.close()
+        if single.forward({"show": True}, name):
+            bad.append("forward succeeded with nobody listening")
+    c = RfbClient()
+    c.sock = None
+    for call in (lambda: c.read_message(wait=0.05), lambda: c.read_message()):
+        try:
+            call()
+            bad.append("read on a closed VNC client did not raise")
+        except ConnectionError:
+            pass
+        except Exception as e:      # noqa: BLE001
+            bad.append(f"closed VNC client raised {e!r}")
+    s1, s2 = socket.socketpair()
+    c.sock = s1
+    s1.close()
+    try:
+        c.read_message(wait=0.05)
+        bad.append("closed socket read did not raise")
+    except (OSError, ConnectionError):
+        pass
+    except Exception as e:          # noqa: BLE001
+        bad.append(f"closed socket raised {e!r}")
+    s2.close()
+    if PKG_RE.fullmatch("com.a.b\n") or not PKG_RE.fullmatch("com.a.b"):
+        bad.append("package name fullmatch")
+    seen: list[str] = []
+    a = Adb.__new__(Adb)
+    a.shell = lambda *cmd, timeout=0: (seen.append(cmd[-1]), "12 345\n")[1]
+    if a.pids_of("com.x.y") != [12, 345] or "command -v pidof" not in seen[0] \
+            or "ps -A -o PID,NAME" not in seen[0]:
+        bad.append(f"pids_of script: {seen}")
+    _record(FAIL if bad else PASS, "stale camera files, single instance, closed VNC, pidof fallback",
+            "; ".join(bad))
+
+
 def check_cpu_model_option() -> None:
     """Per-instance `cpu_model` (NOTES 10aj.4): the default leaves the -cpu argument exactly as
     before, `host` selects -cpu host, OST_CPU still overrides, bad values fail validation."""
@@ -3666,6 +3759,7 @@ def main() -> int:
     check_adb_graceful_failures()
     check_adb_timeouts()
     check_tailbuffer()
+    check_backlog_d_fixes()
     fails = [r for r in _RESULTS if r[0] == FAIL]
     print(f"\nsummary: {sum(1 for r in _RESULTS if r[0] == PASS)} passed, "
           f"{sum(1 for r in _RESULTS if r[0] == SKIP)} skipped, "

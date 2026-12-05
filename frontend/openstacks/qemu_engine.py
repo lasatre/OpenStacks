@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,72 @@ def remove_stale_camera_shm(inst: Instance) -> None:
                 os.unlink(f)
         except OSError:
             pass
+
+
+_CAM_FILE_RE = re.compile(r"openstacks-cam-(\d+)-(.+)-[0-9a-f]{16}")
+
+
+def _files_open_by_anyone(paths_: set[str]) -> set[str]:
+    """Linux: which of these files some process (of this user) has open, from /proc/*/fd.
+    A live QEMU holds its frame file open for its whole life."""
+    held: set[str] = set()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return held
+    for p in pids:
+        d = f"/proc/{p}/fd"
+        try:
+            for fd in os.listdir(d):
+                try:
+                    t = os.readlink(f"{d}/{fd}")
+                except OSError:
+                    continue
+                if t in paths_:
+                    held.add(t)
+        except OSError:
+            continue
+    return held
+
+
+def sweep_stale_camera_shm(is_running) -> list[str]:
+    """Linux: remove every `openstacks-cam-<uid>-<instance>-<nonce>` frame file of this user whose
+    instance is not running (`is_running(name) -> bool`) and that no process has open. QEMU leaves
+    its file behind whenever it is stopped other than through this front-end (killed, `quit` from
+    a tool, the guest powering off while no app ran; NOTES 10am.2). Returns the names removed.
+    A live instance's file is never touched: running by name or open by a process."""
+    if paths.WINDOWS:
+        return []
+    base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+    cand: dict[str, str] = {}
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    for fn in names:
+        m = _CAM_FILE_RE.fullmatch(fn)
+        if not m or int(m.group(1)) != os.getuid():
+            continue
+        f = os.path.join(base, fn)
+        try:
+            st = os.lstat(f)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            cand[f] = m.group(2)
+    if not cand:
+        return []
+    held = _files_open_by_anyone(set(cand))
+    removed = []
+    for f, inst in cand.items():
+        try:
+            if f in held or is_running(inst):
+                continue
+            os.unlink(f)
+            removed.append(os.path.basename(f))
+        except OSError:
+            pass
+    return removed
 
 
 def disk_format(path: Path) -> str:
@@ -709,6 +776,7 @@ class QemuEngine:
                                 f"{inst.name} looks already running: port(s) in use "
                                 f"({', '.join(busy)}). Stop the other QEMU first.")
         remove_stale_camera_shm(inst)
+        sweep_stale_camera_shm(self.is_running)        # other instances' leftovers too
         if any(",tokenfile=" in a for a in argv):
             try:
                 self._write_token(inst.name)        # new per launch (NOTES 10af.4)

@@ -2119,12 +2119,8 @@ class PlayerWindow(QMainWindow):
 
 def main() -> None:
     """python -m openstacks.player - opens the manager which can spawn players."""
-    from .manager import ManagerWindow, run_app     # late import: avoid cycle
-
-    app = run_app()
-    win = ManagerWindow()
-    win.show()
-    raise SystemExit(app.exec())
+    from .manager import run_manager     # late import: avoid cycle
+    raise SystemExit(run_manager())
 
 
 if __name__ == "__main__":

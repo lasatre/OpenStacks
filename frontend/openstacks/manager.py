@@ -47,6 +47,11 @@ def run_app() -> QApplication:
     brand.apply_theme(app, store.global_settings.theme)
     from . import clipboard
     clipboard.install_hook()           # tells text copied before we started from newer copies
+    try:                               # frame files of QEMUs stopped while no front-end ran
+        from .qemu_engine import ENGINE, sweep_stale_camera_shm
+        sweep_stale_camera_shm(ENGINE.is_running)
+    except Exception:                  # noqa: BLE001 - housekeeping never blocks the start
+        pass
     return app
 
 
@@ -679,6 +684,24 @@ class ManagerWindow(QMainWindow):
         if res.ok:
             self._open_player()
 
+    def handle_request(self, req: dict) -> None:
+        """A second OpenStacks start forwarded its request (single.py, NOTES 10am.3)."""
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        name = req.get("launch")
+        if isinstance(name, str) and name:
+            self.launch_by_name(name)
+
+    def terminate_app(self) -> None:
+        """SIGTERM / SIGINT (Linux): leave cleanly - windows closed, threads joined by Qt's exit -
+        but do not stop the instances: a QEMU is its own session and keeps running (the next
+        start adopts it), exactly as when the app is killed. Closing the manager through its X
+        button is what stops them."""
+        self._terminating = True
+        self.close()
+
     def launch_by_name(self, name: str) -> None:
         """Select an instance and launch it (OpenStacks.exe --launch <name>)."""
         for i in range(self.list.count()):
@@ -915,7 +938,7 @@ class ManagerWindow(QMainWindow):
         running = [i.name for i in self.store.instances() if self._is_running(i.name)]
         if self._player is not None:
             self._player.close_quietly()          # the manager decides: stop everything
-        if running:
+        if running and not getattr(self, "_terminating", False):
             self.statusBar().showMessage(f"Shutting down {', '.join(running)}...")
             QApplication.processEvents()
             _shutdown_all(self.store)
@@ -997,11 +1020,38 @@ def _shutdown_all(store: Store) -> None:
             pass
 
 
-def main() -> None:
+def run_manager(launch: str = "") -> int:
+    """The app: one per user. A second start forwards `launch` (or just "show the window") to the
+    running one and returns at once. SIGTERM/SIGINT end the app cleanly (not the instances)."""
+    import signal
+    from PySide6.QtCore import QTimer
+    from . import single
     app = run_app()
+    req = {"launch": launch} if launch else {"show": True}
+    if single.forward(req):
+        return 0
     win = ManagerWindow()
+    listener = single.Listener(win.handle_request, parent=app)
+    if not listener.listen():
+        print("[openstacks] single-instance socket unavailable; running without it",
+              file=sys.stderr, flush=True)
     win.show()
-    raise SystemExit(app.exec())
+    if launch:
+        QTimer.singleShot(600, lambda: win.launch_by_name(launch))
+    stop = {"flag": False}
+    if not sys.platform.startswith("win"):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda *_: stop.__setitem__("flag", True))
+    tick = QTimer(app)                  # lets Python run its signal handlers in Qt's event loop
+    tick.timeout.connect(lambda: win.terminate_app() if stop["flag"] else None)
+    tick.start(200)
+    code = app.exec()
+    listener.close()
+    return code
+
+
+def main() -> None:
+    raise SystemExit(run_manager())
 
 
 if __name__ == "__main__":

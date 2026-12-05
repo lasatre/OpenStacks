@@ -33,14 +33,17 @@ brackets). Move an item to NOTES when it lands.
   doubled keys over X11 injection [10ak.6]; Stop app and the hostile-folder export on Android 11
   [10ak.2, 10ak.3]. (The VNC display after Rotate [10ak.4] is fixed and verified on the laptop,
   10al: gfxstream's async readback never delivered the last frame of a burst.)
-- **Host CPU: first boot panic** - the very first boot of a new Tiramisu64 5.22.296 instance with
-  `cpu_model=host` (Fedora 45, KVM) panicked ("Cannot mount system directory") and was fine on every
-  later boot. Not reproducible, not chased. Looked at: a re-patch replaces `initramfs.bin` by an atomic
-  rename and runs before QEMU starts, under a lock (10ak.1), so a half-written ramdisk is not how; a
-  second instance of the same image starting during a re-patch gets "another re-patch is running" and
-  boots the old ramdisk (soft fail), also not a panic. Unexplored: first-boot disk creation (Root/Data
-  vhd) racing the guest's mount, and `-cpu host` on that KVM host. If it returns, keep `serial.log`
-  and the QEMU argv of the failed boot.
+- **First-boot panic "Cannot mount system directory" / A13 boot hang after an unclean kill** [10am.4] -
+  the panic string is stage 1's loop mount of the system image inside Root.vhd; a race on `/dev/loop*`
+  (timing, `-cpu host`) is the likeliest candidate, not reproducible. The A13 hang after a kill: the data
+  disk recovers its journal fine and the serial log matches a healthy boot to 3.2 s, then goes silent
+  (userland); no qemu.log of that boot. If either returns, keep `serial.log`, `qemu.log`, the argv and
+  `adb logcat -b all` / `dmesg`; try retrying the loop mount a few times in the patched stage 1.
+- **Laptop re-test list for 10am** - second `--launch` hands over to the running app (no second manager);
+  SIGTERM (`kill <pid>`) ends the app cleanly with instances left running; no stale
+  `/dev/shm/openstacks-cam-*` after killing a QEMU and starting the app; VNC display shutdown without a
+  traceback; the X11 timestamp cast builds (`gr_display_x11.c.inc`); dragging the window during the
+  position correction is left alone.
 - **Nougat launcher** - Lawnchair 1.2 is portrait-only at 1600x900/240dpi. A
   landscape-capable launcher for Android 7 would look better [10r].
 

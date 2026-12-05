@@ -33,7 +33,8 @@ def refresh_if_due(image: str, g, progress: Optional[Callable[[str], None]] = No
         if due and progress:
             progress("Checking BlueStacks' app-compatibility data...")
         build = images.manifest_build(image, Path(g.resolved_assets_dir(image)).parent)
-        msgs = [hpp.refresh_rules(), hpp.refresh_lib(image, client_build=build)]
+        msgs = [hpp.refresh_rules(), hpp.refresh_lib(image, client_build=build,
+                                                      accept=images.FOLLOW_LIB_UPDATES)]
         if due and progress:
             progress("; ".join(m for m in msgs if "checked within" not in m)[:200])
     except Exception:       # noqa: BLE001

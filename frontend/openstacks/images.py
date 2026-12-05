@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -327,6 +328,19 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
         if d.is_dir():
             scripts += sorted(p for p in d.glob("*.py") if not p.name.startswith("_"))
     os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)     # patch download cache
+    saved_env = {k: v for k, v in os.environ.items() if k.startswith("OST_HPP_")}
+    try:
+        return _run_patches(staging, image, scripts, progress, refresh, client_build,
+                            accept_new_lib, done)
+    finally:
+        # the switches above are for the patch run only: put the caller's own back
+        for k in [k for k in os.environ if k.startswith("OST_HPP_")]:
+            if k not in saved_env:
+                del os.environ[k]
+        os.environ.update(saved_env)
+
+
+def _run_patches(staging, image, scripts, progress, refresh, client_build, accept_new_lib, done):
     # the app-hotfix patch's network use (patches/_hpp.py): refresh = --repatch asked for the
     # current rules and lib; the setting online_refresh = off turns it all off
     os.environ["OST_HPP_REFRESH"] = "1" if refresh and ONLINE_REFRESH else "0"
@@ -338,9 +352,6 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
             os.environ.pop(key, None)
     if not ONLINE_REFRESH:
         os.environ["OST_HPP_OFFLINE"] = "1"
-        os.environ["OST_HPP_OFFLINE_SET_BY"] = "images"
-    elif os.environ.get("OST_HPP_OFFLINE_SET_BY") == "images":
-        os.environ.pop("OST_HPP_OFFLINE", None)
     for i, script in enumerate(scripts):
         if progress:
             progress(f"patch {script.name}", i, len(scripts))
@@ -362,7 +373,7 @@ def manifest_build(image: str, out_root: Path = ASSETS_ROOT) -> str:
 
 
 def patch_fingerprint(image: str, client_build: Optional[str] = None,
-                      out_root: Path = ASSETS_ROOT) -> str:
+                      out_root: Path = ASSETS_ROOT, accept: Optional[bool] = None) -> str:
     """Hash of everything the patches of `image` are made of (scripts, helpers, assets), so
     an installed image can tell that a newer OpenStacks patches it differently."""
     h = hashlib.sha256()
@@ -377,7 +388,7 @@ def patch_fingerprint(image: str, client_build: Optional[str] = None,
         h.update(p.read_bytes())
     if client_build is None:
         client_build = manifest_build(image, out_root)
-    h.update(_hpp_state(image, client_build).encode())   # shipped rules / lib: a change re-patches
+    h.update(_hpp_state(image, client_build, FOLLOW_LIB_UPDATES if accept is None else accept).encode())   # shipped rules / lib: a change re-patches
     return h.hexdigest()
 
 
@@ -389,9 +400,9 @@ def _hpp_module():
     return _hpp
 
 
-def _hpp_state(image: str, client_build: str = "") -> str:
+def _hpp_state(image: str, client_build: str = "", accept: bool = False) -> str:
     try:
-        return _hpp_module().state_token(image, client_build)
+        return _hpp_module().state_token(image, client_build, accept)
     except Exception:       # noqa: BLE001 - a fingerprint must never break a start
         return ""
 
@@ -621,31 +632,48 @@ def cut_boot_files(d: Path) -> None:
 
 class _RepatchLock:
     """One re-patch per image at a time (two instances of an image starting together, or the
-    CLI next to the app): an O_EXCL lock file in the asset dir; a lock older than 15 minutes is
-    stale (a crashed run) and taken over."""
+    CLI next to the app): an O_EXCL lock file in the asset dir holding a random token; a lock
+    older than 15 minutes is stale (a crashed run) and taken over by renaming it to a unique
+    name (only one taker wins the rename). Release only removes a lock that still has our token."""
+
+    STALE = 900
 
     def __init__(self, out: Path):
         self.path = out / ".repatch.lock"
+        self.token = f"{os.getpid()}:{uuid.uuid4().hex}"
+
+    def _create(self) -> bool:
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        try:
+            os.write(fd, self.token.encode())
+        finally:
+            os.close(fd)
+        return True
 
     def __enter__(self):
-        for _ in range(2):
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
+        for _ in range(3):
+            if self._create():
                 return self
-            except FileExistsError:
-                try:
-                    if time.time() - self.path.stat().st_mtime > 900:
-                        self.path.unlink()
-                        continue
-                except OSError:
-                    pass
-                raise RuntimeError(f"{self.path.parent.name}: another re-patch is running")
+            try:
+                if time.time() - self.path.stat().st_mtime > self.STALE:
+                    grave = self.path.with_name(f".repatch.lock.stale-{uuid.uuid4().hex}")
+                    os.rename(self.path, grave)         # one taker wins; the others get ENOENT
+                    grave.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                continue
+            raise RuntimeError(f"{self.path.parent.name}: another re-patch is running")
         raise RuntimeError(f"{self.path.parent.name}: cannot take the re-patch lock")
 
     def __exit__(self, *exc):
-        self.path.unlink(missing_ok=True)
+        try:
+            if self.path.read_text() == self.token:
+                self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def repatch(image: str, out_root: Path = ASSETS_ROOT,
@@ -681,7 +709,8 @@ def repatch(image: str, out_root: Path = ASSETS_ROOT,
         man_path = out / "manifest.json"
         man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
         man.setdefault("source", {})["patches"] = patches
-        man["source"]["patch_fingerprint"] = patch_fingerprint(image, build, out_root)
+        man["source"]["patch_fingerprint"] = patch_fingerprint(image, build, out_root,
+                                                              accept=FOLLOW_LIB_UPDATES or accept_new_lib)
         man["patched"] = time.strftime("%Y-%m-%d %H:%M:%S")
         man.setdefault("files", {})["initramfs.bin"] = _sha256(out / "initramfs.bin")
         man_path.write_text(json.dumps(man, indent=2), encoding="utf-8")

@@ -2704,8 +2704,9 @@ def check_hotfix_refresh() -> None:
             os.environ["OST_DEPS_DIR"] = d
 
             # -- libs
-            def elf(cls=2, machine=62, pad=64):
-                return b"\x7fELF" + bytes([cls, 1, 1]) + b"\0" * 11 + machine.to_bytes(2, "little") + b"\0" * pad
+            def elf(cls=2, machine=62, pad=64, data=1, etype=3):
+                return (b"\x7fELF" + bytes([cls, data, 1]) + b"\0" * 9 + etype.to_bytes(2, "little")
+                        + machine.to_bytes(2, "little") + b"\0" * pad)
 
             def zipof(files):
                 buf = io.BytesIO()
@@ -2724,6 +2725,8 @@ def check_hotfix_refresh() -> None:
                     ("i386 ELF in a 64-bit image", "Pie64", [("libhpp64.so", elf(1, 3))]),
                     ("x86-64 ELF in Nougat32", "Nougat32", [("libhpp32.so", elf(2, 62))]),
                     ("ARM ELF", "Pie64", [("libhpp64.so", elf(2, 183))]),
+                    ("big-endian ELF", "Pie64", [("libhpp64.so", elf(data=2))]),
+                    ("ET_EXEC, not a shared object", "Pie64", [("libhpp64.so", elf(etype=2))]),
                     ("not an ELF", "Pie64", [("libhpp64.so", b"MZ" + b"\0" * 100)]),
                     ("over 16 MB", "Pie64", [("libhpp64.so", good + b"\0" * (17 << 20))])):
                 try:
@@ -2752,10 +2755,31 @@ def check_hotfix_refresh() -> None:
             ok("NOT shipped" in msg and "known list" in msg and hpp.lib_cached("Pie64") is None,
                "unlisted lib kept out: " + msg)
             os.environ["OST_HPP_FOLLOW"] = "1"
+            os.environ["OST_HPP_ACCEPT"] = "1"
             msg = hpp.refresh_lib("Pie64", force=True)
-            ok("updated to v9.9.9" in msg and "NOT on the known list" in msg and hpp.lib_cached("Pie64"),
-               "follow_lib_updates takes an unlisted lib: " + msg)
+            ok("NOT shipped" in msg, "the environment alone no longer accepts a lib: " + msg)
             os.environ.pop("OST_HPP_FOLLOW")
+            os.environ.pop("OST_HPP_ACCEPT")
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True)
+            ok("updated to v9.9.9" in msg and "NOT on the known list" in msg and hpp.lib_cached("Pie64"),
+               "accept (follow_lib_updates) takes an unlisted lib: " + msg)
+            # M1: shipping needs the hash to match, and listed-or-accepted-now
+            ok(hpp.shippable_lib("Pie64", "", True) is not None and hpp.shippable_lib("Pie64", "", False) is None,
+               "accepted lib ships only while accepting")
+            tok_on, tok_off = hpp.state_token("Pie64", "", True), hpp.state_token("Pie64", "", False)
+            ok(tok_on != tok_off and tok_on.endswith(sha[:16]), "state token follows the accept state (re-patch)")
+            so = hpp.lib_dir("Pie64") / "lib.so"
+            so.write_bytes(good + b"x")
+            ok(hpp.shippable_lib("Pie64", "", True) is None and not hpp.lib_cached("Pie64")[2]["verified"],
+               "tampered lib.so is not shipped")
+            so.write_bytes(good)
+            vt = hpp.lib_dir("Pie64") / "version.txt"
+            keep = vt.read_text()
+            vt.write_text("\n".join(keep.splitlines()[:5]) + "\n")     # a cache from before the pin: no marker
+            ok(hpp.shippable_lib("Pie64", "", True) is None, "cached lib without accepted marker: not shipped")
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True)
+            ok("updated" in msg and hpp.shippable_lib("Pie64", "", True) is not None,
+               "refresh re-fetches an unmarked cached lib: " + msg)
             import shutil
             shutil.rmtree(hpp.lib_dir("Pie64"))
             ok("updated" in hpp.refresh_lib("Pie64", force=True, accept=True), "accept=True takes it too")
@@ -2810,6 +2834,7 @@ def check_hotfix_refresh() -> None:
                 e1 = json.loads((stg / "env.json").read_text())
                 ok(e1["OST_HPP_OFFLINE"] == "1" and e1["OST_HPP_REFRESH"] == "0" and e1["OST_HPP_FOLLOW"] is None
                    and e1["OST_HPP_CLIENT_BUILD"] == "5.22.296.1002", f"setting off reaches the patch: {e1}")
+                ok(not any(k.startswith("OST_HPP_") for k in os.environ), "apply_patches restores the environment")
                 images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = True, True
                 images.apply_patches(stg, "Pie64", refresh=True, accept_new_lib=True)
                 e2 = json.loads((stg / "env.json").read_text())
@@ -2826,6 +2851,16 @@ def check_hotfix_refresh() -> None:
                 except RuntimeError:
                     pass
             ok(not (Path(d) / ".repatch.lock").exists(), "lock released")
+            lp = Path(d) / ".repatch.lock"
+            lk2 = images._RepatchLock(Path(d))
+            with lk2:
+                lp.write_text("someone else's token")       # taken over meanwhile: ours must not delete it
+            ok(lp.exists(), "release leaves a lock that is not ours")
+            old = _time.time() - 3600
+            os.utime(lp, (old, old))
+            with images._RepatchLock(Path(d)):
+                pass
+            ok(not lp.exists() and not list(Path(d).glob(".repatch.lock.stale-*")), "stale lock taken over")
             kd = Path(d) / "kern"
             kd.mkdir()
             (kd / "kernel.bin").write_bytes(b"\0" * 0x9000)

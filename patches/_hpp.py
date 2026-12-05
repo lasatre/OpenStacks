@@ -41,6 +41,9 @@ import io
 import json
 import os
 import re
+import socket
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -84,9 +87,17 @@ def offline() -> bool:
 def _atomic_write(path: Path, data: bytes) -> None:
     """Write next to the target, then rename over it: a crash never leaves half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
 
 
 # -- network: https on *.bluestacks.com on every hop, one deadline for the whole refresh -----
@@ -102,6 +113,36 @@ class Deadline:
 
     def timeout(self, cap: float = 15.0) -> float:
         return max(0.5, min(cap, self.left()))
+
+
+def _resolve(url: str, dl: Deadline) -> None:
+    """DNS lookup of the url's host within the deadline (getaddrinfo has no timeout of its own:
+    run it in a helper thread and give up waiting). The answer lands in the OS cache for the
+    real connection."""
+    u = urllib.parse.urlsplit(url)
+    res: list = []
+
+    def work():
+        try:
+            socket.getaddrinfo(u.hostname, u.port or 443, type=socket.SOCK_STREAM)
+            res.append(True)
+        except OSError as e:
+            res.append(e)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(dl.timeout())
+    if not res:
+        raise IOError(f"name lookup for {u.hostname} did not finish within the deadline")
+    if res[0] is not True:
+        raise res[0]
+
+
+def _arm(resp, dl: Deadline) -> None:
+    """Make the next socket read wait at most what is left of the deadline."""
+    try:
+        resp.fp.raw._sock.settimeout(dl.timeout())
+    except AttributeError:
+        pass
 
 
 def host_ok(url: str, suffixes=ALLOWED_SUFFIXES) -> bool:
@@ -137,10 +178,12 @@ def _get(url: str, dl: Deadline, follow: bool = True, limit: int = MAX_DB):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
     opener = urllib.request.build_opener(SafeRedirect() if follow else _NoRedirect())
     try:
+        _resolve(url, dl)
         with opener.open(req, timeout=dl.timeout()) as r:
             buf = bytearray()
             while True:
-                chunk = r.read(65536)
+                _arm(r, dl)
+                chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
                 if not chunk:
                     break
                 buf += chunk
@@ -328,7 +371,7 @@ def fallback_allowed(client_build: str = "") -> bool:
     installed from a client build >= 5.22.296 (its manifest's client_build), or on request."""
     if os.environ.get("OST_HPP_FALLBACK") == "1":
         return True
-    b = _build_tuple(client_build or os.environ.get("OST_HPP_CLIENT_BUILD", ""))
+    b = _build_tuple(client_build)
     return bool(b) and b[:3] >= FALLBACK_MIN_BUILD
 
 
@@ -341,13 +384,36 @@ def lib_cached(image: str, client_build: str | None = None) -> tuple[str, bytes,
     if not so.exists():
         return None
     lines = info.read_text().splitlines() if info.exists() else []
+    try:
+        data = so.read_bytes()
+    except OSError:
+        return None
     meta = {"so_version": lines[0] if lines else "", "sha256": lines[1] if len(lines) > 1 else "",
-            "player_version": lines[4] if len(lines) > 4 else ""}
+            "player_version": lines[4] if len(lines) > 4 else "",
+            "accepted": len(lines) > 5 and lines[5] == "accepted"}
+    # the bytes on disk must be the ones version.txt names (a torn write, a hand edit, an old
+    # cache from before the pin): everything that ships goes through this check
+    meta["verified"] = hashlib.sha256(data).hexdigest() == meta["sha256"]
     if client_build is not None and meta["player_version"] in FALLBACK_PLAYER_VERSIONS \
             and not fallback_allowed(client_build):
         return None
     name = lines[3] if len(lines) > 3 and lines[3] else "libhpp64.so"
-    return name, so.read_bytes(), meta
+    return name, data, meta
+
+
+def shippable_lib(image: str, client_build: str = "", accept: bool = False):
+    """(file name, bytes, info) of the cached lib when it may go into a ramdisk, else None:
+    its bytes hash to what version.txt says AND the hash is on the committed known list, or
+    it was accepted when fetched and accepting is on now (follow / --accept-new-hpp-lib)."""
+    have = lib_cached(image, client_build)
+    if not have:
+        return None
+    meta = have[2]
+    if not meta["verified"]:
+        return None
+    if is_known(image, meta["so_version"], meta["sha256"]) or (accept and meta["accepted"]):
+        return have
+    return None
 
 
 def lib_query(image: str, player_version: str, dl: Deadline | None = None) -> tuple[str, str]:
@@ -383,9 +449,12 @@ def validate_lib_zip(image: str, body: bytes) -> tuple[str, bytes]:
             data = f.read(MAX_LIB + 1)
     if len(data) > MAX_LIB or len(data) < 64:
         raise ValueError("lib size out of range")
-    cls, machine = data[4], int.from_bytes(data[18:20], "little")
-    if data[:4] != b"\x7fELF" or (cls, machine) != ((1, 3) if want32 else (2, 62)):
-        raise ValueError(f"not a {'32-bit x86' if want32 else 'x86-64'} ELF (class {cls}, machine {machine})")
+    cls, order, etype = data[4], data[5], int.from_bytes(data[16:18], "little")
+    machine = int.from_bytes(data[18:20], "little")
+    if data[:4] != b"\x7fELF" or (cls, machine) != ((1, 3) if want32 else (2, 62)) \
+            or order != 1 or etype != 3:
+        raise ValueError(f"not a {'32-bit x86' if want32 else 'x86-64'} little-endian shared object "
+                         f"(class {cls}, data {order}, type {etype}, machine {machine})")
     return info.filename.rsplit("/", 1)[-1], data
 
 
@@ -393,13 +462,13 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
                 client_build: str = "", accept: bool = False) -> str:
     """Make the cache hold the newest lib BlueStacks serves for `image` - when it is on the
     known list (hpp_known_libs.json); an unlisted one is only taken with accept=True /
-    OST_HPP_ACCEPT=1 / OST_HPP_FOLLOW=1. Never raises."""
+    the explicit accept argument (the caller decides: --accept-new-hpp-lib, the follow setting;
+    the environment is not read for it). Never raises."""
     key = f"lib:{image}"
     if offline():
         return f"{image}: online refresh is off"
     if not force and not due(key):
         return f"{image}: lib checked within the last day"
-    accept = accept or os.environ.get("OST_HPP_ACCEPT") == "1" or os.environ.get("OST_HPP_FOLLOW") == "1"
     pin = os.environ.get("OST_HPP_PIN", "")
     try:
         dl = Deadline(seconds)
@@ -417,7 +486,7 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
             return f"{image}: BlueStacks serves no hotfix lib for it" + \
                    (" (Tiramisu64 images from before client build 5.22.296 get none)"
                     if image == "Tiramisu64" and len(asks) == 1 else "")
-        cached = lib_cached(image, client_build)
+        cached = shippable_lib(image, client_build, accept)
         if cached and cached[2]["so_version"] == ver and not pin:
             _mark(key, True, so_version=ver)
             return f"{image}: lib {ver} is current"
@@ -437,7 +506,7 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
         d = lib_dir(image)
         _atomic_write(d / f"{ver}.zip", body)
         _atomic_write(d / "lib.so", data)
-        _atomic_write(d / "version.txt", f"{ver}\n{got}\n{ver}.zip\n{name}\n{used}\n".encode())
+        _atomic_write(d / "version.txt", f"{ver}\n{got}\n{ver}.zip\n{name}\n{used}\n{'' if listed else 'accepted'}\n".encode())
         _mark(key, True, so_version=ver, unlisted="")
         return f"{image}: lib updated to {ver} (asked as client {used}" + \
                ("" if listed else f"; NOT on the known list, accepted on request, sha256 {got}") + ")"
@@ -448,9 +517,9 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
             (f"using cached {have[2]['so_version']}" if have else "no cached lib")
 
 
-def state_token(image: str, client_build: str = "") -> str:
+def state_token(image: str, client_build: str = "", accept: bool = False) -> str:
     """Identity of the data a patched ramdisk is made from (a hash of the rules that would be
-    shipped + the lib's sha): part of the image's patch fingerprint, so a refresh that changes
+    shipped + the lib's sha, only when that lib may ship under `accept`): part of the image's patch fingerprint, so a refresh that changes
     either re-patches installed images and one that changes nothing does not."""
-    lib = lib_cached(image, client_build)
+    lib = shippable_lib(image, client_build, accept)
     return f"rules={rules_hash()[:16]};lib={(lib[2]['sha256'] if lib else '')[:16]}"

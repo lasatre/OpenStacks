@@ -3107,6 +3107,35 @@ Linux with ASan 139).
   the cpio and falls back to the kernel-version rule when there is none; the `PLAYER_VERSION` comment no longer claims it
   is the reported bst.version (10aj.5 made that per instance).
 
+## 10ak. Backlog batch F (review of 10aj.6, laptop test: Linux/KVM, Fedora 45 KDE Wayland)
+
+Evidence under `work/evidence/laptop-fixes/` (local, gitignored); the laptop's own under `work/evidence/laptop-test/`.
+
+### 10ak.1 Hotfix lib: the pin is checked where it ships
+
+Review of d69448b found the hash pin was only enforced when a lib was downloaded: a cached `lib.so` shipped unchecked
+(libs cached before the pinning commit, or accepted while "follow" was on and kept after it was turned off), the OST_HPP_*
+environment leaked between runs, and the follow setting did not reach the daily refresh.
+
+- `_hpp.shippable_lib(image, build, accept)` is the only way a lib reaches a ramdisk: `lib.so` is hashed and must equal the
+  sha in `version.txt` (`lib_cached` reports `verified`), AND the sha is on the known list OR `version.txt` carries the
+  `accepted` marker (6th line, written when an unlisted lib was taken) while accepting is on now (`--accept-new-hpp-lib` /
+  follow setting). A cache from before the pin has no marker, so it ships only if listed; `refresh_lib` re-fetches instead
+  of calling it "current".
+- `state_token(image, build, accept)` uses that same test, so turning follow off (or on) changes the patch fingerprint and
+  the ramdisk is re-patched. `images.patch_fingerprint` passes `FOLLOW_LIB_UPDATES` (repatch: also `--accept-new-hpp-lib`).
+- `refresh_lib` no longer reads `OST_HPP_FOLLOW/ACCEPT`; `hotfix.refresh_if_due` passes `accept=images.FOLLOW_LIB_UPDATES` and
+  the build. The patch script (a child of `apply_patches`) still reads the env it was given. `fallback_allowed` no longer
+  falls back to `OST_HPP_CLIENT_BUILD`. `apply_patches` restores every `OST_HPP_*` variable in a `finally`.
+- Network: `_get` re-arms the socket timeout to the time left before each read (`read1`, so one slow-drip read cannot
+  outlive the 20 s deadline) and resolves the host in a helper thread that is abandoned at the deadline (DNS; redirect
+  hops resolve inside urllib and are bounded by the per-read timeout only).
+- `_atomic_write` uses `mkstemp` in the target dir (two writers no longer share `x.tmp`). ELF check also requires
+  little-endian (`EI_DATA`) and `ET_DYN`.
+- Re-patch lock: the lock file holds `pid:random`; release only unlinks a file that still has our token; a stale (>15 min)
+  lock is taken over by renaming it to a unique name (one winner), not unlink+create.
+- Selftest: tampered/unmarked/accepted-then-off libs, env-only accept refused, ELF data/type, lock token and takeover.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

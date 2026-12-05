@@ -27,7 +27,7 @@ target_compile_definitions(ost_renderer PRIVATE
 target_include_directories(ost_renderer PRIVATE
     "${GFXSTREAM_SRC}/host/gl/glestranslator/common/include"
     "${GFXSTREAM_SRC}/host" "${GFXSTREAM_SRC}/host/include" "${GFXSTREAM_SRC}/host/common/include"
-    "${GFXSTREAM_SRC}/common/utils/include" "${GFXSTREAM_SRC}/include")
+    "${GFXSTREAM_SRC}/common/utils/include")
 if(WIN32)
     target_compile_definitions(ost_renderer PRIVATE
         UNICODE _UNICODE NOMINMAX VK_USE_PLATFORM_WIN32_KHR)

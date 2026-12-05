@@ -3256,9 +3256,14 @@ posts more frames there, the last posts repeat the picture); the same pipeline i
 The `glTexImage2D: got err pre 0x502` lines are an old GL error from an earlier guest call (9 at boot on
 Windows too), they are not tied to the rotation and were left alone.
 
+**Likely upstream cause** (not chased): `ReadbackWorkerGl::doNextReadback` starts `glReadPixels` into a PBO
+on the colour buffer's helper context and `getPixels` maps/copies that PBO from another thread and context
+with no fence between the two (`flushPipeline` copies the same PBO), so the data it hands out can be older
+than the post that triggered it. A fence (or a sync read) in gfxstream would fix it at the source.
+
 **Fix** (`renderer/ost_renderer.cpp`, the puller thread): after a pull, if no post arrives for 40 ms the
 puller reads the last posted colour buffer once, synchronously (`FrameBuffer::readColorBuffer`, RGBA, top
-row first) and delivers that as the frame. One read per burst of posts (a flag set by a real post and
+row first) and delivers that as the frame. The wait is 40 ms, or 2.5 times the gap between the last two frames (at most 0.5 s) when the guest draws slower than 25 fps, so a steady slow scene is not settled between its frames (60 swipes at ~8 Hz on Windows: 38 pulls, 2 settles). The read first checks that the last posted buffer still exists and has the frame's size (the handle holds no reference), holds a reference across the read, and skips delivery when the read left the buffer untouched (sentinel) or the buffer was replaced meanwhile. One read per burst of posts (a flag set by a real post and
 cleared by the settle read), nothing polls, a still screen costs nothing. Only active with the readback
 (VNC display, screenshots); the native display never uses it. `renderer/CMakeLists.txt` adds the gfxstream
 host include directories for `frame_buffer.h`.

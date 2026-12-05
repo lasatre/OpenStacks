@@ -122,22 +122,40 @@ void settleRead(int w, int h) {
     if (!fb || w <= 0 || h <= 0) return;
     gfxstream::host::HandleType cb = fb->getLastPostedColorBuffer();
     if (!cb) return;
+    // The handle holds no reference: the guest may have freed or reallocated the buffer since
+    // its post, and readColorBuffer() returns nothing and fills nothing then. Keep a reference
+    // for the read and only read a buffer that is the size of the frame.
+    auto ref = fb->findColorBuffer(cb);
+    if (!ref || (int)ref->getWidth() != w || (int)ref->getHeight() != h) return;
     static std::vector<uint8_t> buf;
-    buf.resize((size_t)w * h * 4);
+    buf.assign((size_t)w * h * 4, 0xA5);          // sentinel: an untouched buffer = a failed read
     fb->readColorBuffer(cb, 0, 0, w, h, gfxstream::host::GfxstreamFormat::R8G8B8A8_UNORM,
                         buf.data(), buf.size());
+    const size_t n = buf.size();
+    auto untouched = [&](size_t off) {
+        for (size_t i = 0; i < 256; i++) if (buf[off + i] != 0xA5) return false;
+        return true;
+    };
+    if (untouched(0) && untouched(n / 2) && untouched(n - 256)) return;   // read failed
+    if (fb->findColorBuffer(cb) != ref) return;                           // replaced meanwhile
     deliverFrame(w, h, buf.data(), false);   // top row first, like the async pull
 }
 
 void pullerMain() {
     std::vector<uint8_t> buf;
+    auto lastPull = std::chrono::steady_clock::now() - std::chrono::hours(1);
+    long long gapMs = 0;                  // time between the last two pulls (0: a new burst)
     for (;;) {
         int w, h;
         {
             std::unique_lock<std::mutex> lk(gp.mu);
             if (!gp.pending && !gp.quit && gp.unsettled) {
-                // quiet for 40 ms (a frame every 16 ms while the guest animates)
-                gp.cv.wait_for(lk, std::chrono::milliseconds(40),
+                // Quiet for 40 ms, or 2.5 times the gap between the last two frames when the
+                // guest draws slower than 25 fps (a steady 20 fps scene is not "quiet" between
+                // its frames: no synchronous read per frame, which would hold FrameBuffer's
+                // lock and the helper context against the guest's render threads). At most 0.5 s.
+                long long delay = std::min(500LL, std::max(40LL, gapMs * 5 / 2));
+                gp.cv.wait_for(lk, std::chrono::milliseconds(delay),
                                [] { return gp.pending || gp.quit; });
                 if (!gp.pending && !gp.quit) {
                     gp.unsettled = false;
@@ -155,6 +173,10 @@ void pullerMain() {
             w = gp.width;
             h = gp.height;
         }
+        auto now = std::chrono::steady_clock::now();
+        long long gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPull).count();
+        gapMs = gap < 1000 ? gap : 0;
+        lastPull = now;
         buf.resize((size_t)w * h * 4);
         gp.read(buf.data(), (uint32_t)buf.size(), 0);
         deliverFrame(w, h, buf.data(), false);   // getPixels rows are top-down already

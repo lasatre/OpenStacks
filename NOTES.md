@@ -2995,6 +2995,24 @@ Linux with ASan 139).
   (`item2_live_newer_than_snapshot.txt`); `--repatch Tiramisu64` in the test home fetched v2.0.229; starting
   the source Pie64 re-patched it automatically after the patch files changed (`image patches updated`).
 
+### 10aj.3 Update notice
+
+- `openstacks/updatecheck.py`: asks `https://api.github.com/repos/lasatre/OpenStacks/releases/latest` (public, no
+  token; drafts and pre-releases are not returned/ignored) at most once a day and shows the manager's
+  notice bar ("OpenStacks vX is available - release page", link to the release's `html_url`, Dismiss
+  remembers that tag) when its tag is numerically newer than `__version__`. Tags that are not plain dotted numbers
+  (`v0.5.0-rc1`) are never offered; the link must be under `https://github.com/lasatre/OpenStacks/`.
+  Never downloads or installs anything.
+- Request: one GET, `User-Agent: OpenStacks-update-check/<version>`, `Accept: application/vnd.github+json`;
+  no ids. 6 s timeout, on a daemon thread 2.5 s after the manager opens. State: `update_check.json` next to
+  `instances.conf` (last ok / last try / last answer / dismissed tag; gitignored). One request per day, one per
+  hour after a failure; offline, 403/429 rate limit, 404, bad JSON are all silent.
+- Setting: global `update_check` (Settings > Online checks, default on); off = no request at all, no state file.
+- Verified: selftest `update check (fake GitHub answer)` (version compare, once a day, silent failures, retry hour,
+  dismiss, setting off, draft/prerelease/foreign link/403/garbage); an offscreen manager showed the bar for a fake
+  release and hid it on Dismiss (`item3_manager_notice.txt`); live call returned v0.4.1 = ours, so no notice
+  (`item3_live_check.txt`). Not checked: the notice bar's look on a real desktop.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

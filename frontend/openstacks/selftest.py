@@ -2429,6 +2429,100 @@ def check_gamepad_rumble() -> None:
         g.close()
 
 
+def check_update_check() -> None:
+    """Update notice (updatecheck.py, NOTES 10aj.3) against a fake GitHub answer: version
+    compare, once a day, silent failure + retry hour, dismiss, setting off, bad answers."""
+    import io
+    import tempfile
+    import urllib.error
+    import urllib.request
+    from . import updatecheck as uc
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        ok(uc.is_newer("v0.5.0", "0.4.1") and uc.is_newer("1.0", "0.9.9") and
+           not uc.is_newer("v0.4.1", "0.4.1") and not uc.is_newer("v0.4.0", "0.4.1") and
+           not uc.is_newer("v0.5.0-rc1", "0.4.1") and not uc.is_newer("", "0.4.1") and
+           uc.is_newer("0.4.1.1", "0.4.1"), "version compare")
+        rel = {"tag": "v0.5.0", "url": "https://github.com/lasatre/OpenStacks/releases/tag/v0.5.0",
+               "name": "0.5"}
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return rel
+        with tempfile.TemporaryDirectory() as d:
+            sp = Path(d) / "u.json"
+            g = GlobalSettings()
+            ok(g.update_check is True, "default on")
+            ok(uc.check(g, fetch, sp, now=1e6, current="0.4.1") == rel and len(calls) == 1,
+               "newer release announced")
+            ok(uc.check(g, fetch, sp, now=1e6 + 3600, current="0.4.1") == rel and len(calls) == 1,
+               "not asked again within a day")
+            ok(uc.check(g, fetch, sp, now=1e6 + 86400 + 1, current="0.4.1") == rel
+               and len(calls) == 2, "asked again after a day")
+            ok(uc.check(g, fetch, sp, now=1e6 + 90000, current="0.5.0") is None,
+               "same version: no notice")
+            uc.dismiss("v0.5.0", sp)
+            ok(uc.check(g, fetch, sp, now=1e6 + 90001, current="0.4.1") is None, "dismissed")
+            g.update_check = False
+            n = len(calls)
+            ok(uc.check(g, fetch, Path(d) / "off.json", now=1e9, current="0.4.1") is None
+               and len(calls) == n and not (Path(d) / "off.json").exists(),
+               "setting off: no request")
+            g.update_check = True
+            fails = []
+
+            def bad_fetch():
+                fails.append(1)
+                return None
+            sp2 = Path(d) / "f.json"
+            ok(uc.check(g, bad_fetch, sp2, now=2e6, current="0.4.1") is None and len(fails) == 1,
+               "failure is silent")
+            uc.check(g, bad_fetch, sp2, now=2e6 + 600, current="0.4.1")
+            ok(len(fails) == 1, "no retry within the hour")
+            uc.check(g, bad_fetch, sp2, now=2e6 + 3601, current="0.4.1")
+            ok(len(fails) == 2, "retry after an hour")
+
+            class R(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            orig = urllib.request.urlopen
+
+            def body(**kw):
+                base = {"tag_name": "v9.0.0", "name": "n",
+                        "html_url": "https://github.com/lasatre/OpenStacks/releases/tag/v9.0.0"}
+                base.update(kw)
+                return R(json.dumps(base).encode())
+            try:
+                urllib.request.urlopen = lambda req, timeout=0: body()
+                ok((uc.fetch_latest() or {}).get("tag") == "v9.0.0", "fake response parsed")
+                urllib.request.urlopen = lambda req, timeout=0: body(draft=True)
+                ok(uc.fetch_latest() is None, "draft ignored")
+                urllib.request.urlopen = lambda req, timeout=0: body(prerelease=True)
+                ok(uc.fetch_latest() is None, "prerelease ignored")
+                urllib.request.urlopen = lambda req, timeout=0: body(html_url="https://evil.example/x")
+                ok(uc.fetch_latest() is None, "foreign link refused")
+
+                def boom(req, timeout=0):
+                    raise urllib.error.HTTPError(req.full_url, 403, "rate limit", {}, None)
+                urllib.request.urlopen = boom
+                ok(uc.fetch_latest() is None, "rate limit silent")
+                urllib.request.urlopen = lambda req, timeout=0: R(b"not json")
+                ok(uc.fetch_latest() is None, "garbage silent")
+            finally:
+                urllib.request.urlopen = orig
+    except Exception as e:      # noqa: BLE001
+        bad.append(f"exception {e!r}")
+    _record(FAIL if bad else PASS, "update check (fake GitHub answer)", "; ".join(bad))
+
+
 def check_hotfix_refresh() -> None:
     """Hotfix rule/lib refresh (patches/_hpp.py, NOTES 10aj.2) on fake server answers: the
     config db is reduced to hotfix rules, used only when newer than the snapshot, a bad file is
@@ -3105,6 +3199,7 @@ def main() -> int:
     check_gamepad_virtual_sdl()
     check_gamepad_rumble()
     check_qemucopy()
+    check_update_check()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

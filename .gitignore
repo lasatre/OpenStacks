@@ -33,3 +33,4 @@ packaging/version_info.txt
 
 .venv-build/
 .venv-linux/
+frontend/update_check.json

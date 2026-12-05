@@ -82,6 +82,13 @@ class SettingsDialog(QDialog):
             "id (only the BlueStacks build and image name). Off: the list shipped with "
             "OpenStacks and what was fetched before is used.")
         form.addRow(self.ck_refresh)
+        self.ck_update = QCheckBox("Check for a new OpenStacks release", box)
+        self.ck_update.setChecked(g.update_check)
+        self.ck_update.setToolTip(
+            "About once a day, ask GitHub's public API for the latest release of OpenStacks "
+            "and show a notice with a link when there is a newer one. Nothing is downloaded "
+            "or installed.")
+        form.addRow(self.ck_update)
         outer.addWidget(box)
 
         # -- emulator
@@ -131,6 +138,7 @@ class SettingsDialog(QDialog):
         g.theme = self.cb_theme.currentData()
         g.controls_download = self.ck_download.isChecked()
         g.online_refresh = self.ck_refresh.isChecked()
+        g.update_check = self.ck_update.isChecked()
         g.acceleration = self.cb_accel.currentData()
         g.priority = self.cb_prio.currentData()
         g.qemu_path = self.ed_qemu.text().strip()

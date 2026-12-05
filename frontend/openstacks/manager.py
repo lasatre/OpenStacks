@@ -330,6 +330,7 @@ class InstanceEditDialog(QDialog):
 
 class ManagerWindow(QMainWindow):
     micFailed = Signal(str)             # set-microphone worker -> GUI thread
+    updateFound = Signal(object)        # update-check thread -> GUI thread (NOTES 10aj.3)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -342,6 +343,8 @@ class ManagerWindow(QMainWindow):
         central = QWidget(self)
         lay = QVBoxLayout(central)
         lay.addLayout(self._build_header(central))
+        self._update_bar = self._build_update_bar(central)
+        lay.addWidget(self._update_bar)
 
         self.list = QListWidget(central)
         self.list.setIconSize(self._icon_size())
@@ -370,9 +373,52 @@ class ManagerWindow(QMainWindow):
 
         self.refresh()
         QTimer.singleShot(400, self._preflight)
+        QTimer.singleShot(2500, self._start_update_check)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2000)      # gentle running-state refresh
+
+    # -- update notice ---------------------------------------------------------------------
+    def _build_update_bar(self, parent) -> QWidget:
+        bar = QWidget(parent)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 2, 6, 2)
+        self._update_label = QLabel(bar)
+        self._update_label.setOpenExternalLinks(True)
+        self._update_label.setTextFormat(Qt.RichText)
+        row.addWidget(self._update_label, 1)
+        close = QPushButton("Dismiss", bar)
+        close.setFlat(True)
+        close.clicked.connect(self._dismiss_update)
+        row.addWidget(close)
+        bar.setVisible(False)
+        self._update_tag = ""
+        self.updateFound.connect(self._show_update)
+        return bar
+
+    def _start_update_check(self) -> None:
+        g = self.store.global_settings
+        if not g.update_check:
+            return
+        import threading
+        from . import updatecheck
+        threading.Thread(target=lambda: self.updateFound.emit(updatecheck.check(g)),
+                         name="update-check", daemon=True).start()
+
+    def _show_update(self, rel) -> None:
+        if not rel:
+            return
+        import html
+        self._update_tag = rel["tag"]
+        self._update_label.setText(
+            f"OpenStacks {html.escape(rel['tag'])} is available - "
+            f"<a href=\"{html.escape(rel['url'])}\">release page</a>")
+        self._update_bar.setVisible(True)
+
+    def _dismiss_update(self) -> None:
+        from . import updatecheck
+        updatecheck.dismiss(self._update_tag)
+        self._update_bar.setVisible(False)
 
     # -- header / about --------------------------------------------------------------------
     def _build_header(self, parent) -> QHBoxLayout:

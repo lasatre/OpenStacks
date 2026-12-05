@@ -7,8 +7,9 @@ brackets). Move an item to NOTES when it lands.
 - **Installer and signing** - the release is a portable ZIP. An installer (Inno Setup / MSI)
   with Start menu shortcuts, per-instance shortcuts (`OpenStacks.exe --launch <name>`) and
   a signed exe would avoid SmartScreen warnings.
-- **Updates** - no update check; a newer release has to be extracted over the old one
-  (`data\` is kept).
+- **Updates** - the manager shows a notice for a newer GitHub release (daily, setting, never
+  downloads) [10aj.3]; applying an update is still by hand (extract over the old folder, `data\` is
+  kept).
 
 ## Game controls
 - **Whole-catalogue mirror of BlueStacks' controls** - per-game download is done

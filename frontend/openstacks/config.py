@@ -109,6 +109,7 @@ class GlobalSettings:
     theme: str = "system"              # system | light | dark (Settings > Appearance)
     controls_download: bool = True     # fetch BlueStacks' controls for a game with none
     online_refresh: bool = True        # refresh app-hotfix rules + lib from BlueStacks (NOTES 10aj.2)
+    update_check: bool = True          # look for a newer OpenStacks release on GitHub (10aj.3)
 
     def resolved_qemu_path(self, block: bool = True) -> str:
         """block=False: for the GUI thread, never wait for the AppImage's QEMU copy (10ai.4)."""

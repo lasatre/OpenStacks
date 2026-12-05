@@ -197,6 +197,20 @@ class InstanceEditDialog(QDialog):
             "to Compatible if anything misbehaves. Takes effect at the next start.")
         form.addRow("CPU model", self.cb_cpu)
 
+        self.cb_bstver = QComboBox()
+        self.cb_bstver.addItem("BlueStacks 5.21.550 (default)", "")
+        self.cb_bstver.addItem("BlueStacks 5.22.296 (newer game rules)", "5.22.296.1002")
+        k = self.cb_bstver.findData(i.bst_version)
+        if k < 0 and i.bst_version:
+            self.cb_bstver.addItem(i.bst_version, i.bst_version)
+            k = self.cb_bstver.count() - 1
+        self.cb_bstver.setCurrentIndex(max(0, k))
+        self.cb_bstver.setToolTip(
+            "The BlueStacks version the guest is told it runs on. BlueStacks' per-game rules "
+            "(game fixes, hotfix list) are switched on by version; 5.22 enables the newer ones, "
+            "including Vulkan settings this emulator has no support for. Takes effect at the next start.")
+        form.addRow("Reported version", self.cb_bstver)
+
         self.ck_notes = QCheckBox("Show Android notifications on the desktop")
         self.ck_notes.setChecked(bool(getattr(i, "notifications", True)))
         form.addRow("Notifications", self.ck_notes)
@@ -322,6 +336,7 @@ class InstanceEditDialog(QDialog):
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
         inst.cpu_model = self.cb_cpu.currentData()
+        inst.bst_version = self.cb_bstver.currentData() or ""
         inst.notifications = self.ck_notes.isChecked()
         inst.microphone = self.ck_mic.isChecked()
         cam = self.cb_camera.currentData()
@@ -732,7 +747,8 @@ class ManagerWindow(QMainWindow):
                               dpi=inst.dpi, resolution=inst.resolution,
                               adb_port=inst.adb_port, devices=inst.devices,
                               extra_append=inst.extra_append, image=inst.image,
-                              data_disk="", cpu_model=inst.cpu_model)
+                              data_disk="", cpu_model=inst.cpu_model,
+                              bst_version=inst.bst_version)
         except ValueError as e:
             QMessageBox.critical(self, "Create failed", str(e))
         self.refresh()

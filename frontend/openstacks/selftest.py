@@ -2701,6 +2701,44 @@ def check_cpu_model_option() -> None:
     _record(FAIL if bad else PASS, "per-instance CPU model (compatible | host)", "; ".join(bad))
 
 
+def check_reported_version_option() -> None:
+    """Per-instance `bst_version` (NOTES 10aj.5): the default leaves the props as before, the
+    option changes only bst.version."""
+    import tempfile
+    from .config import Instance
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        eng = QemuEngine(logs_dir=tempfile.mkdtemp())
+        base = Instance(name="selftest_opts")
+        ok(base.bst_version == "", "default is empty (installed/5.21.550)")
+        p0 = eng.write_props(base).read_text(encoding="utf-8")
+        p1 = eng.write_props(Instance(name="selftest_opts", bst_version="5.22.296.1002")
+                             ).read_text(encoding="utf-8")
+        l0 = [x for x in p0.splitlines() if x.startswith("bst.version=")]
+        l1 = [x for x in p1.splitlines() if x.startswith("bst.version=")]
+        ok(len(l0) == 1 and l1 == ["bst.version=5.22.296.1002"], f"version prop {l0} {l1}")
+        ok(bool(l0) and l0 != l1 and
+           [x for x in p0.splitlines() if not x.startswith("bst.version=")]
+           == [x for x in p1.splitlines() if not x.startswith("bst.version=")],
+           "only bst.version differs")
+        ok(Instance(name="x", bst_version="5.22.296.1002").validate() == []
+           and Instance(name="x", bst_version="5.22").validate()
+           and Instance(name="x", bst_version="a.b.c.d").validate(), "validation")
+        cp = Path(tempfile.mkdtemp()) / "c.conf"
+        Store(cp).create("rt", bst_version="5.22.296.1002")
+        st2 = Store(cp)
+        st2.load()
+        ok(st2.get_instance("rt").bst_version == "5.22.296.1002", "conf round trip")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-200:]}")
+    _record(FAIL if bad else PASS, "per-instance reported BlueStacks version", "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -3251,6 +3289,7 @@ def main() -> int:
     check_qemucopy()
     check_update_check()
     check_cpu_model_option()
+    check_reported_version_option()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

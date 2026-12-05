@@ -3033,6 +3033,43 @@ Linux with ASan 139).
   The compatible model's feature set is the same on every PC; `host` is per machine, so a data disk moved to another PC keeps
   working but apps may have cached their CPU feature detection (e.g. which native lib variant they picked).
 
+### 10aj.5 Reported BlueStacks version (bst.version): per-instance option, default unchanged
+
+- What the rules are (`work/evidence/backlog-d/item5_rules_gated_522.txt`; fetched config db of 2026-12-04, 5240 packages):
+  62 rules (54 packages) are gated above 5.21.550.1031 and can match a real client (8 more carry the placeholder gate 16.0.0.0,
+  never true): gates 5.21.600-5.21.730 (18 rules) and 5.22.0-5.22.265 (the rest). What they set: **Vulkan** (`vulkan` 19 rules,
+  `VkHostInfo`, `vk_device_ext_ignore`: Sky, Infinity Nikki, Pokemon TCG Pocket, YouTube/Chrome on Android 13, ...), GPU
+  identity and quirks (`Gl_renderer` Adreno/Mali, `GLHostInfo`, `GLVBOCacheDisable`, `GLPB`, `GLUBPerf`, `gl_extensions*`,
+  `AngleDisabled`), **hotfix** (10 rules: Sky, Pokemon TCG Pocket, `com.lang.lang` on tiramisu64, Standoff 2 on Nougat32,
+  Raid Legends on Nougat32, an affiliate test app), host integration (`mouseAction`, `enableNativeGamePad`, `mouseCursorStyle`,
+  `desktop_mode`), per-game setting rewrites (`gameSettingDefault`, `DefaultProfile`, `cpu_core_freq`, `vms` memory size),
+  window class (`small`/`full`), `camera*`, `hpp`/`oh`/`arch`/`XperfMode`.
+  Factory `dataFS/downloads/config.db` of the images (read from Root.vhd with 7-Zip): 5.21 Pie64 4453 packages / 59 hotfix, 10 rules
+  gated above 5.21.550 (highest gate 5.22.0.0); 5.22.296 Tiramisu64 5236 / 225, 62 rules (highest 5.22.265.1002), the same
+  content as the fetched db apart from a few packages (`item5_factory_config_db.txt`). OpenStacks' own `.config_user.db` carries
+  the hotfix subset of the fetched db (10aj.2), gates included.
+- How the guest evaluates it: `BstFilterAppsService$Rule.isValidForCurrentBuild` compares `bst.version` with `prodversion_gte`
+  component by component (a reported 5.22.296.1002 satisfies every gate up to 5.22.296.x), plus oems / countries /
+  `android_images` (lower-cased, so `tiramisu64` matches) / hypervisor. Unknown modifier keys are ignored by the service.
+- Everything else that reads `bst.version` (decompiled guest services, `hpp_work/guest/decomp`): `BstCommandProcessor` (`prod_ver`
+  in its cloud calls), `BstUtilsService` (`player_version` in the session-token call). The hotfix lib selection is not one:
+  `patches/_hpp.py` asks `get_patch_so_file` with its own constant (10aj.2, answered per image), and the image download has its
+  own build table (10aj.1). The host side (`bstprops._version()`) reads the installed BlueStacks' registry version, so a PC with
+  5.22 installed already reports that; without one the default is 5.21.550.1031. No Play/GMS code keys off it in the services
+  we decompiled (the apps that did, home/nowgg/piggy, are stripped or inert here).
+- Implemented: `Instance.bst_version` ("" = default; `5.22.296.1002` in the Edit dialog's "Reported version"), written as the
+  `bst.version` override of that instance's props file; takes effect at the next start. Verified on a 5.22.296 Tiramisu64 test
+  instance: `getprop bst.version` = 5.22.296.1002 and `service call bstfilterapps 84` (isHotFixApp) for `com.lang.lang` (only a
+  `>= 5.22.0.0` + tiramisu64 hotfix rule) flips false -> true; Brawl Stars and Standoff 2 (older, ungated rules) stay true, an
+  unlisted package stays false (`item5_hotfix_default.txt`, `item5_hotfix_522.txt`).
+- **Why it is not the default**: the 5.22 rules switch on Vulkan for ~19 packages plus Vulkan host settings (`VkHostInfo`) that this
+  emulator cannot honour (no Vulkan transport for the guest): a GLES-capable game would be told to use Vulkan and fail. They also
+  switch on mouse-action / native-gamepad modes and per-game setting rewrites that were never exercised, and 5.22 rules may
+  assume 5.22 guest services. The gain is small: `com.lang.lang` (Tiramisu64) and Raid Legends (Nougat32) are the only hotfix
+  packages with nothing older to match. Use the option per instance for a game that needs one of the newer rules.
+- Unverified: a 5.21 image with a reported 5.22 version (booted only the other way round; unknown keys are ignored by
+  construction), any game's behaviour under 5.22 rules, whether libhpp v2.0.229 (Tiramisu64) expects `bst.version` >= 5.22.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

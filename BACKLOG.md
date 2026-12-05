@@ -146,8 +146,11 @@ brackets). Move an item to NOTES when it lands.
   256 KiB + 4 KiB)), after checking the BAR fits and the guest's `remap_pfn_range` copes [10ae].
 - **Google sign-in seeding** - updating Chrome, Play Store or GMS over adb needs a Google
   account (a BlueStacks rule) [10h].
-- **bst.version 5.22+ rules** - .config.db has per-app tweaks gated on prodversion_gte 5.22,
-  and we report 5.21.550 [10i].
+- **bst.version 5.22+ rules** - the per-instance "Reported version" option reports 5.22.296.1002 so
+  the newer per-app rules apply; the default stays 5.21.550 because those rules switch on Vulkan
+  for ~19 packages that this emulator cannot serve [10aj.5]. Open: how a 5.21 image behaves under a
+  5.22 version, a game verified under the 5.22 rules, and a Vulkan-aware way to apply only the
+  hotfix / GL rules.
 - **Magisk extras** - Zygisk is off and modules are untested. Magisk's db read fails early in
   boot, which the per-boot adb-shell grant works around [10t].
 - **Hotfix data: untested corners** - the rules and the lib are refreshed from BlueStacks daily

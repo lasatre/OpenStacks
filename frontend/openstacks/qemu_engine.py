@@ -616,6 +616,8 @@ class QemuEngine:
               "ram": inst.ram_mb, "status.adb_port": inst.adb_port}
         if inst.android_id:
             ov["android_id"] = inst.android_id
+        if inst.bst_version:
+            ov["version"] = inst.bst_version      # per-instance opt-in (NOTES 10aj.5)
         if inst.magisk:
             # Magisk root: BlueStacks' own setuid su must not hand out silent root
             ov["enable_root_access"] = "0"

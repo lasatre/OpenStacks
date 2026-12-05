@@ -181,6 +181,7 @@ class Instance:
     notifications: bool = True         # show Android notifications on the desktop
     image: str = "Pie64"               # engine image: Pie64 (Android 9), Rvc64 (11), Nougat*
     cpu_model: str = "compatible"      # guest CPU: compatible (qemu64 + a fixed feature set) | host (-cpu host; 10aj.4)
+    bst_version: str = ""              # bst.version the guest sees: "" = the installed/default 5.21.550.1031 (10aj.5)
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)
     is_default: bool = False
 
@@ -218,6 +219,8 @@ class Instance:
             errs.append("android_id should be hex")
         if self.cpu_model not in ("compatible", "host"):
             errs.append(f"bad cpu_model {self.cpu_model!r} (compatible | host)")
+        if self.bst_version and not re.match(r"^\d{1,3}(\.\d{1,5}){3}$", self.bst_version):
+            errs.append(f"bad bst_version {self.bst_version!r} (want a.b.c.d)")
         known = set(KNOWN_DEVICES)
         unknown = [d for d in self.device_list() if d not in known]
         if unknown:

@@ -585,6 +585,7 @@ def _guest_list(adb: Adb, remote: str) -> tuple[list[bytes], list[bytes], list[b
 
 # Bounds of a guest's tar stream (NOTES 10af.11). The guest controls every byte of it.
 TAR_STALL_S = 20.0             # no byte for this long: the adb process and the guest tar are killed
+TAR_PRESCAN_S = 120.0          # before the first byte (the guest's find pre-scan of a huge tree) this long
 TAR_MAX_ENTRIES = 500_000      # members per export
 TAR_MAX_HEADER = 1 << 20       # a GNU long name / pax header bigger than this: refused
 TAR_AFTER_MAX = 1 << 16        # bytes read after the archive while looking for the trailer
@@ -608,6 +609,7 @@ class _TarStream:
         self.stalled = False
         self.cancel = cancel or threading.Event()
         self._last = time.monotonic()
+        self._started = False           # first byte seen: until then TAR_PRESCAN_S applies
         self._done = threading.Event()
         self._dog = threading.Thread(target=self._watch, daemon=True)
         self._dog.start()
@@ -616,8 +618,9 @@ class _TarStream:
         while not self._done.wait(0.25):
             if self.cancel.is_set():
                 self.why = "cancelled"
-            elif time.monotonic() - self._last > TAR_STALL_S:
-                self.why = f"the guest sent nothing for {TAR_STALL_S:.0f} s"
+            elif time.monotonic() - self._last > (TAR_STALL_S if self._started else TAR_PRESCAN_S):
+                lim = TAR_STALL_S if self._started else TAR_PRESCAN_S
+                self.why = f"the guest sent nothing for {lim:.0f} s"
                 self.stalled = True
             else:
                 continue
@@ -630,6 +633,8 @@ class _TarStream:
     def _raw(self, n: int) -> bytes:
         d = self.f.read(n if n >= 0 else 1 << 16)
         self._last = time.monotonic()
+        if d:
+            self._started = True
         self.total += len(d)
         if self.total > self.limit:
             self.why = "more data than there is free disk space"

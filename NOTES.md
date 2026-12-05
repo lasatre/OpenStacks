@@ -3296,3 +3296,46 @@ of 6 right at 0.5 s. Windows native (A13 and Pie64) turns within a second as bef
 
 Refer to the guest process as "the guest", "surfaceflinger" or "the EGL client" and use "it".
 The old canon personifies it ("she/her"); don't carry that over.
+
+## 10am. Backlog batch H (review of 10aj/10ak: hotfix pinning, small bugs; laptop findings)
+
+### 10am.1 Hotfix lib pinning and the small review items
+
+- **M1, parallel patch runs.** The patch switches (`OST_HPP_CLIENT_BUILD/FOLLOW/ACCEPT/REFRESH/OFFLINE`) are
+  process environment, and two `apply_patches` in two threads (two images starting together) shared it: one
+  could ship the 5.22-only lib to an old Tiramisu64, and the first run's `finally` deleted the other's
+  variables. `apply_patches` now holds a module-level `RLock` for the whole run (set, patch, restore); the
+  patches keep reading the environment, but only one run sees it at a time. Selftest runs two threads with
+  different builds and a patch that sleeps between two reads.
+- **M2, `--accept-new-hpp-lib` is remembered.** The accepted sha256 goes into `deps/hpp/accepted_libs.json`
+  (`_hpp.remember_accepted`, written by `refresh_lib(persist=True)` and by the patch when the cached lib was
+  taken under `OST_HPP_ACCEPT`). `shippable_lib` and so `state_token` treat a sha on that list like a listed
+  one, so the next start's fingerprint is the same and the re-patch is not undone. `follow_lib_updates` is a
+  setting and is not remembered. The refusal message and `prepare_assets --help` say so.
+- **L1, re-patch lock.** The stale takeover was a rename of the old lock; a taker that stat'ed it stale could
+  still rename a fresh lock a faster taker had just created. Now the takeover runs under an `O_EXCL`
+  `.repatch.lock.takeover` guard (itself stale after 60 s) and re-checks the lock's age under the guard. A
+  failed `os.write` in `_create` removes the empty lock.
+- **L2** `OST_HPP_PIN=<sha>`: `shippable_lib` rejects any other sha (the fetch already did).
+- **L3** The fingerprint records what the patch run shipped: `30_hpp_hotfix` sets `_hpp.LAST_SHIPPED`
+  (rules hash + sha of the lib put into the ramdisk; with no lib: the live token with no lib, so an offline
+  empty cache does not re-patch on every start), `apply_patches(info=...)` hands it out, `install_image` and
+  `repatch` pass it to `patch_fingerprint(hpp_state=...)` instead of recomputing from the live cache.
+- **L4** Documented in `_hpp._resolve`: the DNS bound only holds with a caching resolver (the pre-resolve
+  warms the OS cache; urllib resolves again). Connecting to the resolved address with SNI/Host kept is not
+  simple through urllib, so it stays documented; the worst case is a slow start, never a foreign lib.
+- Export pre-scan: the guest's `find` pre-scan of a huge tree ran under the 20 s stall timer. `_TarStream`
+  now allows `TAR_PRESCAN_S` (120 s) until the first byte, then `TAR_STALL_S`.
+- `Adb.pids_of` (used by `ensure_stopped`): a guest without `pidof` read as "no process". It now uses
+  `command -v pidof`, else `ps -A -o PID,NAME` with an exact name match. Package names are checked with
+  `PKG_RE.fullmatch` (the `$` of `match` accepted a trailing newline).
+- VNC: a socket closed under `select`/`recv` (shutdown, the app killed during VNC) raised `TypeError` /
+  `AttributeError` (`NoneType` has no `recv`) in the reader thread. `read_message` reads through `_rn`, which
+  turns that into `ConnectionError` (the reader's normal reconnect/stop path). `_inflight` (reader thread
+  increments, GUI thread `ack()` decrements) is under a lock.
+- X11 key filter (`gr_display_x11.c.inc`): the held-key test subtracted `Time` (64-bit unsigned long holding
+  a 32-bit server time); across the 32-bit wrap the difference was huge and passed the REPEAT_MIN_MS test.
+  Both operands are cast to `uint32_t` first. Not built here (Linux-only file; a compile check needs the
+  laptop or the WSL QEMU tree).
+- Player window: the frame-correction loop (`_move_frame_to`) stops when the frame is not where the last
+  correction should have put it (the user dragged the window).

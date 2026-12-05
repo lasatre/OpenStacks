@@ -27,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -315,29 +316,44 @@ ONLINE_REFRESH = True     # the global setting online_refresh (hotfix.configure)
 FOLLOW_LIB_UPDATES = False  # the global setting follow_lib_updates: ship unlisted libhpp versions
 
 
+_PATCH_ENV_LOCK = threading.RLock()     # the OST_HPP_* switches are process-wide: one patch run at a time
+
+
 def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = None,
                   refresh: bool = False, client_build: str = "",
-                  accept_new_lib: bool = False) -> list[str]:
+                  accept_new_lib: bool = False, info: Optional[dict] = None) -> list[str]:
     """Run patches/all/*.py then patches/<Image>/*.py (name order) against the extracted
     files. Each patch module defines `apply(image_dir: Path, image: str) -> None`.
-    Returns the names of the patches applied (recorded in the manifest)."""
+    Returns the names of the patches applied (recorded in the manifest). `info`, when given,
+    receives "hpp_state": the rules/lib identity that was actually shipped (for the fingerprint).
+    The patches read their switches from os.environ, so runs for different images (parallel
+    threads) are serialised by a lock, and the environment is restored afterwards (NOTES 10am.1)."""
     done: list[str] = []
     scripts: list[Path] = []
     for sub in ("all", image):
         d = PATCH_DIR / sub
         if d.is_dir():
             scripts += sorted(p for p in d.glob("*.py") if not p.name.startswith("_"))
-    os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)     # patch download cache
-    saved_env = {k: v for k, v in os.environ.items() if k.startswith("OST_HPP_")}
-    try:
-        return _run_patches(staging, image, scripts, progress, refresh, client_build,
-                            accept_new_lib, done)
-    finally:
-        # the switches above are for the patch run only: put the caller's own back
-        for k in [k for k in os.environ if k.startswith("OST_HPP_")]:
-            if k not in saved_env:
-                del os.environ[k]
-        os.environ.update(saved_env)
+    with _PATCH_ENV_LOCK:
+        os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)     # patch download cache
+        saved_env = {k: v for k, v in os.environ.items() if k.startswith("OST_HPP_")}
+        try:
+            hpp = _hpp_module()
+            hpp.LAST_SHIPPED = None
+        except Exception:       # noqa: BLE001 - a patch dir without the helper (tests)
+            hpp = None
+        try:
+            r = _run_patches(staging, image, scripts, progress, refresh, client_build,
+                             accept_new_lib, done)
+            if info is not None:
+                info["hpp_state"] = hpp.LAST_SHIPPED if hpp else None
+            return r
+        finally:
+            # the switches above are for the patch run only: put the caller's own back
+            for k in [k for k in os.environ if k.startswith("OST_HPP_")]:
+                if k not in saved_env:
+                    del os.environ[k]
+            os.environ.update(saved_env)
 
 
 def _run_patches(staging, image, scripts, progress, refresh, client_build, accept_new_lib, done):
@@ -373,7 +389,8 @@ def manifest_build(image: str, out_root: Path = ASSETS_ROOT) -> str:
 
 
 def patch_fingerprint(image: str, client_build: Optional[str] = None,
-                      out_root: Path = ASSETS_ROOT, accept: Optional[bool] = None) -> str:
+                      out_root: Path = ASSETS_ROOT, accept: Optional[bool] = None,
+                      hpp_state: Optional[str] = None) -> str:
     """Hash of everything the patches of `image` are made of (scripts, helpers, assets), so
     an installed image can tell that a newer OpenStacks patches it differently."""
     h = hashlib.sha256()
@@ -388,7 +405,10 @@ def patch_fingerprint(image: str, client_build: Optional[str] = None,
         h.update(p.read_bytes())
     if client_build is None:
         client_build = manifest_build(image, out_root)
-    h.update(_hpp_state(image, client_build, FOLLOW_LIB_UPDATES if accept is None else accept).encode())   # shipped rules / lib: a change re-patches
+    # shipped rules / lib: a change re-patches. hpp_state = what the patch run really shipped
+    # (None: the live cache, for the "would it change" comparison at start)
+    h.update((hpp_state if hpp_state is not None else
+              _hpp_state(image, client_build, FOLLOW_LIB_UPDATES if accept is None else accept)).encode())
     return h.hexdigest()
 
 
@@ -610,9 +630,11 @@ def install_image(name: str, progress: Optional[ProgressFn] = None,
     staging = CACHE_DIR / f"{name}.staging"
     extract(exe, staging, progress=progress, cancel=cancel)
     cut_boot_files(staging)
-    patches = apply_patches(staging, name, progress=progress, client_build=info.build)
+    pinfo: dict = {}
+    patches = apply_patches(staging, name, progress=progress, client_build=info.build, info=pinfo)
     src = {"from": "download", "url": info.url, "client_build": info.build,
-           "md5": info.md5, "patches": patches, "patch_fingerprint": patch_fingerprint(name, info.build)}
+           "md5": info.md5, "patches": patches,
+           "patch_fingerprint": patch_fingerprint(name, info.build, hpp_state=pinfo.get("hpp_state"))}
     out = build_assets(staging, name, out_root=out_root, move=True, source=src,
                        progress=progress)
     shutil.rmtree(staging, ignore_errors=True)
@@ -633,8 +655,9 @@ def cut_boot_files(d: Path) -> None:
 class _RepatchLock:
     """One re-patch per image at a time (two instances of an image starting together, or the
     CLI next to the app): an O_EXCL lock file in the asset dir holding a random token; a lock
-    older than 15 minutes is stale (a crashed run) and taken over by renaming it to a unique
-    name (only one taker wins the rename). Release only removes a lock that still has our token."""
+    older than 15 minutes is stale (a crashed run) and removed under an O_EXCL `.takeover`
+    guard file, re-checking staleness under it. Release only removes a lock that still has
+    our token."""
 
     STALE = 900
 
@@ -649,19 +672,42 @@ class _RepatchLock:
             return False
         try:
             os.write(fd, self.token.encode())
-        finally:
+        except BaseException:
             os.close(fd)
+            self.path.unlink(missing_ok=True)       # never leave an empty lock behind
+            raise
+        os.close(fd)
         return True
+
+    def _take_over_stale(self) -> bool:
+        """Remove a stale lock. Serialised by an O_EXCL `.takeover` file and re-checked under it,
+        so a lock that a faster taker has just replaced by a fresh one is never removed."""
+        guard = self.path.with_name(".repatch.lock.takeover")
+        try:
+            if time.time() - guard.stat().st_mtime > 60:      # a crashed taker
+                guard.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except OSError:
+            return False
+        try:
+            if time.time() - self.path.stat().st_mtime > self.STALE:
+                self.path.unlink(missing_ok=True)
+                return True
+        except OSError:
+            return True         # it vanished meanwhile: retry the create
+        finally:
+            guard.unlink(missing_ok=True)
+        return False
 
     def __enter__(self):
         for _ in range(3):
             if self._create():
                 return self
             try:
-                if time.time() - self.path.stat().st_mtime > self.STALE:
-                    grave = self.path.with_name(f".repatch.lock.stale-{uuid.uuid4().hex}")
-                    os.rename(self.path, grave)         # one taker wins; the others get ENOENT
-                    grave.unlink(missing_ok=True)
+                if self._take_over_stale():
                     continue
             except OSError:
                 continue
@@ -700,8 +746,9 @@ def repatch(image: str, out_root: Path = ASSETS_ROOT,
             if (out / name).exists():
                 shutil.copy2(out / name, work / name)
         shutil.copy2(orig, work / "initramfs.bin")
+        pinfo: dict = {}
         patches = apply_patches(work, image, progress=progress, refresh=refresh,
-                                client_build=build, accept_new_lib=accept_new_lib)
+                                client_build=build, accept_new_lib=accept_new_lib, info=pinfo)
         tmp = out / "initramfs.bin.new"
         shutil.copy2(work / "initramfs.bin", tmp)
         os.replace(tmp, out / "initramfs.bin")
@@ -710,7 +757,8 @@ def repatch(image: str, out_root: Path = ASSETS_ROOT,
         man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
         man.setdefault("source", {})["patches"] = patches
         man["source"]["patch_fingerprint"] = patch_fingerprint(image, build, out_root,
-                                                              accept=FOLLOW_LIB_UPDATES or accept_new_lib)
+                                                              accept=FOLLOW_LIB_UPDATES or accept_new_lib,
+                                                              hpp_state=pinfo.get("hpp_state"))
         man["patched"] = time.strftime("%Y-%m-%d %H:%M:%S")
         man.setdefault("files", {})["initramfs.bin"] = _sha256(out / "initramfs.bin")
         man_path.write_text(json.dumps(man, indent=2), encoding="utf-8")

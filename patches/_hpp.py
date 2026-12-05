@@ -26,7 +26,10 @@ needed and none is sent.
 Every hop is checked: an answer that redirects anywhere but https://*.bluestacks.com is refused.
 The lib is also pinned: a fetched libhpp is only shipped when its sha256 is on the committed list
 patches/assets/hpp_known_libs.json (NOTES 10aj.6); an unlisted one needs --accept-new-hpp-lib
-(OST_HPP_ACCEPT=1) or the global setting follow_lib_updates (OST_HPP_FOLLOW=1).
+(OST_HPP_ACCEPT=1) or the global setting follow_lib_updates (OST_HPP_FOLLOW=1). --accept-new-hpp-lib
+is remembered: the accepted sha256 goes into deps/hpp/accepted_libs.json and from then on counts as
+listed (so the next start does not undo it); follow_lib_updates is not remembered (it is the setting).
+OST_HPP_PIN=<sha256> additionally restricts what may ship to exactly that hash.
 
 Switch: the app's global setting "Keep app compatibility data up to date" (instances.conf
 `online_refresh`), or OST_HPP_OFFLINE=1 in the environment, turns every call off; the committed
@@ -118,7 +121,11 @@ class Deadline:
 def _resolve(url: str, dl: Deadline) -> None:
     """DNS lookup of the url's host within the deadline (getaddrinfo has no timeout of its own:
     run it in a helper thread and give up waiting). The answer lands in the OS cache for the
-    real connection."""
+    real connection. LIMIT: the deadline bound on name lookups therefore only holds when the OS
+    (or a local resolver) caches the answer; with no cache the real connection resolves again, and
+    that second lookup is not bounded (urllib has no resolver timeout). Connecting to the resolved
+    address instead would need SNI/Host handling through urllib, which is not worth the risk here:
+    the worst case is a slow start of an instance, never a wrong lib (every hop is host-checked)."""
     u = urllib.parse.urlsplit(url)
     res: list = []
 
@@ -375,6 +382,24 @@ def fallback_allowed(client_build: str = "") -> bool:
     return bool(b) and b[:3] >= FALLBACK_MIN_BUILD
 
 
+def _accepted_path() -> Path:
+    return deps() / "accepted_libs.json"
+
+
+def accepted_shas() -> set[str]:
+    """sha256 of unlisted libs the user accepted with --accept-new-hpp-lib (persistent)."""
+    try:
+        v = json.loads(_accepted_path().read_text(encoding="utf-8"))
+        return {x for x in v if isinstance(x, str)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def remember_accepted(sha: str) -> None:
+    if sha and sha not in accepted_shas():
+        _atomic_write(_accepted_path(), json.dumps(sorted(accepted_shas() | {sha})).encode())
+
+
 def lib_cached(image: str, client_build: str | None = None) -> tuple[str, bytes, dict] | None:
     """(file name, bytes, info) of the cached lib, or None. A lib that was fetched under the
     5.22 fallback only counts for images allowed to use it (client_build=None: no such check,
@@ -404,14 +429,18 @@ def lib_cached(image: str, client_build: str | None = None) -> tuple[str, bytes,
 def shippable_lib(image: str, client_build: str = "", accept: bool = False):
     """(file name, bytes, info) of the cached lib when it may go into a ramdisk, else None:
     its bytes hash to what version.txt says AND the hash is on the committed known list, or
-    it was accepted when fetched and accepting is on now (follow / --accept-new-hpp-lib)."""
+    it was accepted before (accepted_libs.json) or when fetched with accepting on now (follow).
+    With OST_HPP_PIN set only a lib with exactly that sha256 qualifies."""
     have = lib_cached(image, client_build)
     if not have:
         return None
     meta = have[2]
     if not meta["verified"]:
         return None
-    if is_known(image, meta["so_version"], meta["sha256"]) or (accept and meta["accepted"]):
+    pin = os.environ.get("OST_HPP_PIN", "")
+    if pin and meta["sha256"] != pin:
+        return None
+    if is_known(image, meta["so_version"], meta["sha256"]) or meta["sha256"] in accepted_shas()             or (accept and meta["accepted"]):
         return have
     return None
 
@@ -459,11 +488,12 @@ def validate_lib_zip(image: str, body: bytes) -> tuple[str, bytes]:
 
 
 def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
-                client_build: str = "", accept: bool = False) -> str:
+                client_build: str = "", accept: bool = False, persist: bool = False) -> str:
     """Make the cache hold the newest lib BlueStacks serves for `image` - when it is on the
     known list (hpp_known_libs.json); an unlisted one is only taken with accept=True /
     the explicit accept argument (the caller decides: --accept-new-hpp-lib, the follow setting;
-    the environment is not read for it). Never raises."""
+    the environment is not read for it). persist=True (--accept-new-hpp-lib) also remembers the
+    accepted sha256 for good. Never raises."""
     key = f"lib:{image}"
     if offline():
         return f"{image}: online refresh is off"
@@ -488,6 +518,8 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
                     if image == "Tiramisu64" and len(asks) == 1 else "")
         cached = shippable_lib(image, client_build, accept)
         if cached and cached[2]["so_version"] == ver and not pin:
+            if persist and cached[2]["accepted"]:
+                remember_accepted(cached[2]["sha256"])
             _mark(key, True, so_version=ver)
             return f"{image}: lib {ver} is current"
         code, _, body = _get(cdn, dl, limit=MAX_LIB)
@@ -501,12 +533,14 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
         if not listed and not accept:
             _mark(key, True, so_version=ver, unlisted=got)
             return (f"{image}: BlueStacks now serves lib {ver} (sha256 {got[:16]}...), which is not on the "
-                    "known list; NOT shipped. Re-patch with --accept-new-hpp-lib, or turn on "
+                    "known list; NOT shipped. Re-patch with --accept-new-hpp-lib (remembered), or turn on "
                     "'follow BlueStacks lib updates' in Settings, to take it")
         d = lib_dir(image)
         _atomic_write(d / f"{ver}.zip", body)
         _atomic_write(d / "lib.so", data)
         _atomic_write(d / "version.txt", f"{ver}\n{got}\n{ver}.zip\n{name}\n{used}\n{'' if listed else 'accepted'}\n".encode())
+        if persist and not listed:
+            remember_accepted(got)
         _mark(key, True, so_version=ver, unlisted="")
         return f"{image}: lib updated to {ver} (asked as client {used}" + \
                ("" if listed else f"; NOT on the known list, accepted on request, sha256 {got}") + ")"
@@ -523,3 +557,13 @@ def state_token(image: str, client_build: str = "", accept: bool = False) -> str
     either re-patches installed images and one that changes nothing does not."""
     lib = shippable_lib(image, client_build, accept)
     return f"rules={rules_hash()[:16]};lib={(lib[2]['sha256'] if lib else '')[:16]}"
+
+
+# what the last patch run shipped (set by patches/all/30_hpp_hotfix.py, read by images.py under its
+# lock): the fingerprint records this, not a recomputation from the live cache (a refresh between
+# the patch and the fingerprint would otherwise be recorded as shipped)
+LAST_SHIPPED: str | None = None
+
+
+def shipped_token(lib_sha: str) -> str:
+    return f"rules={rules_hash()[:16]};lib={lib_sha[:16]}"

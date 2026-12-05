@@ -1512,7 +1512,8 @@ def check_export_tar_bounds() -> None:
     e, _f, _t, _s = run(body + long_name_header(2 << 30) + b"\0" * 1024 + end)
     if "long-name header" not in e:
         bad.append(f"2 GB long name header: {e!r}")
-    old = transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN
+    old = (transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN,
+           transfer.TAR_PRESCAN_S)
     try:
         transfer.TAR_MAX_ENTRIES = 2000
         endless = Endless(None)
@@ -1521,17 +1522,34 @@ def check_export_tar_bounds() -> None:
         if "entries" not in e or time.monotonic() - t0 > 20:
             bad.append(f"endless stream: {e!r}")
         transfer.TAR_STALL_S = 1.0
+        transfer.TAR_PRESCAN_S = 1.0
         t0 = time.monotonic()
         e, _f, _t, _s = run(Silent())
         took = time.monotonic() - t0
         if "sent nothing" not in e or took > 5:
             bad.append(f"silent stream: {e!r} after {took:.1f}s")
+        # a slow pre-scan (silence before the first byte) has its own, longer bound (10am.1)
+        transfer.TAR_PRESCAN_S = 6.0
+
+        class Slow:
+            def __init__(self, data):
+                self.f, self.first = io.BytesIO(data), True
+
+            def read(self, n=-1):
+                if self.first:
+                    self.first = False
+                    time.sleep(2.5)              # > TAR_STALL_S, < TAR_PRESCAN_S
+                return self.f.read(n)
+        e, _f, _t, _s = run(Slow(good + end))
+        if e:
+            bad.append(f"slow pre-scan killed as a stall: {e!r}")
         transfer.TAR_DISK_MARGIN = 1 << 62               # no room at all
         e, _f, _t, _s = run(good + end)
         if "free disk space" not in e:
             bad.append(f"free-space bound: {e!r}")
     finally:
-        transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN = old
+        (transfer.TAR_MAX_ENTRIES, transfer.TAR_STALL_S, transfer.TAR_DISK_MARGIN,
+         transfer.TAR_PRESCAN_S) = old
     # mutation fuzz: whatever the guest sends, nothing lands outside the temp folder
     random.seed(1)
     seeds = [_tar(["x", "x/" + "l" * 120], [("x/a", b"A" * 700), ("x/" + "l" * 120 + "/q", b"q")],
@@ -2900,6 +2918,74 @@ def check_hotfix_refresh() -> None:
             with images._RepatchLock(Path(d)):
                 pass
             ok(not lp.exists() and not list(Path(d).glob(".repatch.lock.stale-*")), "stale lock taken over")
+            # 10am.1 L1: a lock that is fresh again under the takeover guard is never removed
+            with images._RepatchLock(Path(d)) as lk3:
+                ok(lk3._take_over_stale() is False and lp.exists(), "fresh lock survives a takeover attempt")
+                ok(not (Path(d) / ".repatch.lock.takeover").exists(), "takeover guard removed again")
+            guard = Path(d) / ".repatch.lock.takeover"
+            guard.write_text("")                                   # another taker is busy: we back off
+            ok(images._RepatchLock(Path(d))._take_over_stale() is False, "takeover guard held by another")
+            guard.unlink()
+            real_write = os.write
+
+            def bad_write(fd, data):
+                raise OSError(28, "no space")
+            os.write = bad_write
+            try:
+                images._RepatchLock(Path(d))._create()
+                bad.append("failed lock write not raised")
+            except OSError:
+                pass
+            finally:
+                os.write = real_write
+            ok(not lp.exists(), "a failed token write leaves no empty lock")
+            # 10am.1 M2/L2/L3: --accept-new-hpp-lib is remembered, the pin restricts, shipped state
+            hpp._get = fake_lib
+            shutil.rmtree(hpp.lib_dir("Pie64"), ignore_errors=True)
+            open(klist, "w").write("{}")
+            served["ver"] = "v9.9.9"
+            msg = hpp.refresh_lib("Pie64", force=True, accept=True, persist=True)
+            ok(sha in hpp.accepted_shas(), "persist records the accepted sha: " + msg)
+            ok(hpp.shippable_lib("Pie64", "", False) is not None
+               and hpp.state_token("Pie64", "", False) == hpp.state_token("Pie64", "", True),
+               "an accepted lib still ships at the next start without accepting")
+            os.environ["OST_HPP_PIN"] = "0" * 64
+            ok(hpp.shippable_lib("Pie64", "", True) is None, "a pin that differs blocks the lib")
+            os.environ["OST_HPP_PIN"] = sha
+            ok(hpp.shippable_lib("Pie64", "", True) is not None, "a pin that matches lets it through")
+            os.environ.pop("OST_HPP_PIN")
+            # the fingerprint records what the patch run shipped (L3), not the live cache after it
+            hpp.LAST_SHIPPED = None
+            ok(hpp.shipped_token(sha).endswith(sha[:16]), "shipped token carries the lib sha")
+            # 10am.1 M1: parallel patch runs do not share OST_HPP_* (a lock serialises them)
+            pd2 = Path(d) / "patches2" / "all"
+            pd2.mkdir(parents=True)
+            (pd2 / "50_probe.py").write_text(
+                "import os, time, json\n"
+                "def apply(image_dir, image):\n"
+                "    a = os.environ.get('OST_HPP_CLIENT_BUILD')\n"
+                "    time.sleep(0.3)\n"
+                "    b = os.environ.get('OST_HPP_CLIENT_BUILD')\n"
+                "    open(str(image_dir / 'seen.json'), 'w').write(json.dumps([a, b]))\n")
+            old_pd2 = images.PATCH_DIR
+            images.PATCH_DIR = Path(d) / "patches2"
+            try:
+                outs = {}
+
+                def runp(tag, build):
+                    stg2 = Path(d) / f"stg_{tag}"
+                    stg2.mkdir()
+                    images.apply_patches(stg2, "Pie64", client_build=build)
+                    outs[tag] = json.loads((stg2 / "seen.json").read_text())
+                ths = [threading.Thread(target=runp, args=("a", "5.21.1")),
+                       threading.Thread(target=runp, args=("b", "5.22.296"))]
+                [t.start() for t in ths]
+                [t.join(30) for t in ths]
+                ok(outs.get("a") == ["5.21.1", "5.21.1"] and outs.get("b") == ["5.22.296", "5.22.296"],
+                   f"parallel patch runs keep their own switches: {outs}")
+                ok(not any(k.startswith("OST_HPP_") for k in os.environ), "env clean after parallel runs")
+            finally:
+                images.PATCH_DIR = old_pd2
             kd = Path(d) / "kern"
             kd.mkdir()
             (kd / "kernel.bin").write_bytes(b"\0" * 0x9000)

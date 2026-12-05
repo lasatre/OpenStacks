@@ -37,7 +37,7 @@ def main() -> int:
     ap.add_argument("--offline", action="store_true", help="no refresh of the app-hotfix rules and "
                     "lib from BlueStacks (same as the setting online_refresh = off; the saved "
                     "setting is honoured without this flag)")
-    ap.add_argument("--accept-new-hpp-lib", action="store_true", help="with --repatch: ship a hotfix "
+    ap.add_argument("--accept-new-hpp-lib", action="store_true", help="with --repatch: ship (and remember) a hotfix "
                     "library version that is not on the known list (patches/assets/hpp_known_libs.json)")
     ap.add_argument("--image", default="Pie64", help="image name for install mode")
     ap.add_argument("--engine", default=str(ENGINE), help="BlueStacks Engine dir (install mode)")

@@ -30,6 +30,7 @@ If the download fails and the cache is empty the patch is a no-op (the games sta
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -78,9 +79,12 @@ def _lib_files(image: str) -> list[tuple[str, bytes]] | None:
     accept = os.environ.get("OST_HPP_ACCEPT") == "1" or os.environ.get("OST_HPP_FOLLOW") == "1"
     force = os.environ.get("OST_HPP_REFRESH") == "1"
     if force or _hpp.shippable_lib(image, build, accept) is None:
-        print("30_hpp_hotfix:", _hpp.refresh_lib(image, force=True, client_build=build, accept=accept))
+        print("30_hpp_hotfix:", _hpp.refresh_lib(image, force=True, client_build=build, accept=accept,
+                                                 persist=os.environ.get("OST_HPP_ACCEPT") == "1"))
     # only a lib that hashes to its version.txt and is listed (or accepted while accepting)
     have = _hpp.shippable_lib(image, build, accept)
+    if have and os.environ.get("OST_HPP_ACCEPT") == "1" and have[2]["accepted"]:
+        _hpp.remember_accepted(have[2]["sha256"])      # --accept-new-hpp-lib sticks
     return [(have[0], have[1])] if have else None
 
 
@@ -90,14 +94,17 @@ def apply(image_dir: Path, image: str) -> None:
         raise FileNotFoundError(f"{rd_path} (patch needs the boot ramdisk)")
     rd = Ramdisk.load(rd_path)
 
+    _hpp.LAST_SHIPPED = None
     files = _lib_files(image)
     if files is None:
+        _hpp.LAST_SHIPPED = _hpp.shipped_token("")
         print("30_hpp_hotfix: no hotfix lib available (download failed and cache empty);"
               " affected games stay unsupported")
         return
     for name, data in files:
         rd.write(f"boot/ost/hpp/{Path(name).name}", data, mode=0o755)
     print(f"30_hpp_hotfix: shipping {', '.join(n for n, _ in files)}")
+    shipped_sha = hashlib.sha256(files[0][1]).hexdigest()
 
     # merge the hotfix package rules into the same .config_user.db that 25_gl_map_host
     # writes (25 runs first: keep its wildcard rule, dedupe by pkgname, merge rule lists)
@@ -152,3 +159,4 @@ def apply(image_dir: Path, image: str) -> None:
         rd.write("boot/stage2.sh", stage2.encode(), mode=0o755)
     rd.write("boot/ost/ost_hpp.sh", BOOT_SCRIPT.encode(), mode=0o755)
     rd.save(rd_path)
+    _hpp.LAST_SHIPPED = _hpp.shipped_token(shipped_sha)

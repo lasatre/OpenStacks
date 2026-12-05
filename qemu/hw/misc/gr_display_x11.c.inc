@@ -309,7 +309,7 @@ static void grx_event(XEvent *e)
             if (nx.type == KeyPress && nx.xkey.window == e->xkey.window &&
                 nx.xkey.keycode == e->xkey.keycode && nx.xkey.time == e->xkey.time &&
                 e->xkey.keycode < 256 &&
-                (Time)(e->xkey.time - g_xPressTime[e->xkey.keycode]) >= GRX_REPEAT_MIN_MS) {
+                ((uint32_t)e->xkey.time - (uint32_t)g_xPressTime[e->xkey.keycode]) >= GRX_REPEAT_MIN_MS) {
                 x11.XNextEvent(g_xdpy, &nx);
                 break;
             }

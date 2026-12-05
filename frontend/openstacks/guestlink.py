@@ -565,7 +565,7 @@ class GuestLink(QObject):
 
     def launch(self, pkg: str, activity: str, cb: Optional[Callable] = None) -> bool:
         """gcall 0x3f3 LaunchActivity (reply hcall 40: status 0 = ok)."""
-        if not (PKG_RE.match(pkg) and len(pkg) <= 200 and ACT_RE.match(activity)):
+        if not (PKG_RE.fullmatch(pkg) and len(pkg) <= 200 and ACT_RE.match(activity)):
             return False
         tag = uuid.uuid4().hex[:16]
         if not self.send_gm(OP_LAUNCH_ACTIVITY, s_tok(pkg), s_tok(activity), s_tok(""), tag=tag):
@@ -575,7 +575,7 @@ class GuestLink(QObject):
 
     def stop_app(self, pkg: str, cb: Optional[Callable] = None) -> bool:
         """gcall 0x409 StopApp = force-stop (reply hcall 49)."""
-        if not (PKG_RE.match(pkg) and len(pkg) <= 200):
+        if not (PKG_RE.fullmatch(pkg) and len(pkg) <= 200):
             return False
         tag = uuid.uuid4().hex[:16]
         if not self.send_gm(OP_STOP_APP, s_tok(pkg), tag=tag):

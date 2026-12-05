@@ -1041,7 +1041,7 @@ class PlayerPane(QWidget):
             if not ok:
                 return
         pkg = pkg.strip()
-        if not PKG_RE.match(pkg) or len(pkg) > 200:
+        if not PKG_RE.fullmatch(pkg) or len(pkg) > 200:
             self.flash("launch: not a package name")
             return
         if not self._guest_ready():
@@ -1077,7 +1077,7 @@ class PlayerPane(QWidget):
             if not ok:
                 return
         pkg = pkg.strip()
-        if not PKG_RE.match(pkg) or len(pkg) > 200:
+        if not PKG_RE.fullmatch(pkg) or len(pkg) > 200:
             self.flash("stop: not a package name")
         elif not self._guest_ready() or not self.guestlink.stop_app(
                 pkg, lambda st: self._stop_check(pkg, st)):
@@ -1920,11 +1920,13 @@ class PlayerWindow(QMainWindow):
             self.showMaximized()
         return True
 
-    def _move_frame_to(self, x: int, y: int, tries: int = 0, last=None) -> None:
+    def _move_frame_to(self, x: int, y: int, tries: int = 0, last=None, expect=None) -> None:
         """Put the window's FRAME at (x, y). On Windows move() does that; on X11 it places the
         client area, and every restart then crept up by a title bar (the saved position is the
         frame's). So after the move, once the window manager has decorated the window, the
-        frame is measured and the move repeated with the difference (winstate.corrected_move)."""
+        frame is measured and the move repeated with the difference (winstate.corrected_move).
+        `expect` is where the frame should be after our last correction; a frame somewhere
+        else means the user dragged the window meanwhile, and the correcting stops."""
         from . import winstate
         from shiboken6 import isValid
         if not isValid(self):
@@ -1939,10 +1941,13 @@ class PlayerWindow(QMainWindow):
         if not decorated and tries < 12:        # the manager has not framed the window yet
             QTimer.singleShot(100, lambda: self._move_frame_to(x, y, tries + 1, last))
             return
+        if expect is not None and (abs(fg.x() - expect[0]) > 4 or abs(fg.y() - expect[1]) > 4):
+            return                              # the user moved the window: leave it
         nxt = winstate.corrected_move((x, y), (fg.x(), fg.y()), last)
         if nxt is not None and tries < 12 and abs(nxt[0] - x) < 300 and abs(nxt[1] - y) < 300:
             self.move(*nxt)
-            QTimer.singleShot(150, lambda: self._move_frame_to(x, y, tries + 1, nxt))
+            exp = (fg.x() + nxt[0] - last[0], fg.y() + nxt[1] - last[1])
+            QTimer.singleShot(150, lambda: self._move_frame_to(x, y, tries + 1, nxt, exp))
 
     def fit_to_screen(self, pane: Optional["PlayerPane"] = None) -> None:
         """Resize the window so the Screen tab has exactly the guest's aspect ratio (no

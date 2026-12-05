@@ -323,7 +323,12 @@ class Adb:
     def pids_of(self, pkg: str) -> list[int]:
         """Process ids of a package's processes (`pidof`, which matches the process name, so
         `pkg:service` processes do not count)."""
-        out = self.shell("sh", "-c", f"pidof {shlex.quote(pkg)} 2>/dev/null; true", timeout=15)
+        q = shlex.quote(pkg)
+        # no `pidof` on the image: a missing tool must not read as "no process" (NOTES 10am.1)
+        script = (f"if command -v pidof >/dev/null 2>&1; then pidof {q} 2>/dev/null; "
+                  f"else ps -A -o PID,NAME 2>/dev/null | while read p n; do "
+                  f"[ \"$n\" = {q} ] && echo $p; done; fi; true")
+        out = self.shell("sh", "-c", script, timeout=15)
         return [int(x) for x in out.split() if x.isdigit()]
 
     def ensure_stopped(self, pkg: str, settle: float = 1.0) -> str:

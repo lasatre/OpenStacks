@@ -584,7 +584,7 @@ def _guest_list(adb: Adb, remote: str) -> tuple[list[bytes], list[bytes], list[b
 
 
 # Bounds of a guest's tar stream (NOTES 10af.11). The guest controls every byte of it.
-TAR_STALL_S = 60.0             # no byte for this long: the adb process is killed
+TAR_STALL_S = 20.0             # no byte for this long: the adb process and the guest tar are killed
 TAR_MAX_ENTRIES = 500_000      # members per export
 TAR_MAX_HEADER = 1 << 20       # a GNU long name / pax header bigger than this: refused
 TAR_AFTER_MAX = 1 << 16        # bytes read after the archive while looking for the trailer
@@ -605,6 +605,7 @@ class _TarStream:
         self.tail = b""
         self.head = b""                 # bytes read ahead by peek_head(), served first
         self.why = ""                   # why the stream was cut ("" = it was not)
+        self.stalled = False
         self.cancel = cancel or threading.Event()
         self._last = time.monotonic()
         self._done = threading.Event()
@@ -617,6 +618,7 @@ class _TarStream:
                 self.why = "cancelled"
             elif time.monotonic() - self._last > TAR_STALL_S:
                 self.why = f"the guest sent nothing for {TAR_STALL_S:.0f} s"
+                self.stalled = True
             else:
                 continue
             try:
@@ -688,6 +690,23 @@ def _tarinfo_class():
     return BoundedTarInfo
 
 
+class _TarStalled(OSError):
+    """The guest's tar went silent (a name it chokes on, a hung disk): the caller falls back to
+    the per-file route for that item."""
+
+
+def _kill_guest_tar(adb: Adb, token: str) -> None:
+    """Kill the guest's `sh -c <script>` that carries `token` and its children. Killing the adb
+    client does not stop it: a toybox tar that spun on a name keeps burning a core. The
+    pattern is written `tok[n]` so the pgrep/pkill command line does not match itself."""
+    pat = f"{token[:-1]}[{token[-1]}]"
+    try:
+        adb.shell("sh", "-c", f"for p in $(pgrep -f '{pat}'); do pkill -9 -P $p; kill -9 $p; done; true",
+                  timeout=10)
+    except Exception:       # noqa: BLE001 - best effort: the guest may be gone
+        pass
+
+
 def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
                    skipped: list[str], cancel=None) -> Optional[Path]:
     """Copy `remote` as one `tar -c` stream over `adb exec-out` and write it out here, member
@@ -704,8 +723,13 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
     import shutil as _sh
     import tarfile
     r = _q(remote)
-    script = ("command -v tar >/dev/null 2>&1 || { printf 'OST_NO_TAR'; exit 0; }; "
-              f"R=$(readlink -f {r}) || R={r}; T=/data/local/tmp/.ost_tar.$$; "
+    token = "OSTTAR_" + secrets.token_hex(6)
+    # names starting with ".." (a file `..\..\x` on Android 11) make toybox 0.8.3's tar spin: one
+    # find pass first, and the per-file route for such a tree (NOTES 10ak.2)
+    script = (f": {token}; command -v tar >/dev/null 2>&1 || {{ printf 'OST_NO_TAR'; exit 0; }}; "
+              f"R=$(readlink -f {r}) || R={r}; "
+              "if [ -n \"$(find -H \"$R\" -name '..*' 2>/dev/null | head -n 1)\" ]; "
+              "then printf 'OST_NO_TAR'; exit 0; fi; T=/data/local/tmp/.ost_tar.$$; "
               'cd "$(dirname "$R")" && tar -cf - "$(basename "$R")" 2>$T; rc=$?; '
               "printf '\\n" + _TAR_END.decode() + "%s %s\\n' $rc "
               "\"$(grep -v 'had errors' $T | grep -c .)\"; rm -f $T; true")
@@ -796,6 +820,8 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
         k = after.rfind(_TAR_END)
         fields = after[k + len(_TAR_END):].split(b"\n")[0].split() if k >= 0 else []
         if len(fields) != 2 or not all(f.isdigit() for f in fields):
+            if st.stalled:
+                raise _TarStalled(st.why)
             raise OSError(st.why or "the copy was cut short (the guest's end marker is missing)")
         rc, bad = int(fields[0]), int(fields[1])
         if bad:
@@ -807,6 +833,8 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
             raise OSError(f"the guest's tar failed (exit status {rc})")
         return top
     except tarfile.TarError as e:
+        if st.stalled:
+            raise _TarStalled(st.why) from e
         if st.why:
             why = st.why
         elif _TAR_END in st.tail and not made_top:
@@ -814,17 +842,24 @@ def _pull_tree_tar(adb: Adb, remote: str, tmp: Path, name: str,
         else:
             why = f"the copy was cut short or damaged (tar: {e})"
         raise OSError(f"{remote}: {why}") from e
+    except _TarStalled:
+        raise
     except OSError as e:
         if current is not None:
             _unlink_quiet(current)
+        if st.stalled:
+            raise _TarStalled(st.why) from e
         raise OSError(f"{remote}: {st.why or e}") from e
     finally:
         st.close()
+        broken = bool(st.why) or sys.exc_info()[0] is not None
         try:
             proc.kill()
         except OSError:
             pass
         proc.wait()
+        if broken:
+            _kill_guest_tar(adb, token)
 
 
 def _unlink_quiet(path) -> None:
@@ -853,7 +888,13 @@ def pull_tree(adb: Adb, remote: str, tmp: Path, log: Log = None,
     name = posixpath.basename(remote)
     top = tmp / name
     skipped: list[str] = []
-    got = _pull_tree_tar(adb, remote, tmp, name, skipped, cancel)
+    try:
+        got = _pull_tree_tar(adb, remote, tmp, name, skipped, cancel)
+    except _TarStalled as e:
+        log(f"{name}: the guest's tar stopped ({e}); copying file by file")
+        rmtree(top)
+        skipped = []
+        got = None
     if got is not None:
         _log_skipped(log, name, skipped)
         return got, skipped

@@ -1076,9 +1076,26 @@ class PlayerPane(QWidget):
         if not PKG_RE.match(pkg) or len(pkg) > 200:
             self.flash("stop: not a package name")
         elif not self._guest_ready() or not self.guestlink.stop_app(
-                pkg, lambda st: self.flash(f"stop: {pkg}: " + (
-                    "stopped" if st == 0 else "no answer" if st is None else f"failed ({st})"))):
+                pkg, lambda st: self._stop_check(pkg, st)):
             self.flash("stop: the game-controls channel is not connected yet")
+
+    def _stop_check(self, pkg: str, st) -> None:
+        """The 0x409 answer is not proof (Android 11 says 0 and keeps the process, NOTES
+        10ak.3): look for the package's process over adb and `am force-stop` it when it is
+        still there. Also when the call failed or got no answer."""
+        def job() -> str:
+            try:
+                return self.adb.ensure_stopped(pkg)
+            except AdbError:
+                if st == 0:
+                    raise
+                return "failed" if st is not None else "no answer"
+
+        th = _CallThread(job, self)
+        th.done.connect(lambda r: self.flash(f"stop: {pkg}: {r}"))
+        th.failed.connect(lambda e: self.flash(f"stop: {pkg}: {e}"))
+        th.start()
+        self._adb_threads.append(th)
 
     # -- the guest's language follows the global setting (NOTES 10ah.3) -------------------
     def _locale_marker(self) -> Path:

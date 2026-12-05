@@ -320,6 +320,26 @@ class Adb:
         line = " ".join(shlex.quote(c) for c in cmd)
         return self._run("shell", self.SHELL_PREFIX + line, timeout=timeout)
 
+    def pids_of(self, pkg: str) -> list[int]:
+        """Process ids of a package's processes (`pidof`, which matches the process name, so
+        `pkg:service` processes do not count)."""
+        out = self.shell("sh", "-c", f"pidof {shlex.quote(pkg)} 2>/dev/null; true", timeout=15)
+        return [int(x) for x in out.split() if x.isdigit()]
+
+    def ensure_stopped(self, pkg: str, settle: float = 1.0) -> str:
+        """After the guest's StopApp (gcall 0x409): on Android 11 it answers "done" and leaves
+        the process alive (NOTES 10ak.3). Wait `settle` s, and when the package still has a
+        process run `am force-stop`. Returns "stopped" (the call did it) or "force-stopped"
+        (this did); raises AdbError when the process is still there after both."""
+        time.sleep(settle)
+        if not self.pids_of(pkg):
+            return "stopped"
+        self.shell("am", "force-stop", pkg, timeout=30)
+        time.sleep(0.5)
+        if self.pids_of(pkg):
+            raise AdbError(f"{pkg} is still running after force-stop")
+        return "force-stopped"
+
     def sync_guest(self, reach: float = 4.0, flush: float = 20.0) -> str:
         """`sync` in the guest before QEMU is stopped (shutdown: the guest ignores
         system_powerdown, and a bare `quit` loses what is still in the guest's page cache).

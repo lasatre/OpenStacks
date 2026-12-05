@@ -3136,6 +3136,33 @@ environment leaked between runs, and the follow setting did not reach the daily 
   lock is taken over by renaming it to a unique name (one winner), not unlink+create.
 - Selftest: tampered/unmarked/accepted-then-off libs, env-only accept refused, ELF data/type, lock token and takeover.
 
+### 10ak.2 Export over adb: a name that makes the guest's tar spin
+
+Laptop test (Android 11): a guest folder holding a file named `..\..\pwned.txt` made toybox 0.8.3 `tar -cf -` write one
+512-byte block and then spin at ~100% CPU forever; "Downloading 1 item(s)..." never ended. Reproduced here on Android 11
+(adb 5556): any name that *starts with* `..` (`..x`, `..\z`) does it; `a..b`, `x\..\y`, `a\b` do not. Findings:
+
+- The stall watchdog (10af.11) did end it, but only after TAR_STALL_S = 60 s, and then failed the item. And killing the adb
+  client does not stop the guest's tar: it kept burning a core (`top`: tar 96% after the export was cancelled).
+- Fix: (1) the guest script first runs one `find -H "$R" -name '..*'` pass and answers `OST_NO_TAR` when there is such a
+  name, so the item goes the per-file route at once (`pull_tree` validates every name there as before: the hostile file is
+  skipped, `ok.txt` and `sub/b.txt` arrive; 0.2 s). (2) TAR_STALL_S is 20 s. (3) A stall raises `_TarStalled`; `pull_tree`
+  removes the partial copy and falls back to the per-file route (a stall elsewhere, e.g. a hung disk, gets the same
+  treatment). (4) Whenever the stream ended abnormally, `_kill_guest_tar` kills the guest's `sh -c <script>` and its children
+  (the script starts with `: OSTTAR_<random>`; `pgrep -f 'OSTTAR_xxxx[x]'` so the killer does not match itself).
+- Evidence: `work/evidence/laptop-fixes/b2_export.txt` (pre-scan route 0.2 s; with the pre-scan disabled by a monkeypatch the
+  stall route: 20.3 s, same result, no `tar` left in the guest).
+
+### 10ak.3 Stop app: the guest's StopApp (0x409) does not kill on Android 11
+
+Laptop: gcall 0x409 answered status 0 (hcall 49) and the process lived on (`pidof` unchanged); `am force-stop` worked.
+Now `PlayerWindow`'s Stop app takes the 0x409 answer (any status, or none) as a hint only: `Adb.ensure_stopped(pkg)` waits 1 s,
+looks at `pidof <pkg>`, runs `am force-stop` when a process is left, and reports "stopped" (the call did it),
+"force-stopped" (the fallback did), or an error when the process survives both. Checked here on Android 11: Settings
+started, `ensure_stopped` -> `force-stopped`, pid gone (`work/evidence/laptop-fixes/b3_stop_a11.txt`). The 0x409 answer itself
+cannot be sent from a script (it needs the player's game-controls channel), so whether Pie64/Android 13 honour it is left to
+the fallback: it makes the question moot.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

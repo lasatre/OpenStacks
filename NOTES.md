@@ -3453,3 +3453,27 @@ alone (a later ConfigureNotify with no change made the width drive and grew the 
 selftest gains cases the old rule fails: (542x400 from 1200x600, portrait) -> 225x400, old 542x964;
 (1500x820 from 1600x900, landscape) -> 1458x820, old 1500x844; a target under the minimum width -> 542x600,
 old 400x711; unchanged 542x600 -> kept, old 542x964.
+
+## 10ao. Fixes from the full Windows test of 0.5.0 (`fix-050`)
+
+Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidence/full-test/`.
+
+### 10ao.1 Tiramisu64 from 5.22.290 gets the pinned hotfix lib (Brawl Stars crash loop)
+
+- **Symptom.** Brawl Stars on the source Android 13 (image installed from client build 5.22.290) died in every app process
+  forked, SIGSEGV with fault address `0xdead0000` (`full-test/a13_brawl_fresh_logcat.txt`); an Android 13 made from 5.22.296 reached
+  the age gate.
+- **Cause.** Brawl Stars is an app on BlueStacks' hotfix list (10x), and on an Android 13 image the loader that expects the hook
+  library is present regardless of whether the library is. Batch D (10aj.6, M3) limited the 5.22-only Tiramisu64 lib (v2.0.229) to
+  images from client build >= 5.22.296 because no HPP game had run with it. Images from 5.22.290 therefore had the hook points but
+  no lib. Now that the 296-based image is seen working, that caution is moot.
+- **Fix.** `patches/_hpp.py` `FALLBACK_MIN_BUILD` is (5, 22, 290). The pin is unchanged: the lib is only shipped when its sha256 is on
+  `patches/assets/hpp_known_libs.json` (v2.0.229 is), unlisted libs still need `--accept-new-hpp-lib`. Images from older builds
+  (5.21.x) and unknown builds (empty `client_build`) stay as before: no 5.22-only lib. The state token includes the build, so the
+  dev Android 13 re-patched itself on its next start ("image patches updated"). 5.22.290 is the first build with Tiramisu64.
+- **Verified live** (source Android13, 5557; `fix-050/`): ramdisk `boot/ost/hpp/libhpp64.so` and the guest's `/data/downloads/.hpp`
+  copy both sha256 `ea862b69...` (`a13_hpp_state.txt`); `isHotFixApp` true for Brawl Stars (`a13_isHotFixApp.txt`); Brawl Stars
+  launched and stayed alive past 2 minutes with no `Fatal signal`/`dead0000` (`a13_brawl_t25/t85/t125.png`: loading bar 40 %
+  and the notification prompt, nothing tapped; `a13_brawl_logcat.txt`). Free Fire MAX reaches its login screen
+  (`a13_freefiremax.png`) and Roblox its home screen (`a13_client.png`) after the change; no sign-in, nothing tapped.
+- Selftest: the 5.22.290 case now gets the lib and an unlisted hash is still refused; 5.21 and unknown builds get none.

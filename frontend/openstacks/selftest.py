@@ -2874,18 +2874,26 @@ def check_hotfix_refresh() -> None:
             served["ver"] = "v9.9.9"
             # Tiramisu64: the 5.22-only lib only for images from a 5.22.296+ build
             open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
-            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
-            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
-               "Tiramisu64 from 5.22.290: no lib: " + msg)
             msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.21.550.1031")
-            ok("serves no hotfix lib" in msg, "Tiramisu64 from 5.21: no lib")
+            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
+               "Tiramisu64 from 5.21: no lib: " + msg)
+            ok(not hpp.fallback_allowed("") and not hpp.fallback_allowed("5.22.289.1000")
+               and hpp.fallback_allowed("5.22.290.1031"), "fallback gate: unknown/older no, 5.22.290 yes")
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
+            ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.290.1031"),
+               "Tiramisu64 from 5.22.290: pinned lib (10ao.1): " + msg)
+            # unlisted hash still refused for these images (the pin is unchanged)
+            open(klist, "w").write(json.dumps({"Tiramisu64": {}}))
+            ok(hpp.shippable_lib("Tiramisu64", "5.22.290.1031") is None, "5.22.290: unlisted lib not shipped")
+            open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
+            shutil.rmtree(hpp.lib_dir("Tiramisu64"), ignore_errors=True)
             msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.296.1002")
             ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.296.1002"), "Tiramisu64 from 5.22.296: lib")
-            ok(hpp.lib_cached("Tiramisu64", "5.22.290.1031") is None
+            ok(hpp.lib_cached("Tiramisu64", "5.22.289.1000") is None
                and hpp.lib_cached("Tiramisu64", "") is None
                and hpp.lib_cached("Tiramisu64") is not None,
                "a fallback lib in the cache is not used for older Tiramisu64 images")
-            ok(hpp.state_token("Tiramisu64", "5.22.290.1031") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
+            ok(hpp.state_token("Tiramisu64", "5.22.289.1000") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
                "state token differs by build (older image re-patches back to no lib)")
 
             def odd(url, dl, follow=True, limit=0):

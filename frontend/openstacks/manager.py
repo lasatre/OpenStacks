@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from dataclasses import replace
 from typing import Optional
 
 from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
@@ -127,13 +128,31 @@ class _ThumbThread(QThread):
 
 # -- dialogs ------------------------------------------------------------------------
 
+class _PortEdit(QLineEdit):
+    """Digits only, at most five of them, and the whole value is selected when it gets focus (a
+    click into the pre-filled port used to append: 5555 + 5601 = 55555601, NOTES 10ao.2)."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        from PySide6.QtCore import QRegularExpression
+        from PySide6.QtGui import QRegularExpressionValidator
+        self.setMaxLength(5)
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,5}"), self))
+
+    def focusInEvent(self, e) -> None:
+        super().focusInEvent(e)
+        QTimer.singleShot(0, self.selectAll)
+
+
 class InstanceEditDialog(QDialog):
     """Create / edit an instance (name, cpus, ram, dpi, resolution, adb port,
     pci device set flags, extra -append tokens)."""
 
     def __init__(self, inst: Instance | None = None, parent=None,
-                 suggested_adb_port: int = 5555):
+                 suggested_adb_port: int = 5555, store: Store | None = None):
         super().__init__(parent)
+        self._store = store
+        self._inst = inst
         self.setWindowTitle("Edit instance" if inst else "New instance")
         i = inst or Instance()
         form = QFormLayout(self)
@@ -173,7 +192,9 @@ class InstanceEditDialog(QDialog):
         self.sp_dpi.setValue(i.dpi)
         form.addRow("DPI", self.sp_dpi)
 
-        self.ed_adbport = QLineEdit(str(i.adb_port if inst else suggested_adb_port))
+        self.ed_adbport = _PortEdit(str(i.adb_port if inst else suggested_adb_port))
+        self.ed_adbport.setToolTip("1024-65535, not used by another instance (the monitor, game "
+                                   "controls and camera ports of other instances count too)")
         form.addRow("ADB host port", self.ed_adbport)
 
         self.ed_devices = QLineEdit(i.devices)
@@ -321,6 +342,30 @@ class InstanceEditDialog(QDialog):
         bb.rejected.connect(self.reject)
         form.addRow(bb)
 
+    def port_problem(self) -> str:
+        """Empty when the ADB port is fine, else the message to show (nothing is saved then)."""
+        from .config import parse_port
+        try:
+            port = parse_port(self.ed_adbport.text(), "ADB port")
+        except ValueError as e:
+            return str(e)
+        if self._store is None:
+            return ""
+        if self._inst is None:
+            # a new instance: its VNC/monitor ports are chosen at creation, so judge only ADB
+            who = self._store._taken_ports().get(port)
+            return f"ADB port {port} is already used by {who}" if who else ""
+        probe = replace(self._inst, adb_port=port)
+        return "\n".join(self._store.port_conflicts(probe))
+
+    def accept(self) -> None:
+        msg = self.port_problem()
+        if msg:
+            QMessageBox.critical(self, "Invalid port", msg)
+            self.ed_adbport.setFocus()
+            return
+        super().accept()
+
     def _pick_share(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Folder to share with Android",
                                              self.ed_share.text().strip())
@@ -336,7 +381,7 @@ class InstanceEditDialog(QDialog):
         try:
             inst.adb_port = int(self.ed_adbport.text().strip())
         except ValueError:
-            pass
+            pass                     # accept() has refused anything that is not a valid port
         inst.devices = self.ed_devices.text().strip()
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
@@ -756,8 +801,8 @@ class ManagerWindow(QMainWindow):
         self.refresh()
 
     def _new(self) -> None:
-        dlg = InstanceEditDialog(suggested_adb_port=self.store._next_port(5555, "adb_port"),
-                                 parent=self)
+        dlg = InstanceEditDialog(suggested_adb_port=self.store.suggest_adb_port(),
+                                 parent=self, store=self.store)
         if dlg.exec() != QDialog.Accepted:
             return
         inst = Instance()
@@ -860,11 +905,11 @@ class ManagerWindow(QMainWindow):
         if not name:
             return
         inst = self.store.get_instance(name)
-        dlg = InstanceEditDialog(inst, self)
+        dlg = InstanceEditDialog(inst, self, store=self.store)
         dlg.ed_name.setDisabled(True)     # rename not offered (ports/engines indirection)
         if dlg.exec() != QDialog.Accepted:
             return
-        from dataclasses import fields, replace
+        from dataclasses import fields
         work = replace(inst)                 # validate a copy: a rejected dialog changes nothing
         dlg.apply_to(work)
         errs = work.validate()

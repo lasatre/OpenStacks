@@ -187,6 +187,13 @@ class Instance:
     is_default: bool = False
 
     # -- helpers ------------------------------------------------------------
+    def port_map(self) -> dict[str, int]:
+        """Every host port the instance binds, by what it is for (NOTES 10ao.2). The controls and
+        camera channels are derived from the monitor port (qemu_engine.controls_port/camera_port)."""
+        m = int(self.monitor_port)
+        return {"ADB": int(self.adb_port), "VNC": int(self.vnc_port), "monitor": m,
+                "game controls (monitor + 2000)": m + 2000, "camera (monitor + 3000)": m + 3000}
+
     def res_wh(self) -> tuple[int, int]:
         m = RES_RE.match(self.resolution or "")
         if not m:
@@ -222,11 +229,42 @@ class Instance:
             errs.append(f"bad cpu_model {self.cpu_model!r} (compatible | host)")
         if self.bst_version and not re.match(r"^\d{1,3}(\.\d{1,5}){3}$", self.bst_version):
             errs.append(f"bad bst_version {self.bst_version!r} (want a.b.c.d)")
+        errs += self.port_range_errors()
         known = set(KNOWN_DEVICES)
         unknown = [d for d in self.device_list() if d not in known]
         if unknown:
             errs.append(f"unknown devices: {', '.join(unknown)}")
         return errs
+
+    def port_range_errors(self) -> list[str]:
+        """Each configured port must be an integer in range; the derived ones too (so the monitor
+        port tops out at 62535). Ports below 1024 are privileged and refused. VNC: QEMU's display
+        number is port - 5900, so it starts at 5900."""
+        errs: list[str] = []
+        for label, v, lo, hi in (("ADB port", self.adb_port, PORT_MIN, PORT_MAX),
+                                 ("VNC port", self.vnc_port, VNC_PORT_MIN, PORT_MAX),
+                                 ("Monitor port", self.monitor_port, PORT_MIN, PORT_MAX - 3000)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                errs.append(f"{label} must be a whole number")
+            elif not lo <= v <= hi:
+                errs.append(f"{label} {v} is out of range ({lo}-{hi})")
+        return errs
+
+
+PORT_MIN = 1024
+PORT_MAX = 65535
+VNC_PORT_MIN = 5900          # QEMU -vnc display = port - 5900
+
+
+def parse_port(text: str, label: str, lo: int = PORT_MIN, hi: int = PORT_MAX) -> int:
+    """A port typed by the user: digits only, lo..hi. Raises ValueError with a message to show."""
+    t = (text or "").strip()
+    if not t.isascii() or not t.isdigit():
+        raise ValueError(f"{label} must be a whole number between {lo} and {hi}")
+    v = int(t)
+    if not lo <= v <= hi:
+        raise ValueError(f"{label} {v} is out of range ({lo}-{hi})")
+    return v
 
 
 def _snd(a: str, b: str) -> str:
@@ -362,12 +400,23 @@ class Store:
             raise ValueError(f"invalid instance name {name!r}")
         if name in self._instances:
             raise ValueError(f"instance {name!r} already exists")
+        taken = self._taken_ports()
+        if adb_port:
+            adb_port = int(adb_port)
+            if not PORT_MIN <= adb_port <= PORT_MAX:
+                raise ValueError(f"ADB port {adb_port} is out of range ({PORT_MIN}-{PORT_MAX})")
+            if adb_port in taken:
+                raise ValueError(f"ADB port {adb_port} is already used by {taken[adb_port]}")
+        else:
+            adb_port = self._free_port(5555, taken)
+        taken[adb_port] = "this instance's ADB port"
+        vnc_port = self._free_port(5901, taken)
+        taken[vnc_port] = "this instance's VNC port"
+        monitor_port = self._free_monitor(4446, taken)
         it = Instance(
             name=name, cpus=int(cpus), ram_mb=int(ram_mb), dpi=int(dpi),
             resolution=resolution,
-            adb_port=adb_port if adb_port else self._next_port(5555, "adb_port"),
-            vnc_port=self._next_port(5901, "vnc_port"),
-            monitor_port=self._next_port(4446, "monitor_port"),
+            adb_port=adb_port, vnc_port=vnc_port, monitor_port=monitor_port,
             devices=devices if devices else ",".join(KNOWN_DEVICES),
             android_id=android_id if android_id else secrets.token_hex(8),
         )
@@ -384,9 +433,14 @@ class Store:
         """Config clone + fresh ports (+optional data-disk copy)."""
         src = self.get_instance(src_name)
         dst = replace(src, name=new_name)
-        dst.adb_port = self._next_port(5555, "adb_port")
-        dst.vnc_port = self._next_port(5901, "vnc_port")
-        dst.monitor_port = self._next_port(4446, "monitor_port")
+        # free ports for all of them: not another instance's (derived ones included) and not held
+        # by anything on this machine right now (the clone used to get the defaults, 10ao.2)
+        taken = self._taken_ports()
+        dst.adb_port = self._free_port(5555, taken)
+        taken[dst.adb_port] = "the clone's ADB port"
+        dst.vnc_port = self._free_port(5901, taken)
+        taken[dst.vnc_port] = "the clone's VNC port"
+        dst.monitor_port = self._free_monitor(4446, taken)
         dst.android_id = secrets.token_hex(8)
         dst.serial_number = secrets.token_hex(6)
         if copy_data_disk:
@@ -415,8 +469,68 @@ class Store:
         """Replace an instance config and persist."""
         if inst.name not in self._instances:
             raise KeyError(f"no instance named {inst.name!r}")
+        old = self._instances[inst.name]
+        if old.port_map() != inst.port_map():           # only judge ports that changed
+            problems = inst.port_range_errors() + self.port_conflicts(inst)
+            if problems:
+                raise ValueError("\n".join(problems))
         self._instances[inst.name] = inst
         self.save()
+
+    # -- ports (NOTES 10ao.2) --------------------------------------------------------
+    #: bind-test candidates on this machine too; the selftest turns it off for exact answers
+    check_host_ports = True
+
+    def _taken_ports(self, ignore: str = "") -> dict[int, str]:
+        """port -> who has it, over every other instance's ports (controls/camera included)."""
+        taken: dict[int, str] = {}
+        for n, i in self._instances.items():
+            if n == ignore:
+                continue
+            for what, p in i.port_map().items():
+                taken.setdefault(p, f"instance {n} ({what})")
+        return taken
+
+    def port_conflicts(self, inst: Instance) -> list[str]:
+        """Human-readable collisions of inst's ports with each other or another instance's."""
+        out: list[str] = []
+        mine = inst.port_map()
+        seen: dict[int, str] = {}
+        for what, p in mine.items():
+            if p in seen:
+                out.append(f"{what} port {p} is the same as the {seen[p]} port")
+            seen.setdefault(p, what)
+        taken = self._taken_ports(ignore=inst.name)
+        for what, p in mine.items():
+            if p in taken:
+                out.append(f"{what} port {p} is already used by {taken[p]}")
+        return out
+
+    def _host_busy(self, port: int) -> bool:
+        if not self.check_host_ports:
+            return False
+        from .qemu_engine import _port_in_use
+        return _port_in_use(port)
+
+    def _free_port(self, base: int, taken: dict[int, str]) -> int:
+        p = base
+        while p in taken or self._host_busy(p):
+            p += 1
+        if p > PORT_MAX:
+            raise ValueError("no free port left")
+        return p
+
+    def _free_monitor(self, base: int, taken: dict[int, str]) -> int:
+        """A monitor port whose controls (+2000) and camera (+3000) ports are free as well."""
+        p = base
+        while any(q in taken or self._host_busy(q) for q in (p, p + 2000, p + 3000)):
+            p += 1
+            if p + 3000 > PORT_MAX:
+                raise ValueError("no free monitor port left")
+        return p
+
+    def suggest_adb_port(self) -> int:
+        return self._free_port(5555, self._taken_ports())
 
     # -- helpers -------------------------------------------------------------
     def _next_port(self, base: int, key: str) -> int:

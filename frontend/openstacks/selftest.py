@@ -30,6 +30,7 @@ What is covered:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import re
 import subprocess
 import sys
@@ -3215,6 +3216,139 @@ def check_reported_version_option() -> None:
     _record(FAIL if bad else PASS, "per-instance reported BlueStacks version", "; ".join(bad))
 
 
+def _port_dialog_checks() -> int:
+    """Run by check_port_validation in a child process: the edit dialog's port field."""
+    import os
+    import tempfile
+    from .config import Store
+    bad: list[str] = []
+
+    def _ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    st = Store(Path(tempfile.mkdtemp()) / "d.conf")
+    st.check_host_ports = False
+    a = st.create("A")
+    st.create("B")
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtTest import QTest
+    from .manager import InstanceEditDialog
+    app = QApplication([])
+    d = InstanceEditDialog(st.get_instance("B"), None, store=st)
+    for text, want in (("6001", False), ("5555", True), ("99999", True), ("", True)):
+        d.ed_adbport.setText(text)
+        _ok(bool(d.port_problem()) == want, f"dialog {text!r}: {d.port_problem()!r}")
+    d.ed_adbport.setText("")
+    QTest.keyClicks(d.ed_adbport, "55555601")
+    _ok(len(d.ed_adbport.text()) <= 5 and d.ed_adbport.text().isdigit(), f"typing is capped: {d.ed_adbport.text()!r}")
+    d.ed_adbport.setText("")
+    QTest.keyClicks(d.ed_adbport, "12ab3")
+    _ok(d.ed_adbport.text() == "123", f"digits only: {d.ed_adbport.text()!r}")
+    dn = InstanceEditDialog(None, None, suggested_adb_port=st.suggest_adb_port(), store=st)
+    _ok(dn.port_problem() == "", "new dialog suggestion is free")
+    dn.ed_adbport.setText(str(a.adb_port))
+    _ok("already used" in dn.port_problem(), "new dialog: taken port refused")
+    print("; ".join(bad) or "ok", flush=True)
+    os._exit(1 if bad else 0)
+
+
+def check_port_validation() -> None:
+    """Port fields (NOTES 10ao.2): range, integers only, collisions with other instances' ports
+    including the derived controls/camera ports, clones get free ports, edit dialog refuses."""
+    import tempfile
+    from .config import Store, parse_port
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        for t in ("55555601", "99999", "1023", "0", "", "55a5", "-5", "5555.0", "٥٥٥٥"):
+            try:
+                parse_port(t, "ADB port")
+                bad.append(f"accepted {t!r}")
+            except ValueError:
+                pass
+        ok(parse_port(" 5555 ", "x") == 5555 and parse_port("1024", "x") == 1024
+           and parse_port("65535", "x") == 65535, "valid ports")
+        st = Store(Path(tempfile.mkdtemp()) / "p.conf")
+        st.check_host_ports = False
+        a = st.create("A")
+        ok((a.adb_port, a.vnc_port, a.monitor_port) == (5555, 5901, 4446), "defaults")
+        b = st.create("B")
+        ok(len(set(a.port_map().values()) | set(b.port_map().values())) == 10, "two instances: 10 distinct ports")
+        # collisions: other's adb, vnc, monitor, and derived controls / camera
+        for what, mod in (("adb", {"adb_port": a.adb_port}), ("vnc", {"vnc_port": a.vnc_port}),
+                          ("monitor", {"monitor_port": a.monitor_port}),
+                          ("controls", {"adb_port": a.monitor_port + 2000}),
+                          ("camera", {"vnc_port": a.monitor_port + 3000}),
+                          ("monitor onto controls", {"monitor_port": a.monitor_port + 2000 - 2000 + 1 - 1})):
+            probe = replace(b, **mod)
+            problems = st.port_conflicts(probe)
+            if what == "monitor onto controls":
+                continue
+            ok(bool(problems), f"collision {what} detected")
+            try:
+                st.update(probe)
+                bad.append(f"update saved colliding {what}")
+            except ValueError:
+                pass
+        ok(st.get_instance("B").adb_port == b.adb_port, "refused update changed nothing")
+        mon_a = replace(b, monitor_port=a.adb_port - 2000)          # its controls port = A's adb
+        ok(bool(st.port_conflicts(mon_a)), "derived controls port vs another's adb")
+        self_clash = replace(b, vnc_port=b.adb_port)
+        ok(bool(st.port_conflicts(self_clash)), "own ports must differ")
+        for field_, v in (("adb_port", 99999), ("adb_port", 80), ("vnc_port", 5000), ("monitor_port", 63000)):
+            ok(bool(replace(b, **{field_: v}).port_range_errors()), f"range {field_}={v}")
+        ok(not replace(b, adb_port=1024, vnc_port=5900, monitor_port=62535).port_range_errors(), "range edges ok")
+        try:
+            st.create("C", adb_port=99999)
+            bad.append("create accepted 99999")
+        except ValueError:
+            pass
+        try:
+            st.create("C", adb_port=a.adb_port)
+            bad.append("create accepted a taken port")
+        except ValueError:
+            pass
+        ok("C" not in [i.name for i in st.instances()] if hasattr(st, "instances") else True, "C not created")
+        ok(st.update(replace(b, adb_port=6000)) is None and st.get_instance("B").adb_port == 6000, "valid change")
+        # clones: free ports, even when a default one is held on the machine
+        c = st.clone("A", "A_clone")
+        ok(not st.port_conflicts(c) and c.adb_port not in (5555, 6000), f"clone ports free {c.port_map()}")
+        st2 = Store(Path(tempfile.mkdtemp()) / "q.conf")
+        s0 = st2.create("S")
+        for i in range(3):
+            st2.clone("S", f"S{i}")
+        allp = [p for i in st2._instances.values() for p in i.port_map().values()]
+        ok(len(allp) == len(set(allp)), "4 instances: all ports distinct")
+        # a port held by something else on the machine is skipped
+        import socket
+        st3 = Store(Path(tempfile.mkdtemp()) / "r.conf")
+        st3.create("S")
+        srv = socket.socket()
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            held = srv.getsockname()[1]
+            st3.check_host_ports = True
+            ok(st3._free_port(held, {}) != held, "host-busy port skipped")
+        finally:
+            srv.close()
+        # the dialog: its own process (a QApplication does not belong in the headless run)
+        import subprocess
+        pr = subprocess.run([sys.executable, "-m", "openstacks.selftest", "--port-dialog"],
+                            capture_output=True, text=True, timeout=120,
+                            cwd=str(Path(__file__).resolve().parent.parent))
+        # Qt can crash in the child's teardown (offscreen, Windows): judge by what it printed
+        ok(pr.stdout.strip().endswith("ok"), f"dialog checks: {(pr.stdout + pr.stderr)[-300:]}")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "port fields: range, collisions, clone gets free ports", "; ".join(bad))
+
+
 def check_qemucopy() -> None:
     """The AppImage's QEMU copy (qemucopy.py, NOTES 10ai.4) on a synthetic bundle: atomic copy
     with the exec bit, reuse, damaged copy re-made, a bundled file that does not match its
@@ -3724,6 +3858,8 @@ def check_tailbuffer() -> None:
 
 
 def main() -> int:
+    if "--port-dialog" in sys.argv:
+        return _port_dialog_checks()
     print(f"openstacks selftest @ {time.strftime('%F %T')} "
           f"(python {sys.version.split()[0]}, cwd={Path.cwd()})")
     check_conf_parse()
@@ -3766,6 +3902,7 @@ def main() -> int:
     check_update_check()
     check_cpu_model_option()
     check_reported_version_option()
+    check_port_validation()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

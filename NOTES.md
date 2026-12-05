@@ -3477,3 +3477,26 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   and the notification prompt, nothing tapped; `a13_brawl_logcat.txt`). Free Fire MAX reaches its login screen
   (`a13_freefiremax.png`) and Roblox its home screen (`a13_client.png`) after the change; no sign-in, nothing tapped.
 - Selftest: the 5.22.290 case now gets the lib and an unlisted hash is still refused; 5.21 and unknown builds get none.
+
+### 10ao.2 Port fields: validation, collisions, clones get free ports
+
+- **Symptoms.** Clicking into the pre-filled ADB port and typing appended (5555 + 5601 = `55555601`), `99999` was saved, and a clone
+  was given 5555/5901/4446 and then refused to start because another instance held them.
+- **Cause.** `apply_to` did `int(text)` and ignored errors; nothing checked range or collisions; `Store._next_port` only looked at
+  the same kind of port of the other *configured* instances (not the derived ones, not ports taken on the machine).
+- **Rules** (`config.py`): ADB and monitor ports 1024-65535 (below 1024 is privileged), VNC 5900-65535 (QEMU's display number is
+  port - 5900), the monitor port at most 62535 because the controls channel (monitor + 2000) and camera channel (monitor + 3000) are
+  derived from it. Integers only (`parse_port`: ASCII digits, no sign/space inside/decimals). A port may not equal another port of
+  the same instance, nor any port of any other instance, derived ports included (`Instance.port_map`, `Store.port_conflicts`).
+  `Instance.validate` reports range problems; `Store.update` refuses a port change that collides (ports that did not change are
+  not judged, so an old conf with an overlap can still be edited); `Store.create` refuses an explicit bad ADB port.
+- **UI.** The edit/new dialog's port field only takes up to five digits, selects its whole text when it gets focus, and `accept()`
+  shows "Invalid port" with the reason (range, not a number, "already used by instance X (monitor)") and does not close. Only the
+  ADB port is editable in the dialog; VNC and monitor ports exist only in `instances.conf` and are chosen by the store.
+- **Free ports.** New instances and clones pick ADB/VNC/monitor ports with `_free_port`/`_free_monitor`: skip everything any
+  instance uses (derived ports too) and anything bound on 127.0.0.1 right now (`qemu_engine._port_in_use`; the clone's monitor
+  candidate needs monitor, +2000 and +3000 all free). The New dialog suggests `Store.suggest_adb_port()`.
+- Selftest "port fields": bad texts, collisions with another instance's adb/vnc/monitor/controls/camera, own-port clashes, range
+  edges, refused updates leave the store unchanged, clones and three more clones get distinct ports, a listening port is skipped,
+  and the dialog (in a child process; Qt on offscreen) caps typing, takes digits only and refuses taken ports.
+- Not verified: the dialog by hand on screen (only offscreen Qt).

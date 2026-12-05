@@ -174,8 +174,8 @@ brackets). Move an item to NOTES when it lands.
   boot, which the per-boot adb-shell grant works around [10t].
 - **Hotfix data: untested corners** - the rules and the lib are refreshed from BlueStacks daily
   and on `--repatch`, the lib only when its hash is on `patches/assets/hpp_known_libs.json`
-  [10aj.2, 10aj.6]. Open: images from 5.22.296 (new Tiramisu64) ship libhpp v2.0.229, which no HPP game has
-  exercised; the known-lib list needs a line (and an OpenStacks release) per new BlueStacks lib, there is no
+  [10aj.2, 10aj.6]. Open: Tiramisu64 images from 5.22.290 and 5.22.296 ship libhpp v2.0.229 (Brawl Stars runs with it, 10ao.1; other HPP games
+  untested); the known-lib list needs a line (and an OpenStacks release) per new BlueStacks lib, there is no
   UI to force a refresh (`tools/hotfix_refresh.py --update`); rules gated on `prodversion_gte` 5.22+ stay
   off while we report 5.21.550 [10aj.5].
 - **houdini crashes loading a Minecraft world from an ARM-only APK** (#26) - a modded APK
@@ -201,4 +201,5 @@ brackets). Move an item to NOTES when it lands.
   `getdownloadnow` redirect).
 - **More cleanup** - Lawnchair is the default home screen only because it's the only one
   installed. Lawnchair 15 on Pie64 needs a build that fixes Android 9. System apps (e.g.
-  com.bluestacks.settings) would need a Root.vhd-level patch path [10r].
+  com.bluestacks.settings) would need a Root.vhd-level patch path [10r].- **WHPX xsave read on other CPUs** - the 10ao.5 fix retries with the size WHP reports (2472 B against CPUID's 2432 on a Ryzen
+  7 7800X3D). Not tried on an Intel host or an older Windows; watch the QEMU log for `failed to get xsave state: hr=...` [10ao.8.1].

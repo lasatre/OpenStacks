@@ -3453,3 +3453,238 @@ alone (a later ConfigureNotify with no change made the width drive and grew the 
 selftest gains cases the old rule fails: (542x400 from 1200x600, portrait) -> 225x400, old 542x964;
 (1500x820 from 1600x900, landscape) -> 1458x820, old 1500x844; a target under the minimum width -> 542x600,
 old 400x711; unchanged 542x600 -> kept, old 542x964.
+
+## 10ao. Fixes from the full Windows test of 0.5.0 (`fix-050`)
+
+Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidence/full-test/`.
+
+### 10ao.1 Tiramisu64 from 5.22.290 gets the pinned hotfix lib (Brawl Stars crash loop)
+
+- **Symptom.** Brawl Stars on the source Android 13 (image installed from client build 5.22.290) died in every app process
+  forked, SIGSEGV with fault address `0xdead0000` (`full-test/a13_brawl_fresh_logcat.txt`); an Android 13 made from 5.22.296 reached
+  the age gate.
+- **Cause.** Brawl Stars is an app on BlueStacks' hotfix list (10x), and on an Android 13 image the loader that expects the hook
+  library is present regardless of whether the library is. Batch D (10aj.6, M3) limited the 5.22-only Tiramisu64 lib (v2.0.229) to
+  images from client build >= 5.22.296 because no HPP game had run with it. Images from 5.22.290 therefore had the hook points but
+  no lib. Now that the 296-based image is seen working, that caution is moot.
+- **Fix.** `patches/_hpp.py` `FALLBACK_MIN_BUILD` is (5, 22, 290). The pin is unchanged: the lib is only shipped when its sha256 is on
+  `patches/assets/hpp_known_libs.json` (v2.0.229 is), unlisted libs still need `--accept-new-hpp-lib`. Images from older builds
+  (5.21.x) and unknown builds (empty `client_build`) stay as before: no 5.22-only lib. The state token includes the build, so the
+  dev Android 13 re-patched itself on its next start ("image patches updated"). 5.22.290 is the first build with Tiramisu64.
+- **Verified live** (source Android13, 5557; `fix-050/`): ramdisk `boot/ost/hpp/libhpp64.so` and the guest's `/data/downloads/.hpp`
+  copy both sha256 `ea862b69...` (`a13_hpp_state.txt`); `isHotFixApp` true for Brawl Stars (`a13_isHotFixApp.txt`); Brawl Stars
+  launched and stayed alive past 2 minutes with no `Fatal signal`/`dead0000` (`a13_brawl_t25/t85/t125.png`: loading bar 40 %
+  and the notification prompt, nothing tapped; `a13_brawl_logcat.txt`). Free Fire MAX reaches its login screen
+  (`a13_freefiremax.png`) and Roblox its home screen (`a13_client.png`) after the change; no sign-in, nothing tapped.
+- Selftest: the 5.22.290 case now gets the lib and an unlisted hash is still refused; 5.21 and unknown builds get none.
+
+### 10ao.2 Port fields: validation, collisions, clones get free ports
+
+- **Symptoms.** Clicking into the pre-filled ADB port and typing appended (5555 + 5601 = `55555601`), `99999` was saved, and a clone
+  was given 5555/5901/4446 and then refused to start because another instance held them.
+- **Cause.** `apply_to` did `int(text)` and ignored errors; nothing checked range or collisions; `Store._next_port` only looked at
+  the same kind of port of the other *configured* instances (not the derived ones, not ports taken on the machine).
+- **Rules** (`config.py`): ADB and monitor ports 1024-65535 (below 1024 is privileged), VNC 5900-65535 (QEMU's display number is
+  port - 5900), the monitor port at most 62535 because the controls channel (monitor + 2000) and camera channel (monitor + 3000) are
+  derived from it. Integers only (`parse_port`: ASCII digits, no sign/space inside/decimals). A port may not equal another port of
+  the same instance, nor any port of any other instance, derived ports included (`Instance.port_map`, `Store.port_conflicts`).
+  `Instance.validate` reports range problems; `Store.changed_port_problems` / `Store.update` judge only the ports that changed against the stored instance (10ao.8.2: the first
+  version judged all of them, which locked out any instance whose other ports already overlapped); `Store.create` refuses an explicit
+  bad ADB port. (`Store.update` compares with the stored object, so the manager checks `changed_port_problems(inst, work)` before it
+  copies the edit into the instance.)
+- **UI.** The edit/new dialog's port field only takes up to five digits, selects its whole text when it gets focus, and `accept()`
+  shows "Invalid port" with the reason (range, not a number, "already used by instance X (monitor)") and does not close. Only the
+  ADB port is editable in the dialog; VNC and monitor ports exist only in `instances.conf` and are chosen by the store.
+- **Free ports.** New instances and clones pick ADB/VNC/monitor ports with `_free_port`/`_free_monitor`: skip everything any
+  instance uses (derived ports too) and anything bound on 127.0.0.1 right now (`qemu_engine._port_in_use`; the clone's monitor
+  candidate needs monitor, +2000 and +3000 all free). The New dialog suggests `Store.suggest_adb_port()`.
+- Selftest "port fields": bad texts, collisions with another instance's adb/vnc/monitor/controls/camera, own-port clashes, range
+  edges, refused updates leave the store unchanged, clones and three more clones get distinct ports, a listening port is skipped,
+  and the dialog (in a child process; Qt on offscreen) caps typing, takes digits only and refuses taken ports.
+- Not verified: the dialog by hand on screen (only offscreen Qt).
+
+### 10ao.3 The status bar follows the selected tab
+
+- **Symptom.** With two instances open the status bar could read "Pie64 ... adb 5555" while the Android13 tab was in front
+  (`full-test/src_diag.png`).
+- **Cause.** Every `PlayerPane` connected `statusChanged` straight to the one shared status bar; a background tab's periodic adb
+  refresh (and its flash messages) overwrote whatever the tab in front had shown, and a tab switch did not redraw it.
+- **Fix** (`player.py`): a pane's status only reaches the bar while that pane is the current tab; `_on_current_tab` shows the new
+  tab's last status text at once. Side effect (review L10): a background tab's `flash` messages (rate-limited guest events, adb
+  state changes) no longer reach the status bar at all; they still go to its activity log.
+- **Verified** (`fix-050/status_check.py`, source app with Pie64 and Android13 open, tab switched every 12 s, bar sampled every
+  2 s for 36 s): the bar always named the tab in front (`item3_status_after.txt`). The failing state of 0.5.0 was not re-run
+  side by side; the cause is read from the code.
+
+### 10ao.4 Delete can remove the instance's disks
+
+- **Before.** Delete removed only the configuration; the data disk stayed in `instances/<name>/` with no way to remove it from the app.
+- **Now.** The confirmation has "Also delete this instance's disks and data (N GB)", off by default (disabled when there is
+  nothing to delete). `Store.delete(name, delete_data, running)` removes the configuration, after the data when asked (a failure there
+  leaves the configuration so it can be retried).
+- **Safety** (`config.py`): the folder is exactly `<instances dir>/<name>` (name must match the instance-name rule, its real path must
+  equal the real instances dir + name); a folder that is itself a symlink or a Windows junction/reparse point is refused; the walk
+  never follows links: a link inside is removed as a link (target untouched), and it is not counted in the size; a running instance is
+  refused (the manager checks before and after the dialog, the store checks again); a data disk configured outside the instance's
+  folder is not touched (only `<instances dir>/<name>` is). Read-only files are made writable to delete.
+- Selftest "delete with disks" uses a temp data dir with real junctions: size, running refused, default keeps disks, the checkbox
+  removes only that folder, an inner link's target and a linked instance folder's target survive, an outside data disk survives,
+  names like `..` are refused.
+- Not verified: the dialog by hand on screen.
+
+### 10ao.5 "failed to get xsave state: No error" at every stop (WHPX)
+
+- **Symptom.** `logs/<name>.qemu.log` had `qemu-system-x86_64.exe: failed to get xsave state: No error` once per vCPU at every stop
+  (hundreds of lines over a few weeks of runs).
+- **Where.** QEMU proper, `target/i386/whpx/whpx-all.c` `whpx_get_xsave_state` (not our CPUID 0xD patch from 10p). A temporary
+  diagnostic build printed `hr=0x80370301` (`WHV_E_INSUFFICIENT_BUFFER`), `written=2472`, `len=2432`: the buffer is sized from
+  CPUID 0xD sub-leaf 0 ECX (2432 bytes on this host) but `WHvGetVirtualProcessorState(XsaveState)` needs 2472 and reports the
+  size it wants. Upstream then reports `strerror(errno)` (errno is not set by a COM-style HRESULT, hence "No error"), returns
+  `-errno` = 0 (success), leaks the buffer, and the caller ignores the result: the guest's FPU/SSE/AVX state was never read back at
+  these syncs (the state QEMU held stayed stale).
+- **Fix.** `qemu/apply_to_tree.py` (`bst-patch: xsave get size`): on `WHV_E_INSUFFICIENT_BUFFER` with a plausible reported size
+  (<= 1 MiB) reallocate that size and ask once more. A remaining failure still prints, now with the HRESULT and sizes, frees the buffer and
+  returns `-EIO`. No change to the set path or the CPUID patch.
+- **Verified.** Built with `OST_NO_KILL=1` (`fix-050/qemu_build_xsave.log`). Android7: cold boot to `sys.boot_completed`, `stop`,
+  `cont`, `quit`: zero `xsave` lines in the QEMU log (`a7_qemu_after_xsave_fix.log`); the same sequence with the diagnostic build
+  printed three. Because the state is now really read back at those syncs, the later live runs in this batch (Android 13 games,
+  item 6 tests) double as a regression check.
+- Windows/WHPX only: the file is not built on Linux, so there is no Linux compile check for it.
+
+### 10ao.6 Player shortcuts while the keyboard focus is inside the native screen
+
+- **Symptom.** Ctrl+L / Ctrl+Shift+L did nothing with the focus in the native display; they worked with the focus on the Screen tab
+  (VNC) or elsewhere in the window.
+- **Reproduced** with real input (`fix-050/hotkey_check.py`: `SendInput` with scan codes, `KEYEVENTF_SCANCODE`, a mouse click into the
+  screen for the focus; Android7 and Android11): Ctrl+L, Ctrl+Shift+L, Ctrl+Shift+I opened nothing (`hotkey_before.txt`).
+- **Cause.** The native screen is QEMU's own child window inside the player. Keys typed into it go to QEMU's window procedure (and to
+  Xlib on Linux) and from there to the guest or the controls channel; Qt never sees them, so no `QAction` shortcut fires. This holds
+  for every shortcut of the player, not only these two.
+- **The shortcuts** (all `QAction`s of `PlayerWindow`): Ctrl+L open a web address in Android, Ctrl+Shift+L launch an app by package
+  name, Ctrl+Shift+R rotate, Ctrl+S screenshot, Ctrl+I install APK, Ctrl+Shift+F Files, Ctrl+Shift+I Import files, Ctrl+Shift+P pop
+  the screen out / back.
+- **Decision: they are reserved by the player.** The front-end tells QEMU its combinations over the controls channel (`hot <mods << 10 |
+  evdev> ...`, mods 1 Ctrl, 2 Shift, 4 Alt; up to 32; sent at each connect by `Engine.set_hotkeys`). `gr_render.c` `gr_input_key`
+  (the one place both the Win32 child window and the X11 path end up, in evdev codes) tracks the modifiers from the key stream, and a
+  press whose exact modifier set matches goes out as `Y <code>` (10ao.8.3; first `H <index>`, which collides with guestlink's
+  `H <id> <b64>` completions) instead of to the guest; its auto-repeats and its release are taken
+  too. The front-end triggers the `QAction` (`PlayerWindow._on_hotkey`, queued, so the dialog does not run inside the channel's read
+  slot). It also works from the popped-out screen window. The modifier keys themselves still reach the guest (a lone Ctrl does
+  nothing in Android); the letter does not. A plain letter, or any other modifier combination, is untouched.
+- **One exception, for games.** A plain Ctrl+key (not Ctrl+Shift) yields to the game controls when they map that key: Ctrl (crouch) +
+  S (back) in a shooter must not take a screenshot. Ctrl+Shift combinations are always the player's.
+- Windows: a key event that arrives with scan code 0 (injected by virtual key only) used to be dropped; the scan code is now derived
+  with `MapVirtualKeyW`, so such input reaches the guest or a shortcut like any other.
+- **Verified** on Android11 with the fixed build (`hotkey_check.py` + the guest's own `getevent`, `a11_getevent_hotkeys.txt`):
+  Ctrl+L opens "Open in Android", Ctrl+Shift+L "Launch app", Ctrl+Shift+I the import file dialog, the focus being re-clicked into the
+  screen before each chord; the guest saw 3 x LeftCtrl and 2 x LeftShift (down/up) and **no** L or I from the three chords, and
+  exactly one L (down/up) from the plain L pressed afterwards (no dialog). Linux: `gr_render.c`/`bst_vmsg.c` compile in
+  OpenStacksDev (`qemu_build_linux.log`); the X11 path shares `gr_input_key` and was not run there. Not run live: Ctrl+S, Ctrl+I,
+  Ctrl+Shift+R/F/P (same path, codes checked by the selftest), the controls yield rule.
+
+### 10ao.7 Game compatibility guide
+
+- `docs/game_compatibility.md` (linked from the README's feature list): a players' guide, plain language, with a game x Android
+  7/9/11/13 table (works / broken / untested + a note), general rules (ARM-only games and houdini, Free Fire on Android 13 #14,
+  emulator-refusing games, ARM-only Minecraft #26), which images get the app-patch library, how to pick an image and how to report a
+  game, then a short technical section. Everything is marked 0.5.0 / December 2026.
+- Source of the results: the full Windows test (`work/evidence/full-test/games_*.txt`, screenshots) plus the 10ao.1 re-check of Brawl
+  Stars, Free Fire MAX and Roblox on Android 13. A game/version not tried is "Untested", never guessed. Package names that the
+  test files do not show (Hide Ball) are left out of the table.
+- Keep it current: a new result is one table cell; a changed fix (e.g. #14, #26) changes the rules-of-thumb text.
+
+**10ao.5 addendum (regression run).** After the xsave fix, with the state really read back: Android13 cold boot, Brawl Stars alive after
+90 s and Free Fire MAX at its login screen after 60 s, no `Fatal signal` in logcat (`a13_regress.txt`, `a13_post_xsave_*.png`), and
+no `xsave` line in that instance's QEMU log over the boot, both games and a normal stop (`a13_qemu_after_xsave_fix.log`).
+
+## 10ao.8 Review fixes for fix-050
+
+### 10ao.8.1 `apply_to_tree.py`: line endings, failing hunks, the xsave write-back (review H1, L9)
+
+- **H1.** The CPUID 0xD hunk read and wrote `whpx-all.c` in text mode: on Windows that turned the file's LF into CRLF, and the 10ao.5
+  xsave hunk (read with `newline=""`) then no longer matched its LF anchors, printed a WARNING and exited 0. The dev tree was
+  already patched, so only a fresh tree showed it (CI would have shipped without the xsave fix). Now every whpx hunk reads and
+  writes through `read_lf`/`write_lf` (match on LF text, write back with the file's own line ending), each hunk has its own "already
+  patched" marker (`Rcx == 0 /* bst-patch */`, `bst-patch: xsave get size`, `bst-patch: xsave unread`), and a hunk that does not
+  apply is a failure: `fail()` collects it and `main()` returns 1 (`build.cmd`/`build.sh` stop on it). The main-loop warnings
+  went through `fail()` too.
+- **Verified** on a fresh copy of `deps/qemu-11.1.0.tar.xz` unpacked in a temp dir, with the MSYS2 ucrt64 Python (the CI one): all
+  three whpx hunks apply, the file stays LF, a second run is idempotent (`fresh_tree_apply1.txt`, `fresh_tree_apply2.txt`); a tree with
+  an anchor broken on purpose gives `FAILED: ... hunk not found`, exit 1.
+- **L9.** If the xsave read fails for real (not the size case, which retries) QEMU's copy of the vCPU's FPU/SSE/AVX state is stale and
+  the next register write would have pushed it into the guest. A per-vCPU flag (`bst_xsave_unread`) is set on a failed read
+  (or failed decompact), cleared on a good one, and `whpx_set_xsave_state` is skipped while it is set.
+- **Only seen on one CPU.** The 2432 vs 2472 byte sizes were measured on an AMD Ryzen 7 7800X3D (Windows 11, WHPX). The retry takes
+  the size from the API, so it should hold on other CPUs, but no Intel host was tried (BACKLOG).
+
+### 10ao.8.2 Port edits on instances whose ports already overlap; start-up repair; delete safety (review M2, L8)
+
+- **M2.** The dialog's `port_problem` and `Store.update` judged all five ports, so a 0.5.0 clone (the defaults, same as the original)
+  could not be edited at all, not even its RAM, and an out-of-range VNC/monitor port (only settable in `instances.conf`) blocked every
+  edit with no UI to fix it. Now only ports that changed are judged (`Store.changed_port_problems(old, new)`; the dialog skips an
+  unchanged ADB port; the manager filters the unchanged range errors out of `validate()`), and a rejected store update shows the
+  reason instead of raising out of the slot.
+- **Repair.** `Store.repair_ports(is_running)` runs when the manager starts: instances are taken oldest folder first (the folder's
+  creation time; a clone is newer; name as the tie-break), and an instance whose port clashes with an earlier one (derived controls
+  and camera ports included), with its own other ports, or is out of range gets free ports for exactly the clashing kinds (the ADB
+  port is kept when it is not the one in conflict). An instance that is running is left alone (QEMU holds its ports; it is tried
+  again at the next start). The conf is saved and the status bar says what changed. Live (`overlap_edit_check.txt`, temp conf,
+  offscreen manager): with the clone marked running the repair skips it and the Edit flow saves a RAM change (no error box); with
+  nothing running the clone got ADB 5555 -> 5558, VNC 70000 -> 5902, monitor 4446 -> 4447, the older instance kept its ports, all ports distinct and valid.
+- **L8, delete.** The data-folder delete is also refused when another instance's name differs only by case (on Windows they share
+  the folder) and when another instance's `data_disk` lies inside the folder; an empty folder can be removed (the checkbox is enabled
+  whenever the folder exists); the dialog shows the exact folder path (text and tooltip), also when `instances_dir` is not the default;
+  running is re-checked right before the delete (the store takes the state at call time). Selftest cases for each.
+
+### 10ao.8.3 Shortcuts: protocol, acting pane, yield rule, VK-only keys (review M3, M4, L6, L7)
+
+- **L6.** The out line was `H <index>`, which collides with guestlink's `H <id> <b64>` hcall completions (a two-field `H 26` would
+  have been taken for shortcut 26). It is now `Y <code>` with the combination's code (`mods << 10 | evdev`), the front-end keeps a
+  code -> key sequence map (no positional list, so an invalid entry cannot shift the others) and accepts exactly two fields; QEMU's
+  `hot` parser takes only codes with a known modifier set and a key below 768. Selftest feeds `Y`/`H` lines to a real `Engine`.
+- **M3.** A shortcut typed in a popped-out screen acted on the tab in front. `_on_hotkey` now runs the action with the sending pane
+  (`PlayerWindow._acting_pane`, consumed by `_with_pane`). Live (`hotkey2_result.txt`, Android11 + Android13 open, Android13 in
+  front): Ctrl+L in the main tab acted on Android13; with Android11's screen popped out, Ctrl+L typed into it acted on Android11.
+- **M4.** The yield rule was only for plain Ctrl+key. It now applies to any modifier set: a combination goes to the game when its
+  controls map the letter or any modifier held (Ctrl crouch + Shift sprint + R is not a rotate). Live: Ctrl+Shift+R rotated with
+  nothing mapped, and did not with `cap 19` (R) or `cap 42 54` (Shift) set on the controls channel (rotate calls 1, then still 1).
+  The 10ao.6 sentence that Ctrl+Shift is always the player's is superseded by this.
+- **L7.** Scan code 0 (VK-only injection): `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` with the 0xE0 prefix as the extended bit.
+  Measured: for the arrow/navigation VKs it returns the numpad scan code without the prefix (arrows arrived as KP4/KP6/KP8/KP7/KPDOT
+  with the first version of the fix), so the extended VKs (PgUp..Down, Insert, Delete, PrtSc, right Ctrl/Alt, numpad divide,
+  NumLock, Win keys, Apps) are marked extended by VK. Live with `WM_KEYDOWN`, lParam 0 (`a11_getevent_vk.txt`): Left, Up, Right, Down,
+  Home, End, PgUp, PgDn, Insert, Delete and A arrived in the guest as KEY_LEFT ... KEY_DELETE and KEY_A.
+- Linux: both QEMU files compile in OpenStacksDev (`qemu_build_linux_review.log`); the review's xsave work is Windows only.
+
+### 10ao.8.4 Compatibility guide corrections (review M5)
+
+- Draw Car: the crash with the Kotlin assertion is the Android 9 result (`games_p9.txt`); on Android 11 the log has the same error and
+  the process showed nothing (0 frames), so both are "broken", worded as such. Hide Ball is `com.hide.ball.mod` and only its
+  notification prompt was seen (downgraded from "works"). Minecraft on Android 13 is "Untested" (the #26 guess removed). The Android 13
+  patch library row says an instance with no recorded download build gets none.
+- Free Fire India retested on the fixed Android13 (`a13_ffi_retest.png`, `a13_ffi_retest_logcat.txt`): it still dies with
+  `SIGSEGV 0xdead1007` in `UnityMain` (pid 3627) and the launcher comes back, so the missing patch lib was not the cause; the table says
+  broken on 13 and no longer ties it to the lib.
+
+## 10ao.9 Re-review fixes: repair order, creation stamp, small items
+
+- **Repair cascade (M-a).** `repair_ports` built its free-port pool from the instances already handled only, so a port picked for an
+  older instance could be one a newer, healthy instance already used (A: VNC 70000 -> 5901, then B: 5901 -> 5902), and with B running A
+  could be given B's port. The pool is now every other instance's current ports plus what is already accepted, and running
+  instances are accepted first (stopped ones give way to them, whatever their age), then the rest oldest first. Reviewer's PoC
+  (`cascade2.py`): A gets 5902, B untouched, with B stopped or running (`cascade2_after.txt`). It is a selftest case now, with the
+  running-newer-keeps case. (So in `overlap_edit_check.txt` the instance marked running keeps 5555 and the stopped original moves.)
+- **Creation stamp (M-b).** `st_ctime` changes on Linux when the folder's contents change and folder-less instances sorted last. The
+  conf now has `created` (epoch seconds), set at create and clone. Instances without one get it in `repair_ports`: the folder's
+  birth time when the OS has it for all of them (Windows), otherwise the order of their ADB ports (stamps 1, 2, ..., older than anything
+  made later); it is saved with the repair.
+- **Repair notice (L-b).** Besides the status bar: each changed instance's activity log gets the line, and a non-modal dialog lists
+  what moved (a changed ADB port breaks `adb connect` lines). If the conf cannot be saved the in-memory ports and stamps are put back
+  and the message says nothing was changed.
+- **L-a** `changed_port_problems` reports each own-port clash once (sorted pair, set). **L-d** delete is also refused when another
+  instance's shared folder lies inside the folder, and a relative `data_disk` is resolved against the instances dir and the assets
+  dir. **L-e** `_on_hotkey` and its queued call check the pane is still a tab. **L-f** Draw Car row: Android 9 and 11 both "the app's own
+  Kotlin error, comes back showing nothing".
+- **L-c** a reset-level register write (`level >= WHPX_LEVEL_RESET_STATE`) clears `bst_xsave_unread` (hunk `bst-patch: xsave reset`),
+  verified on a fresh tree with the ucrt64 Python (all four whpx hunks, idempotent; `fresh_tree_apply_review2.txt`) and built.
+  **L-g** the Kconfig/meson appends and the top `meson.build` write keep LF (`newline="\n"`); the fresh tree's files are plain LF.

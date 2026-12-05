@@ -14,6 +14,28 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+FAILED: list = []
+
+
+def fail(msg: str) -> None:
+    """A hunk that did not apply is an error: the build must not go on with a half-patched tree."""
+    print("WARNING: " + msg)
+    FAILED.append(msg)
+
+
+def read_lf(path: str):
+    """(text with LF endings, original line ending). Text mode would turn a LF file into CRLF on
+    Windows when written back, and later hunks would no longer match their LF anchors."""
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        t = f.read()
+    return t.replace("\r\n", "\n"), ("\r\n" if "\r\n" in t else "\n")
+
+
+def write_lf(path: str, text: str, eol: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace("\n", eol) if eol != "\n" else text)
+
 DEFAULT_TREE = os.path.normpath(os.path.join(HERE, "..", "deps", "qemu-11.1.0"))
 
 SOURCES = ["bst_vmsg.c", "bst_pgaipc.c", "bst_audio.c", "bst_camera.c", "bst_camera_conv.h", "ost_chan_auth.h", "ost_gcal_typed.h",
@@ -92,7 +114,7 @@ def main() -> int:
     with open(kconfig_path, "r", encoding="utf-8") as f:
         kconfig = f.read()
     if "config VMMDEV" not in kconfig:
-        with open(kconfig_path, "r+", encoding="utf-8") as f:
+        with open(kconfig_path, "r+", encoding="utf-8", newline="\n") as f:
             kconfig = f.read()
             if "config BST_VMSG" not in kconfig:
                 f.write(KCONFIG_BLOCK)
@@ -107,7 +129,7 @@ def main() -> int:
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "CONFIG_VMMDEV" not in meson:
-        with open(meson_path, "r+", encoding="utf-8") as f:
+        with open(meson_path, "r+", encoding="utf-8", newline="\n") as f:
             meson = f.read()
             if "CONFIG_BST_VMSG" not in meson:
                 f.write(MESON_BLOCK)
@@ -123,7 +145,7 @@ def main() -> int:
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "gr_render.c" not in meson:
-        with open(meson_path, "a", encoding="utf-8") as f:
+        with open(meson_path, "a", encoding="utf-8", newline="\n") as f:
             f.write("system_ss.add(when: 'CONFIG_BST_PGAIPC', "
                     "if_true: files('gr_render.c'))\n")
         print("patched hw/misc/meson.build (gr_render.c line)")
@@ -135,13 +157,13 @@ def main() -> int:
     with open(kconfig_path, "r", encoding="utf-8") as f:
         kconfig = f.read()
     if "config BST_CAMERA" not in kconfig:
-        with open(kconfig_path, "a", encoding="utf-8") as f:
+        with open(kconfig_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(BST_CAMERA_KCONFIG)
         print("patched hw/misc/Kconfig (BST_CAMERA block)")
     with open(meson_path, "r", encoding="utf-8") as f:
         meson = f.read()
     if "bst_camera.c" not in meson:
-        with open(meson_path, "a", encoding="utf-8") as f:
+        with open(meson_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(BST_CAMERA_MESON)
         print("patched hw/misc/meson.build (bst_camera.c line)")
     else:
@@ -157,7 +179,7 @@ def main() -> int:
     if ("# " + hook) not in topm and hook in topm:
         topm = topm.replace(
             hook, "# [bst-patch] needs Developer Mode on Windows; disabled\n# " + hook, 1)
-        with open(top, "w", encoding="utf-8") as f:
+        with open(top, "w", encoding="utf-8", newline="\n") as f:
             f.write(topm)
         print("patched meson.build (symlink-install-tree postconf disabled)")
     else:
@@ -171,19 +193,135 @@ def main() -> int:
     # (initramfs sh jumps to 0). Phase 78.
     whpx = os.path.join(tree, "target", "i386", "whpx", "whpx-all.c")
     if os.path.exists(whpx):
-        with open(whpx, "r", encoding="utf-8") as f:
-            src = f.read()
+        src, eol = read_lf(whpx)
         old = ("                if (vcpu->exit_ctx.CpuidAccess.Rcx == 1\n"
                "                    || vcpu->exit_ctx.CpuidAccess.Rcx == 2) {")
         new = ("                if (vcpu->exit_ctx.CpuidAccess.Rcx == 0 /* bst-patch */\n"
                "                    || vcpu->exit_ctx.CpuidAccess.Rcx == 1) {")
-        if old in src:
-            with open(whpx, "w", encoding="utf-8") as f:
-                f.write(src.replace(old, new, 1))
+        if "Rcx == 0 /* bst-patch */" in src:
+            print("whpx-all.c CPUID 0xD hunk already patched")
+        elif old in src:
+            write_lf(whpx, src.replace(old, new, 1), eol)
             print("patched target/i386/whpx/whpx-all.c (CPUID 0xD sub-leaf 0 dynamic)")
         else:
-            print("whpx-all.c already patched" if "bst-patch" in src
-                  else "WARNING: whpx-all.c CPUID 0xD hunk not found")
+            fail("whpx-all.c CPUID 0xD hunk not found")
+
+    # WHPX xsave read: whpx_get_xsave_state sizes its buffer from CPUID 0xD sub-leaf 0 ECX (the
+    # host's non-compacted maximum, 2432 B here) but WHvGetVirtualProcessorState(XsaveState)
+    # wants a few bytes more (2472): it answered WHV_E_INSUFFICIENT_BUFFER (0x80370301) with the
+    # needed size in BytesWritten, upstream printed "failed to get xsave state: No error" (errno
+    # was never set) once per vCPU at every stop, returned success and leaked the buffer, and the
+    # guest's FPU/SSE/AVX state was never read back. Retry once with the size the call reports;
+    # a real failure still prints, with the HRESULT, and frees the buffer. NOTES 10ao.5.
+    if os.path.exists(whpx):
+        src, eol = read_lf(whpx)
+        old_get = (
+            "    xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "    memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "\n"
+            "    if (!whpx_is_legacy_os()) {\n"
+            "        hr = whp_dispatch.WHvGetVirtualProcessorState(\n"
+            "            whpx->partition, cpu->cpu_index,\n"
+            "            WHvVirtualProcessorStateTypeXsaveState,\n"
+            "            xsavec_buf,\n"
+            "            xsavec_buf_len, &bytes_written);")
+        new_get = (
+            "    xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "    memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "    bool bst_retried = false; /* bst-patch: xsave get size */\n"
+            "\n"
+            "bst_xsave_again:\n"
+            "    if (!whpx_is_legacy_os()) {\n"
+            "        hr = whp_dispatch.WHvGetVirtualProcessorState(\n"
+            "            whpx->partition, cpu->cpu_index,\n"
+            "            WHvVirtualProcessorStateTypeXsaveState,\n"
+            "            xsavec_buf,\n"
+            "            xsavec_buf_len, &bytes_written);")
+        old_err = (
+            "    if (FAILED(hr) || bytes_written == 0) {\n"
+            "        error_report(\"failed to get xsave state: %s\", strerror(errno));\n"
+            "        return -errno;\n"
+            "    }\n"
+            "\n"
+            "    ret = decompact_xsave_area(")
+        new_err = (
+            "    if (!bst_retried && hr == (HRESULT)0x80370301 /* WHV_E_INSUFFICIENT_BUFFER */\n"
+            "        && bytes_written > xsavec_buf_len && bytes_written <= (1u << 20)) {\n"
+            "        bst_retried = true;\n"
+            "        qemu_vfree(xsavec_buf);\n"
+            "        xsavec_buf_len = bytes_written;\n"
+            "        xsavec_buf = qemu_memalign(page, xsavec_buf_len);\n"
+            "        memset(xsavec_buf, 0, xsavec_buf_len);\n"
+            "        goto bst_xsave_again;\n"
+            "    }\n"
+            "    if (FAILED(hr) || bytes_written == 0) {\n"
+            "        error_report(\"failed to get xsave state: hr=0x%lx, %u bytes (buffer %zu)\",\n"
+            "                     (long)hr, (unsigned)bytes_written, xsavec_buf_len);\n"
+            "        qemu_vfree(xsavec_buf);\n"
+            "        return -EIO;\n"
+            "    }\n"
+            "\n"
+            "    ret = decompact_xsave_area(")
+        if "bst-patch: xsave get size" in src:
+            print("whpx-all.c xsave get already patched")
+        elif old_get in src and old_err in src:
+            write_lf(whpx, src.replace(old_get, new_get, 1).replace(old_err, new_err, 1), eol)
+            print("patched target/i386/whpx/whpx-all.c (xsave state read: retry with the reported size)")
+        else:
+            fail("whpx-all.c xsave get hunk not found")
+
+    # WHPX xsave write-back: when the read above fails for real (not the size case it retries),
+    # QEMU's copy of the vCPU's FPU/SSE/AVX state is stale; the next register write would push
+    # that stale state into the guest. Remember the failed read per vCPU and skip the write then
+    # (the hypervisor keeps the real state). NOTES 10ao.5.
+    if os.path.exists(whpx):
+        src, eol = read_lf(whpx)
+        pairs = [
+            ("static size_t whpx_get_xsave_max_len(void)\n{",
+             "static bool bst_xsave_unread[1024]; /* bst-patch: xsave unread */\n\n"
+             "static size_t whpx_get_xsave_max_len(void)\n{"),
+            ("        qemu_vfree(xsavec_buf);\n        return -EIO;\n",
+             "        qemu_vfree(xsavec_buf);\n"
+             "        bst_xsave_unread[cpu->cpu_index & 1023] = true;\n"
+             "        return -EIO;\n"),
+            ("\n    ret = decompact_xsave_area(xsavec_buf, xsavec_buf_len, env);\n"
+             "    qemu_vfree(xsavec_buf);\n    if (ret < 0) {\n"
+             "        error_report(\"failed to decompact xsave area\");\n",
+             "\n    ret = decompact_xsave_area(xsavec_buf, xsavec_buf_len, env);\n"
+             "    qemu_vfree(xsavec_buf);\n"
+             "    bst_xsave_unread[cpu->cpu_index & 1023] = ret < 0;\n    if (ret < 0) {\n"
+             "        error_report(\"failed to decompact xsave area\");\n"),
+            ("            whpx_set_xsave_state(cpu);\n        } else {",
+             "            if (!bst_xsave_unread[cpu->cpu_index & 1023]) {\n"
+             "                whpx_set_xsave_state(cpu);\n"
+             "            }\n        } else {"),
+        ]
+        if "bst-patch: xsave unread" in src:
+            print("whpx-all.c xsave write-back guard already patched")
+        elif all(src.count(a) == 1 for a, _ in pairs):
+            for a, b in pairs:
+                src = src.replace(a, b, 1)
+            write_lf(whpx, src, eol)
+            print("patched target/i386/whpx/whpx-all.c (no stale xsave write-back after a failed read)")
+        else:
+            fail("whpx-all.c xsave write-back hunk not found: " +
+                 str([a[:30] for a, _ in pairs if src.count(a) != 1]))
+
+    # A reset-level register write (machine reset, vCPU reset) makes QEMU's state the truth
+    # again: forget a failed xsave read so the write above is not skipped for good.
+    if os.path.exists(whpx):
+        src, eol = read_lf(whpx)
+        a = "            if (!bst_xsave_unread[cpu->cpu_index & 1023]) {\n"
+        b = ("            if (level >= WHPX_LEVEL_RESET_STATE) { /* bst-patch: xsave reset */\n"
+             "                bst_xsave_unread[cpu->cpu_index & 1023] = false;\n"
+             "            }\n" + a)
+        if "bst-patch: xsave reset" in src:
+            print("whpx-all.c xsave reset hunk already patched")
+        elif "bst-patch: xsave unread" in src and src.count(a) == 1:
+            write_lf(whpx, src.replace(a, b, 1), eol)
+            print("patched target/i386/whpx/whpx-all.c (xsave unread flag cleared on a reset write)")
+        else:
+            fail("whpx-all.c xsave reset hunk not found")
 
     # Windows main loop: slirp's sockets are polled with one select() whose fd_set
     # holds FD_SETSIZE (64 with MinGW) sockets, and FD_SET silently skips the rest.
@@ -199,7 +337,7 @@ def main() -> int:
         if "bst-patch: big fd_set" in src:
             print("util/main-loop.c already patched")
         elif start < 0 or end < 0:
-            print("WARNING: util/main-loop.c select() block not found")
+            fail("util/main-loop.c select() block not found")
         else:
             block = src[start:end]
             reps = [
@@ -214,7 +352,7 @@ def main() -> int:
             ]
             missing = [a for a, _ in reps if a not in block]
             if missing:
-                print(f"WARNING: util/main-loop.c hunks not found: {missing}")
+                fail(f"util/main-loop.c hunks not found: {missing}")
             else:
                 for a, b in reps:
                     block = block.replace(a, b)
@@ -301,6 +439,9 @@ def main() -> int:
             f.write(src)
         print("patched chardev/char-socket.c (shutdown before close)")
 
+    if FAILED:
+        print(f"FAILED: {len(FAILED)} hunk(s) did not apply: " + "; ".join(FAILED))
+        return 1
     print("done - now run configure and ninja")
     return 0
 

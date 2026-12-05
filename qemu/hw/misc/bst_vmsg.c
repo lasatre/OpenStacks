@@ -105,6 +105,7 @@ typedef struct BstVmsgConn {
 #define VMSG_PUSH_SLOTS         64
 #define VMSG_PUSH_MAX           132             /* touch frame = largest */
 #define VMSG_TOUCH_SLOTS        16
+#define VMSG_HOTKEYS            32      /* player shortcuts the front-end may register */
 #define VMSG_GCAL_SLOTS         32
 #define VMSG_TZ_MAX             64      /* IANA zone id, with NUL */
 #define VMSG_GCAL_WORDS         16      /* opcode, length, up to 14 arguments */
@@ -204,6 +205,8 @@ typedef struct BstVmsgState {
     char gp_native_pkg[160];
     uint64_t capkeys[12];           /* evdev codes 0..767 the front-end maps */
     unsigned capbtn;                /* OST_BTN_* */
+    uint16_t hotkeys[VMSG_HOTKEYS];  /* player shortcuts: mods << 10 | evdev ("hot" line) */
+    unsigned nhot;
 
     /* host props served to the guest's bstconf (GetProps) */
     char *props;            /* extra 'k=v;k=v' (later lines win) */
@@ -1259,6 +1262,25 @@ bool ost_input_wants_key(unsigned evdev)
            (g_vmsg->capkeys[evdev / 64] >> (evdev % 64) & 1);
 }
 
+/* Player shortcuts (Ctrl+L ...). The front-end can't see keys typed into our window (it is a
+ * foreign window), so it hands over the combinations: "hot <mods << 10 | evdev> ..." with mods
+ * 1 ctrl, 2 shift, 4 alt, at most VMSG_HOTKEYS. Returns the combination's code when this key
+ * with exactly these modifiers is one of them (it goes back as "Y <code>"), else 0.
+ * NOTES 10ao.6, 10ao.8.3. */
+unsigned ost_input_hotkey(unsigned evdev, unsigned mods)
+{
+    if (!ost_input_connected()) {
+        return 0;
+    }
+    unsigned code = (mods << 10) | evdev;
+    for (unsigned i = 0; i < g_vmsg->nhot; i++) {
+        if (g_vmsg->hotkeys[i] == code) {
+            return code;
+        }
+    }
+    return 0;
+}
+
 unsigned ost_input_buttons(void)
 {
     return ost_input_connected() ? g_vmsg->capbtn : 0;
@@ -1426,6 +1448,7 @@ static void ost_input_reset(BstVmsgState *s)
     }
     memset(s->capkeys, 0, sizeof(s->capkeys));
     s->capbtn = 0;
+    s->nhot = 0;
     bst_vmsg_gp_reset(s);
     gr_set_pointer_lock(false);
     if (any) {
@@ -1553,7 +1576,20 @@ static void ost_input_line(BstVmsgState *s, char *l)
         }
         return;
     }
-    if (!strncmp(l, "cap", 3)) {                 /* cap <evdev...>: keys to capture */
+    if (!strncmp(l, "hot ", 4) || !strcmp(l, "hot")) {   /* hot <mods<<10|evdev...>: player shortcuts */
+        char *p = l + 3, *end;
+        s->nhot = 0;
+        while (s->nhot < VMSG_HOTKEYS) {
+            long c = strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            if (c > 0 && (c & 1023) > 0 && (c & 1023) < 768 && (c >> 10) < 8) {
+                s->hotkeys[s->nhot++] = (uint16_t)c;
+            }
+            p = end;
+        }
+    } else if (!strncmp(l, "cap", 3)) {                 /* cap <evdev...>: keys to capture */
         char *p = l + 3, *end;
         memset(s->capkeys, 0, sizeof(s->capkeys));
         for (;;) {

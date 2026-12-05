@@ -1366,6 +1366,7 @@ class PlayerWindow(QMainWindow):
     def __init__(self, store: Store, parent=None):
         super().__init__(parent)
         self.store = store
+        self._acting_pane = None            # set while a shortcut from a screen runs (10ao.8.3)
         from . import hotfix
         hotfix.configure(store.global_settings)      # online_refresh / follow_lib_updates (10aj.6)
         self.setWindowTitle("OpenStacks Player")
@@ -1566,6 +1567,29 @@ class PlayerWindow(QMainWindow):
         super().changeEvent(ev)
 
     # -- pane helpers -----------------------------------------------------------------
+    def _host_actions(self) -> list:
+        """The window's actions that have a shortcut (Ctrl+L, Ctrl+S, Ctrl+Shift+R ...)."""
+        return [a for a in self.actions() if not a.shortcut().isEmpty()]
+
+    def _on_hotkey(self, pane, seq: str) -> None:
+        """QEMU saw a registered shortcut typed into the screen of `pane` (NOTES 10ao.6)."""
+        if self.tabs.indexOf(pane) < 0:                # closed meanwhile
+            return
+        if pane is not self.current_pane() and pane.screen_window is None:
+            return
+        for a in self._host_actions():
+            if a.shortcut().toString() == seq:
+                def run(a=a, pane=pane) -> None:
+                    if self.tabs.indexOf(pane) < 0:    # closed before the queued call ran
+                        return
+                    self._acting_pane = pane           # the pane that sent it, not the tab in front
+                    try:
+                        a.trigger()
+                    finally:
+                        self._acting_pane = None
+                QTimer.singleShot(0, run)              # not inside the channel's read slot
+                return
+
     def current_pane(self) -> Optional[PlayerPane]:
         w = self.tabs.currentWidget()
         return w if isinstance(w, PlayerPane) else None
@@ -1585,7 +1609,8 @@ class PlayerWindow(QMainWindow):
         m.exec(bar.mapToGlobal(pos))
 
     def _with_pane(self, method: str) -> None:
-        pane = self.current_pane()
+        pane = self._acting_pane or self.current_pane()     # a shortcut typed into a popped-out screen
+        self._acting_pane = None
         if pane is None:
             self.statusBar().showMessage("No instance tab focused.", 3000)
             return
@@ -1741,6 +1766,8 @@ class PlayerWindow(QMainWindow):
             self._save_geometry(self._geo_pane)
         self._with_pane("refresh_adb")
         pane = self.current_pane()
+        if pane is not None and pane._status:
+            self.statusBar().showMessage(pane._status)       # this tab's text, at once
         self._show_mic()
         self._show_cam()
         if pane is not None and pane.controls is not None:
@@ -2029,9 +2056,16 @@ class PlayerWindow(QMainWindow):
                 self.tabs.setCurrentIndex(i)
                 return w
         pane = PlayerPane(inst, self.store, self)
+        # only the tab in front writes to the shared status bar (a background tab's refresh
+        # used to overwrite it with its own instance, NOTES 10ao.3)
         pane.statusChanged.connect(
-            lambda text: self.statusBar().showMessage(text))
+            lambda text, p=pane: self.statusBar().showMessage(text) if p is self.current_pane() else None)
         pane.micChanged.connect(lambda on, live, p=pane: self._on_mic_changed(p))
+        if pane.controls is not None:
+            # keys typed into the native screen never reach Qt: QEMU is told the shortcuts
+            eng = pane.controls.engine
+            eng.set_hotkeys([a.shortcut().toString() for a in self._host_actions()])
+            eng.hotkey.connect(lambda seq, p=pane: self._on_hotkey(p, seq))
         pane.camChanged.connect(lambda p=pane: self._on_mic_changed(p))
         pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)
         i = self.tabs.addTab(pane, QIcon(), inst.name)

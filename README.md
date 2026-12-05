@@ -43,6 +43,7 @@ As is made clear by the commit history, this project was built entirely by AI, j
 - File transfer, APK install and drag & drop
 - One-click root with Magisk
 - Full ADB access
+- A [game compatibility guide](docs/game_compatibility.md): which Android version to pick for which game
 
 <p align="center">
   <img alt="Instance manager" src="docs/screenshots/manager.png" width="370">

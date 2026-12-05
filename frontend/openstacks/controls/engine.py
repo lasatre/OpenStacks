@@ -57,12 +57,14 @@ class Engine(QObject):
     changed = Signal()               # controls loaded / aim mode toggled (overlay redraw)
     routing = Signal(str)            # where the gamepads go now (padnative.describe)
     home = Signal()                  # Guide pressed while the pads go to Android (NOTES 10af.5)
+    hotkey = Signal(str)             # a player shortcut typed into the screen window (NOTES 10ao.6)
 
     def __init__(self, port: int, parent=None, token=None):
         super().__init__(parent)
         self.ch = InputChannel(port, self, token=token)
         self.ch.line.connect(self._on_line)
         self.ch.connected.connect(self._on_connected)
+        self._hot: dict[int, str] = {}            # mods << 10 | evdev -> key sequence, given to QEMU
         self.ch.disconnected.connect(self.release_all)
         self.ch.disconnected.connect(lambda: setattr(self, "qemu_focus", False))
         self.pads = Gamepads()
@@ -374,7 +376,38 @@ class Engine(QObject):
         self.ch.flush()
         self.changed.emit()
 
+    # ------------------------------------------------------------------ player shortcuts
+    @staticmethod
+    def hot_code(seq: str) -> int:
+        """'Ctrl+Shift+L' -> mods << 10 | evdev (mods: 1 ctrl, 2 shift, 4 alt); 0 when it is not
+        a modifier combination of one known key."""
+        parts = [p.strip() for p in seq.split("+")]
+        bits = {"ctrl": 1, "shift": 2, "alt": 4}
+        mods = 0
+        for m in parts[:-1]:
+            if m.lower() not in bits:
+                return 0
+            mods |= bits[m.lower()]
+        codes = keys.evdev_codes(parts[-1]) if parts and parts[-1] else ()
+        return (mods << 10 | codes[0]) if mods and codes else 0
+
+    def set_hotkeys(self, seqs) -> None:
+        """The player's own shortcuts. Keys typed into the QEMU window never reach Qt, so QEMU
+        is told the combinations and answers `H <n>` instead of passing the key to the guest."""
+        self._hot = {}
+        for s in seqs:
+            c = self.hot_code(s)
+            if c and c not in self._hot:
+                self._hot[c] = s
+        self._send_hot()
+
+    def _send_hot(self) -> None:
+        if self.ch.is_open:
+            self.ch.send("hot " + " ".join(str(c) for c in self._hot))
+            self.ch.flush()
+
     def _on_connected(self) -> None:
+        self._send_hot()                 # a new QEMU knows none
         self._caps = None
         self._native_mouse = None
         self.qemu_focus = False          # a (re)started QEMU says F 1 itself when it has focus
@@ -529,7 +562,10 @@ class Engine(QObject):
         p = line.split()
         kind = p[0]
         try:
-            if kind == "K":
+            if kind == "Y":                      # "Y <code>": a registered player shortcut (not "H": that
+                if len(p) == 2 and int(p[1]) in self._hot:        # is guestlink's hcall completion)
+                    self.hotkey.emit(self._hot[int(p[1])])
+            elif kind == "K":
                 for n in keys.names_for_code(int(p[1])):
                     self.dispatch(n, p[2] == "1")
             elif kind == "B":

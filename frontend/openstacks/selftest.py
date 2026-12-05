@@ -30,6 +30,7 @@ What is covered:
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 import re
 import subprocess
 import sys
@@ -2874,18 +2875,26 @@ def check_hotfix_refresh() -> None:
             served["ver"] = "v9.9.9"
             # Tiramisu64: the 5.22-only lib only for images from a 5.22.296+ build
             open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
-            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
-            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
-               "Tiramisu64 from 5.22.290: no lib: " + msg)
             msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.21.550.1031")
-            ok("serves no hotfix lib" in msg, "Tiramisu64 from 5.21: no lib")
+            ok("serves no hotfix lib" in msg and hpp.lib_cached("Tiramisu64") is None,
+               "Tiramisu64 from 5.21: no lib: " + msg)
+            ok(not hpp.fallback_allowed("") and not hpp.fallback_allowed("5.22.289.1000")
+               and hpp.fallback_allowed("5.22.290.1031"), "fallback gate: unknown/older no, 5.22.290 yes")
+            msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.290.1031")
+            ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.290.1031"),
+               "Tiramisu64 from 5.22.290: pinned lib (10ao.1): " + msg)
+            # unlisted hash still refused for these images (the pin is unchanged)
+            open(klist, "w").write(json.dumps({"Tiramisu64": {}}))
+            ok(hpp.shippable_lib("Tiramisu64", "5.22.290.1031") is None, "5.22.290: unlisted lib not shipped")
+            open(klist, "w").write(json.dumps({"Tiramisu64": {"v9.9.9": sha}}))
+            shutil.rmtree(hpp.lib_dir("Tiramisu64"), ignore_errors=True)
             msg = hpp.refresh_lib("Tiramisu64", force=True, client_build="5.22.296.1002")
             ok("updated" in msg and hpp.lib_cached("Tiramisu64", "5.22.296.1002"), "Tiramisu64 from 5.22.296: lib")
-            ok(hpp.lib_cached("Tiramisu64", "5.22.290.1031") is None
+            ok(hpp.lib_cached("Tiramisu64", "5.22.289.1000") is None
                and hpp.lib_cached("Tiramisu64", "") is None
                and hpp.lib_cached("Tiramisu64") is not None,
                "a fallback lib in the cache is not used for older Tiramisu64 images")
-            ok(hpp.state_token("Tiramisu64", "5.22.290.1031") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
+            ok(hpp.state_token("Tiramisu64", "5.22.289.1000") != hpp.state_token("Tiramisu64", "5.22.296.1002"),
                "state token differs by build (older image re-patches back to no lib)")
 
             def odd(url, dl, follow=True, limit=0):
@@ -3205,6 +3214,399 @@ def check_reported_version_option() -> None:
         import traceback
         bad.append(f"exception {e!r} {traceback.format_exc()[-200:]}")
     _record(FAIL if bad else PASS, "per-instance reported BlueStacks version", "; ".join(bad))
+
+
+def _port_dialog_checks() -> int:
+    """Run by check_port_validation in a child process: the edit dialog's port field."""
+    import os
+    import tempfile
+    from .config import Store
+    bad: list[str] = []
+
+    def _ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    st = Store(Path(tempfile.mkdtemp()) / "d.conf")
+    st.check_host_ports = False
+    a = st.create("A")
+    st.create("B")
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtTest import QTest
+    from .manager import InstanceEditDialog
+    app = QApplication([])
+    d = InstanceEditDialog(st.get_instance("B"), None, store=st)
+    for text, want in (("6001", False), ("5555", True), ("99999", True), ("", True)):
+        d.ed_adbport.setText(text)
+        _ok(bool(d.port_problem()) == want, f"dialog {text!r}: {d.port_problem()!r}")
+    d.ed_adbport.setText("")
+    QTest.keyClicks(d.ed_adbport, "55555601")
+    _ok(len(d.ed_adbport.text()) <= 5 and d.ed_adbport.text().isdigit(), f"typing is capped: {d.ed_adbport.text()!r}")
+    d.ed_adbport.setText("")
+    QTest.keyClicks(d.ed_adbport, "12ab3")
+    _ok(d.ed_adbport.text() == "123", f"digits only: {d.ed_adbport.text()!r}")
+    dn = InstanceEditDialog(None, None, suggested_adb_port=st.suggest_adb_port(), store=st)
+    _ok(dn.port_problem() == "", "new dialog suggestion is free")
+    dn.ed_adbport.setText(str(a.adb_port))
+    _ok("already used" in dn.port_problem(), "new dialog: taken port refused")
+    # the unchanged ADB port of an instance whose other ports overlap is not judged (10ao.8.2)
+    d2 = InstanceEditDialog(st.get_instance("B"), None, store=st)
+    _ok(d2.port_problem() == "", f"unchanged port: {d2.port_problem()!r}")
+    # the shortcut line from QEMU: "Y <code>" only; "H <id> ..." (guest-call completions) is not one
+    from .controls.engine import Engine
+    eng = Engine(65000)
+    got: list[str] = []
+    eng.hotkey.connect(got.append)
+    eng.set_hotkeys(["Ctrl+L", "Ctrl+Shift+L", "Bogus"])
+    for line in ("Y 1062", "Y 3110", "Y 3110 x", "H 26", "H 1062", "H 1062 AAAA", "Y 1", "Y x", "Y"):
+        eng._on_line(line)
+    _ok(got == ["Ctrl+L", "Ctrl+Shift+L"], f"engine shortcut lines: {got}")
+    print("; ".join(bad) or "ok", flush=True)
+    os._exit(1 if bad else 0)
+
+
+def check_port_validation() -> None:
+    """Port fields (NOTES 10ao.2): range, integers only, collisions with other instances' ports
+    including the derived controls/camera ports, clones get free ports, edit dialog refuses."""
+    import tempfile
+    from .config import Store, parse_port
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        for t in ("55555601", "99999", "1023", "0", "", "55a5", "-5", "5555.0", "٥٥٥٥"):
+            try:
+                parse_port(t, "ADB port")
+                bad.append(f"accepted {t!r}")
+            except ValueError:
+                pass
+        ok(parse_port(" 5555 ", "x") == 5555 and parse_port("1024", "x") == 1024
+           and parse_port("65535", "x") == 65535, "valid ports")
+        st = Store(Path(tempfile.mkdtemp()) / "p.conf")
+        st.check_host_ports = False
+        a = st.create("A")
+        ok((a.adb_port, a.vnc_port, a.monitor_port) == (5555, 5901, 4446), "defaults")
+        b = st.create("B")
+        ok(len(set(a.port_map().values()) | set(b.port_map().values())) == 10, "two instances: 10 distinct ports")
+        # collisions: other's adb, vnc, monitor, and derived controls / camera
+        for what, mod in (("adb", {"adb_port": a.adb_port}), ("vnc", {"vnc_port": a.vnc_port}),
+                          ("monitor", {"monitor_port": a.monitor_port}),
+                          ("controls", {"adb_port": a.monitor_port + 2000}),
+                          ("camera", {"vnc_port": a.monitor_port + 3000}),
+                          ("monitor onto controls", {"monitor_port": a.monitor_port + 2000 - 2000 + 1 - 1})):
+            probe = replace(b, **mod)
+            problems = st.port_conflicts(probe)
+            if what == "monitor onto controls":
+                continue
+            ok(bool(problems), f"collision {what} detected")
+            try:
+                st.update(probe)
+                bad.append(f"update saved colliding {what}")
+            except ValueError:
+                pass
+        ok(st.get_instance("B").adb_port == b.adb_port, "refused update changed nothing")
+        mon_a = replace(b, monitor_port=a.adb_port - 2000)          # its controls port = A's adb
+        ok(bool(st.port_conflicts(mon_a)), "derived controls port vs another's adb")
+        self_clash = replace(b, vnc_port=b.adb_port)
+        ok(bool(st.port_conflicts(self_clash)), "own ports must differ")
+        for field_, v in (("adb_port", 99999), ("adb_port", 80), ("vnc_port", 5000), ("monitor_port", 63000)):
+            ok(bool(replace(b, **{field_: v}).port_range_errors()), f"range {field_}={v}")
+        ok(not replace(b, adb_port=1024, vnc_port=5900, monitor_port=62535).port_range_errors(), "range edges ok")
+        try:
+            st.create("C", adb_port=99999)
+            bad.append("create accepted 99999")
+        except ValueError:
+            pass
+        try:
+            st.create("C", adb_port=a.adb_port)
+            bad.append("create accepted a taken port")
+        except ValueError:
+            pass
+        ok("C" not in [i.name for i in st.instances()] if hasattr(st, "instances") else True, "C not created")
+        ok(st.update(replace(b, adb_port=6000)) is None and st.get_instance("B").adb_port == 6000, "valid change")
+        # clones: free ports, even when a default one is held on the machine
+        c = st.clone("A", "A_clone")
+        ok(not st.port_conflicts(c) and c.adb_port not in (5555, 6000), f"clone ports free {c.port_map()}")
+        st2 = Store(Path(tempfile.mkdtemp()) / "q.conf")
+        s0 = st2.create("S")
+        for i in range(3):
+            st2.clone("S", f"S{i}")
+        allp = [p for i in st2._instances.values() for p in i.port_map().values()]
+        ok(len(allp) == len(set(allp)), "4 instances: all ports distinct")
+        # a port held by something else on the machine is skipped
+        import socket
+        st3 = Store(Path(tempfile.mkdtemp()) / "r.conf")
+        st3.create("S")
+        srv = socket.socket()
+        try:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            held = srv.getsockname()[1]
+            st3.check_host_ports = True
+            ok(st3._free_port(held, {}) != held, "host-busy port skipped")
+        finally:
+            srv.close()
+        # 0.5.0 clones: the same ports as another instance (and some out of range). They can still be
+        # edited (a RAM change saves), and the start-up repair gives the later one free ports.
+        st4 = Store(Path(tempfile.mkdtemp()) / "s.conf")
+        st4.check_host_ports = False
+        st4.global_settings.instances_dir = tempfile.mkdtemp(prefix="ostrep_")
+        o = st4.create("Orig")
+        (Path(st4.global_settings.instances_dir) / "Orig").mkdir()          # the older folder
+        time.sleep(0.05)
+        for n in ("Clone1", "Clone2"):
+            (Path(st4.global_settings.instances_dir) / n).mkdir()
+        before = dict(o.port_map())
+        o.created = 1000.0
+        c1 = replace(o, name="Clone1")
+        c2 = replace(o, name="Clone2", vnc_port=70000, monitor_port=100)
+        c1.created, c2.created = 2000.0, 3000.0
+        st4._instances["Clone1"], st4._instances["Clone2"] = c1, c2
+        for n in ("Clone1", "Clone2"):
+            cur = st4.get_instance(n)
+            st4.update(replace(cur, ram_mb=2048))             # no exception
+            ok(st4.get_instance(n).ram_mb == 2048, f"{n}: RAM change saved with clashing ports")
+        try:
+            st4.update(replace(st4.get_instance("Clone1"), adb_port=o.vnc_port))
+            bad.append("changing to a taken ADB port was accepted")
+        except ValueError:
+            pass
+        msgs = st4.repair_ports(lambda n: False)
+        allp = [p for i in st4._instances.values() for p in i.port_map().values()]
+        ok(len(msgs) == 2 and len(allp) == len(set(allp)) and not any(i.validate() for i in st4._instances.values()),
+           f"repair: {msgs} ports {allp}")
+        ok(st4.get_instance("Orig").port_map() == before, "repair: the oldest instance keeps its ports")
+        ok(st4.repair_ports(lambda n: False) == [], "repair is a one-time thing")
+        st5 = Store(Path(tempfile.mkdtemp()) / "t.conf")
+        st5.check_host_ports = False
+        a5 = st5.create("A5")
+        st5._instances["B5"] = replace(a5, name="B5")
+        a5_adb = a5.adb_port
+        msgs5 = st5.repair_ports(lambda n: n == "B5")
+        ok(len(msgs5) == 1 and msgs5[0].startswith("A5") and st5.get_instance("B5").adb_port == a5_adb
+           and st5.get_instance("A5").adb_port != a5_adb, f"repair leaves a running instance alone: {msgs5}")
+        # the review's cascade PoC: A (older, VNC out of range) must not take B's port, B must not change,
+        # and with B running A must not take B's ports either
+        for running in (set(), {"B"}):
+            sc = Store(Path(tempfile.mkdtemp()) / "s.conf")
+            sc.check_host_ports = False
+            sc.global_settings.instances_dir = tempfile.mkdtemp()
+            ra = sc.create("A")
+            time.sleep(0.02)
+            rb = sc.create("B")
+            sc._instances["A"] = replace(ra, vnc_port=70000)
+            sc._instances["B"] = replace(rb, vnc_port=5901, adb_port=5565, monitor_port=4456)
+            bports = dict(sc._instances["B"].port_map())
+            sc.repair_ports(lambda n: n in running)
+            allc = [p for i in sc._instances.values() for p in i.port_map().values()]
+            ok(sc.get_instance("B").port_map() == bports, f"cascade {running}: B untouched")
+            ok(len(allc) == len(set(allc)) and not sc.get_instance("A").validate(),
+               f"cascade {running}: A valid and distinct {sc.get_instance('A').port_map()}")
+        # stopped instances give way to running ones whatever their age
+        sr = Store(Path(tempfile.mkdtemp()) / "r.conf")
+        sr.check_host_ports = False
+        old_ = sr.create("Old")
+        time.sleep(0.02)
+        new_ = sr.create("New")
+        sr._instances["New"] = replace(new_, adb_port=old_.adb_port, vnc_port=old_.vnc_port, monitor_port=old_.monitor_port)
+        old_adb = old_.adb_port
+        sr.repair_ports(lambda n: n == "New")
+        ok(sr.get_instance("New").adb_port == old_adb and sr.get_instance("Old").adb_port != old_adb,
+           "a running newer instance keeps its ports, the stopped older one moves")
+        # creation stamps: new ones get one; legacy ones are backfilled by ADB port order and persisted
+        ok(old_.created > 1e9 and new_.created >= old_.created, "created stamp at create")
+        cl = sr.clone("Old", "OldClone")
+        ok(cl.created >= new_.created, "created stamp at clone")
+        sg = Store(Path(tempfile.mkdtemp()) / "g.conf")
+        sg.check_host_ports = False
+        sg.global_settings.instances_dir = tempfile.mkdtemp()
+        g1 = sg.create("G1")
+        g2 = sg.create("G2")
+        g1.created = g2.created = 0.0
+        g2.adb_port, g1.adb_port = 5556, 5600
+        sg.repair_ports(lambda n: False)
+        ok(0 < sg.get_instance("G2").created < sg.get_instance("G1").created < 1000, "legacy stamps follow ADB port order")
+        sg2 = Store(sg.path)
+        ok(sg2.get_instance("G1").created == sg.get_instance("G1").created, "created round-trips in the conf")
+        # a conf that cannot be saved: nothing stays changed in memory
+        sf = Store(Path(tempfile.mkdtemp()) / "f.conf")
+        sf.check_host_ports = False
+        fa = sf.create("FA")
+        sf._instances["FB"] = replace(fa, name="FB")
+        before2 = dict(sf._instances["FB"].port_map())
+        sf.save = lambda: (_ for _ in ()).throw(OSError("disk full"))
+        msg2 = sf.repair_ports(lambda n: False)
+        ok(sf._instances["FB"].port_map() == before2 and msg2 and "could not save" in msg2[0], f"failed save reverted: {msg2}")
+        # messages are not repeated
+        pm = replace(fa, vnc_port=fa.adb_port)
+        pr = st.changed_port_problems(fa, pm)
+        ok(len(pr) == len(set(pr)), f"no duplicate messages {pr}")
+        # the dialog: its own process (a QApplication does not belong in the headless run)
+        import subprocess
+        pr = subprocess.run([sys.executable, "-m", "openstacks.selftest", "--port-dialog"],
+                            capture_output=True, text=True, timeout=120,
+                            cwd=str(Path(__file__).resolve().parent.parent))
+        # Qt can crash in the child's teardown (offscreen, Windows): judge by what it printed
+        ok(pr.stdout.strip().endswith("ok"), f"dialog checks: {(pr.stdout + pr.stderr)[-300:]}")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "port fields: range, collisions, clone gets free ports", "; ".join(bad))
+
+
+def check_delete_instance_data() -> None:
+    """Delete with disks (NOTES 10ao.4) on a temp data dir: only the instance's own folder goes,
+    links/junctions are never followed, a running instance is refused, the size is reported."""
+    import os
+    import tempfile
+    from .config import Store
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    def link(src: Path, target: Path) -> bool:
+        try:
+            os.symlink(target, src, target_is_directory=True)
+            return True
+        except (OSError, NotImplementedError):
+            if sys.platform != "win32":
+                return False
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", str(src), str(target)],
+                               capture_output=True)
+            return r.returncode == 0
+    try:
+        base = Path(tempfile.mkdtemp(prefix="ostdel_"))
+        inst_dir, outside = base / "instances", base / "outside"
+        outside.mkdir()
+        (outside / "precious.txt").write_text("keep")
+        st = Store(base / "c.conf")
+        st.global_settings.instances_dir = str(inst_dir)
+        st.check_host_ports = False
+        for n in ("A", "B", "C", "D"):
+            st.create(n)
+            (inst_dir / n / "tmp").mkdir(parents=True)
+            (inst_dir / n / "Data.vhdx").write_bytes(b"x" * (3 << 20))
+            (inst_dir / n / "tmp" / "vl.1").write_bytes(b"y" * 1000)
+        ok(st.instance_data_size("A") == (3 << 20) + 1000, f"size {st.instance_data_size('A')}")
+        try:
+            st.delete("A", delete_data=True, running=True)
+            bad.append("running instance deleted")
+        except ValueError:
+            pass
+        ok("A" in [i for i in st._instances] and (inst_dir / "A" / "Data.vhdx").exists(), "running: nothing removed")
+        freed = st.delete("A")
+        ok(freed == 0 and (inst_dir / "A" / "Data.vhdx").exists() and "A" not in st._instances,
+           "default: config only, disks stay")
+        # the checkbox on: only B's folder
+        freed = st.delete("B", delete_data=True)
+        ok(freed == (3 << 20) + 1000 and not (inst_dir / "B").exists() and (inst_dir / "C").exists()
+           and (inst_dir / "A").exists(), f"B's folder only, freed {freed}")
+        # a link inside the folder is removed as a link, its target survives
+        if link(inst_dir / "C" / "tmp" / "lnk", outside):
+            st.delete("C", delete_data=True)
+            ok(not (inst_dir / "C").exists() and (outside / "precious.txt").exists(),
+               "link inside: target untouched")
+        else:
+            bad.append("could not make a link for the test")
+        # the instance's own folder is a link out: refused, nothing followed
+        import shutil
+        shutil.rmtree(inst_dir / "D")
+        if link(inst_dir / "D", outside):
+            ok(st.instance_dir("D") is None and st.instance_data_size("D") == 0, "linked folder: not an instance dir")
+            st.delete("D", delete_data=True)
+            ok((outside / "precious.txt").exists(), "linked folder: target untouched")
+            try:
+                os.unlink(inst_dir / "D")
+            except OSError:
+                os.rmdir(inst_dir / "D")
+        else:
+            bad.append("could not make a folder link for the test")
+        # names that differ only by case share a folder on Windows; another instance's data disk inside the folder
+        st.create("Gam")
+        st.create("gam")
+        (inst_dir / "Gam").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Gam", delete_data=True)
+            bad.append("case-clash instance deleted its folder")
+        except ValueError:
+            pass
+        ok((inst_dir / "Gam").exists() and "Gam" in st._instances, "case clash: nothing removed")
+        st.create("Host")
+        st.create("Guest", data_disk=str(inst_dir / "Host" / "Data.vhdx"))
+        (inst_dir / "Host").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host", delete_data=True)
+            bad.append("folder holding another instance's data disk deleted")
+        except ValueError:
+            pass
+        ok((inst_dir / "Host").exists(), "foreign data disk inside: folder kept")
+        st.create("Host2")
+        st.create("Guest2", data_disk="Host2/Data.vhdx")                 # relative: resolved against the instances dir
+        (inst_dir / "Host2").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host2", delete_data=True)
+            bad.append("folder holding another instance's relative data disk deleted")
+        except ValueError:
+            pass
+        st.create("Host3")
+        st.create("Guest3", shared_folder=str(inst_dir / "Host3" / "share"))
+        (inst_dir / "Host3").mkdir(parents=True, exist_ok=True)
+        try:
+            st.delete("Host3", delete_data=True)
+            bad.append("folder holding another instance's shared folder deleted")
+        except ValueError:
+            pass
+        ok((inst_dir / "Host2").exists() and (inst_dir / "Host3").exists(), "relative data disk / shared folder inside: kept")
+        st.create("Empty")
+        (inst_dir / "Empty").mkdir(parents=True, exist_ok=True)
+        ok(st.instance_dir("Empty") is not None and st.delete("Empty", delete_data=True) == 0
+           and not (inst_dir / "Empty").exists(), "an empty folder is removed")
+        # custom data disk outside the instances dir is not touched; odd names are refused
+        e = st.create("E", data_disk=str(outside / "Data.vhdx"))
+        (outside / "Data.vhdx").write_bytes(b"z")
+        st.delete("E", delete_data=True)
+        ok((outside / "Data.vhdx").exists() and (outside / "precious.txt").exists(), "outside data disk kept")
+        for odd in ("..", ".", "a/../../outside", ""):
+            ok(st.instance_dir(odd) is None, f"refused name {odd!r}")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "delete with disks: own folder only, no links followed", "; ".join(bad))
+
+
+def check_player_hotkeys() -> None:
+    """Player shortcuts typed into the native screen (NOTES 10ao.6): the front-end's combination
+    -> "hot" code mapping that QEMU matches (mods << 10 | evdev), for every shortcut the player
+    window defines."""
+    from .controls.engine import Engine
+    bad: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+    try:
+        hc = Engine.hot_code
+        ok(hc("Ctrl+L") == (1 << 10 | 38), f"Ctrl+L {hc('Ctrl+L')}")
+        ok(hc("Ctrl+Shift+L") == (3 << 10 | 38), "Ctrl+Shift+L")
+        ok(hc("Ctrl+Alt+S") == (5 << 10 | 31), "Ctrl+Alt+S")
+        ok(hc("Ctrl+Shift+R") == (3 << 10 | 19) and hc("Ctrl+Shift+I") == (3 << 10 | 23), "R, I")
+        ok(hc("L") == 0 and hc("") == 0 and hc("Ctrl+") == 0 and hc("Meta+L") == 0 and hc("Ctrl+Nope") == 0,
+           "no modifier / unknown key / unknown modifier: 0")
+        import re
+        src = (Path(__file__).parent / "player.py").read_text(encoding="utf-8")
+        seqs = set(re.findall(r'"(Ctrl\+(?:Shift\+)?[A-Z])"', src))
+        ok({"Ctrl+L", "Ctrl+Shift+L", "Ctrl+S", "Ctrl+I", "Ctrl+Shift+R", "Ctrl+Shift+F", "Ctrl+Shift+I",
+            "Ctrl+Shift+P"} <= seqs, f"player shortcuts found {sorted(seqs)}")
+        ok(all(hc(q) for q in seqs), f"every player shortcut has a code: {[q for q in seqs if not hc(q)]}")
+        ok(len({hc(q) for q in seqs}) == len(seqs), "codes are distinct")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"exception {e!r} {traceback.format_exc()[-300:]}")
+    _record(FAIL if bad else PASS, "player shortcuts: combination codes for the native screen", "; ".join(bad))
 
 
 def check_qemucopy() -> None:
@@ -3716,6 +4118,8 @@ def check_tailbuffer() -> None:
 
 
 def main() -> int:
+    if "--port-dialog" in sys.argv:
+        return _port_dialog_checks()
     print(f"openstacks selftest @ {time.strftime('%F %T')} "
           f"(python {sys.version.split()[0]}, cwd={Path.cwd()})")
     check_conf_parse()
@@ -3758,6 +4162,9 @@ def main() -> int:
     check_update_check()
     check_cpu_model_option()
     check_reported_version_option()
+    check_port_validation()
+    check_delete_instance_data()
+    check_player_hotkeys()
     check_hotfix_refresh()
     check_home_rotation()
     check_guestlink_helpers()

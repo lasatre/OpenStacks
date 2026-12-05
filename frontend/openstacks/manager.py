@@ -15,6 +15,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from dataclasses import replace
 from typing import Optional
 
 from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
@@ -127,13 +128,31 @@ class _ThumbThread(QThread):
 
 # -- dialogs ------------------------------------------------------------------------
 
+class _PortEdit(QLineEdit):
+    """Digits only, at most five of them, and the whole value is selected when it gets focus (a
+    click into the pre-filled port used to append: 5555 + 5601 = 55555601, NOTES 10ao.2)."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        from PySide6.QtCore import QRegularExpression
+        from PySide6.QtGui import QRegularExpressionValidator
+        self.setMaxLength(5)
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,5}"), self))
+
+    def focusInEvent(self, e) -> None:
+        super().focusInEvent(e)
+        QTimer.singleShot(0, self.selectAll)
+
+
 class InstanceEditDialog(QDialog):
     """Create / edit an instance (name, cpus, ram, dpi, resolution, adb port,
     pci device set flags, extra -append tokens)."""
 
     def __init__(self, inst: Instance | None = None, parent=None,
-                 suggested_adb_port: int = 5555):
+                 suggested_adb_port: int = 5555, store: Store | None = None):
         super().__init__(parent)
+        self._store = store
+        self._inst = inst
         self.setWindowTitle("Edit instance" if inst else "New instance")
         i = inst or Instance()
         form = QFormLayout(self)
@@ -173,7 +192,9 @@ class InstanceEditDialog(QDialog):
         self.sp_dpi.setValue(i.dpi)
         form.addRow("DPI", self.sp_dpi)
 
-        self.ed_adbport = QLineEdit(str(i.adb_port if inst else suggested_adb_port))
+        self.ed_adbport = _PortEdit(str(i.adb_port if inst else suggested_adb_port))
+        self.ed_adbport.setToolTip("1024-65535, not used by another instance (the monitor, game "
+                                   "controls and camera ports of other instances count too)")
         form.addRow("ADB host port", self.ed_adbport)
 
         self.ed_devices = QLineEdit(i.devices)
@@ -321,6 +342,32 @@ class InstanceEditDialog(QDialog):
         bb.rejected.connect(self.reject)
         form.addRow(bb)
 
+    def port_problem(self) -> str:
+        """Empty when the ADB port is fine, else the message to show (nothing is saved then)."""
+        from .config import parse_port
+        try:
+            port = parse_port(self.ed_adbport.text(), "ADB port")
+        except ValueError as e:
+            return str(e)
+        if self._store is None:
+            return ""
+        if self._inst is not None and port == self._inst.adb_port:
+            return ""                    # not changed: not judged (its other ports may already overlap)
+        if self._inst is None:
+            # a new instance: its VNC/monitor ports are chosen at creation, so judge only ADB
+            who = self._store._taken_ports().get(port)
+            return f"ADB port {port} is already used by {who}" if who else ""
+        probe = replace(self._inst, adb_port=port)
+        return "\n".join(self._store.changed_port_problems(self._inst, probe))
+
+    def accept(self) -> None:
+        msg = self.port_problem()
+        if msg:
+            QMessageBox.critical(self, "Invalid port", msg)
+            self.ed_adbport.setFocus()
+            return
+        super().accept()
+
     def _pick_share(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Folder to share with Android",
                                              self.ed_share.text().strip())
@@ -336,7 +383,7 @@ class InstanceEditDialog(QDialog):
         try:
             inst.adb_port = int(self.ed_adbport.text().strip())
         except ValueError:
-            pass
+            pass                     # accept() has refused anything that is not a valid port
         inst.devices = self.ed_devices.text().strip()
         inst.extra_append = self.ed_append.text().strip()
         inst.renderer = self.cb_renderer.currentData()
@@ -374,6 +421,12 @@ class ManagerWindow(QMainWindow):
         hotfix.configure(self.store.global_settings)    # online_refresh etc. for image installs too
         self.statusMsg.connect(lambda m: self.statusBar().showMessage(m, 15000))
         qemu_engine.status = self.statusMsg.emit
+        try:                    # a 0.5.0 clone got another instance's ports (NOTES 10ao.8)
+            fixed = self.store.repair_ports(qemu_engine.is_running)
+        except (ValueError, OSError):
+            fixed = []
+        if fixed:
+            self._announce_port_repair(fixed)
         self.setWindowTitle("OpenStacks")
         self.resize(560, 660)
 
@@ -569,6 +622,25 @@ class ManagerWindow(QMainWindow):
         item = self.list.currentItem()
         return item.data(Qt.UserRole) if item else None
 
+    def _announce_port_repair(self, msgs: list[str]) -> None:
+        """Status bar, each instance's activity log, and one dialog (not modal) listing what moved:
+        a changed ADB port breaks `adb connect` lines and scripts (NOTES 10ao.9)."""
+        from . import activity
+        for m in msgs:
+            name, _, text = m.partition(": ")
+            if name in self.store._instances:
+                activity.append(name, text)
+        QTimer.singleShot(0, lambda: self.statusBar().showMessage("; ".join(msgs), 20000))
+
+        def show() -> None:
+            box = QMessageBox(QMessageBox.Information, "Ports changed", "Some instances shared ports "
+                              "with another instance and were given new ones:", QMessageBox.Ok, self)
+            box.setInformativeText("\n".join(msgs) + "\n\nIf you connect to an instance with adb or "
+                                   "another tool, use its new ADB port (shown in the list).")
+            box.setAttribute(Qt.WA_DeleteOnClose)
+            box.show()
+        QTimer.singleShot(300, show)
+
     def _is_running(self, name: str) -> bool:
         return qemu_engine.is_running(name)
 
@@ -743,21 +815,45 @@ class ManagerWindow(QMainWindow):
         name = self._selected_name()
         if not name:
             return
-        if QMessageBox.question(self, "Delete instance",
-                                f"Delete configuration '{name}'?\n(disks are NOT deleted)") \
-                == QMessageBox.Yes:
-            if self._is_running(name):
-                QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
-                return
-            try:
-                self.store.delete(name)
-            except KeyError as e:
-                QMessageBox.critical(self, "Delete failed", str(e))
+        if self._is_running(name):
+            QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
+            return
+        size = self.store.instance_data_size(name)
+        box = QMessageBox(QMessageBox.Question, "Delete instance",
+                          f"Delete the instance '{name}'?", QMessageBox.Yes | QMessageBox.No,
+                          self)
+        box.setDefaultButton(QMessageBox.No)
+        box.setInformativeText("Its configuration is removed. Its disks and data stay on the "
+                               "computer unless you tick the box below.")
+        gb = size / 2**30
+        label = (f"Also delete this instance's disks and data ({gb:.1f} GB)" if size >= 2**20
+                 else "Also delete this instance's disks and data")
+        ck = QCheckBox(label)
+        ck.setChecked(False)
+        folder = self.store.instance_dir(name)
+        ck.setEnabled(folder is not None)         # an empty folder can go too
+        if folder is not None:
+            ck.setToolTip(str(folder))
+            box.setInformativeText(box.informativeText() +
+                                   f"\n\nFolder: {folder}\nOnly this folder is touched.")
+        box.setCheckBox(ck)
+        if box.exec() != QMessageBox.Yes:
+            return
+        if self._is_running(name):                 # it may have been started meanwhile
+            QMessageBox.warning(self, "Running", f"Stop '{name}' before deleting.")
+            return
+        try:
+            freed = self.store.delete(name, delete_data=ck.isChecked(),
+                                     running=self._is_running(name))
+            if freed:
+                self.statusBar().showMessage(f"{name}: deleted, {freed / 2**30:.1f} GB freed", 8000)
+        except (KeyError, ValueError, OSError) as e:
+            QMessageBox.critical(self, "Delete failed", str(e))
         self.refresh()
 
     def _new(self) -> None:
-        dlg = InstanceEditDialog(suggested_adb_port=self.store._next_port(5555, "adb_port"),
-                                 parent=self)
+        dlg = InstanceEditDialog(suggested_adb_port=self.store.suggest_adb_port(),
+                                 parent=self, store=self.store)
         if dlg.exec() != QDialog.Accepted:
             return
         inst = Instance()
@@ -860,14 +956,15 @@ class ManagerWindow(QMainWindow):
         if not name:
             return
         inst = self.store.get_instance(name)
-        dlg = InstanceEditDialog(inst, self)
+        dlg = InstanceEditDialog(inst, self, store=self.store)
         dlg.ed_name.setDisabled(True)     # rename not offered (ports/engines indirection)
         if dlg.exec() != QDialog.Accepted:
             return
-        from dataclasses import fields, replace
+        from dataclasses import fields
         work = replace(inst)                 # validate a copy: a rejected dialog changes nothing
         dlg.apply_to(work)
-        errs = work.validate()
+        errs = [e for e in work.validate() if e not in work.port_range_errors()]
+        errs += self.store.changed_port_problems(inst, work)
         if errs:
             QMessageBox.critical(self, "Invalid", "\n".join(errs))
             return
@@ -889,7 +986,11 @@ class ManagerWindow(QMainWindow):
                          != (inst.shared_folder, inst.shared_folder_ro))
         for f in fields(work):
             setattr(inst, f.name, getattr(work, f.name))
-        self.store.update(inst)
+        try:
+            self.store.update(inst)
+        except ValueError as e:
+            QMessageBox.critical(self, "Invalid", str(e))
+            return
         if share_changed and qemu_engine.is_running(inst):
             self.statusBar().showMessage(
                 f"{inst.name}: the shared folder changes at the next start of the instance",

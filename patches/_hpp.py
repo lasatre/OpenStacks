@@ -65,8 +65,9 @@ PLAYER_VERSION = "5.21.550.1031"
 # Tiramisu64's lib is only served to 5.22+ clients (the 5.21 answer is empty). Asking again as
 # this build is only done for images installed from a client build >= FALLBACK_MIN_BUILD
 # (their manifest's client_build), or with OST_HPP_FALLBACK=1: older Tiramisu64 images get none.
+# 5.22.290 images are included since NOTES 10ao.1 (the pinned v2.0.229 lib fixed Brawl Stars there).
 FALLBACK_PLAYER_VERSIONS = ("5.22.296.1002",)
-FALLBACK_MIN_BUILD = (5, 22, 296)
+FALLBACK_MIN_BUILD = (5, 22, 290)
 SNAPSHOT = Path(__file__).resolve().parent / "assets" / "hpp_hotfix_rules.json"
 KNOWN_LIBS = Path(__file__).resolve().parent / "assets" / "hpp_known_libs.json"
 STAMP_RE = re.compile(r"\.config\.db_(\d+)$")
@@ -375,7 +376,7 @@ def _build_tuple(build: str) -> tuple[int, ...]:
 
 def fallback_allowed(client_build: str = "") -> bool:
     """May this image be given the lib that is only served to 5.22+ clients? Only when it was
-    installed from a client build >= 5.22.296 (its manifest's client_build), or on request."""
+    installed from a client build >= 5.22.290 (its manifest's client_build), or on request."""
     if os.environ.get("OST_HPP_FALLBACK") == "1":
         return True
     b = _build_tuple(client_build)
@@ -514,7 +515,7 @@ def refresh_lib(image: str, force: bool = False, seconds: float = BUDGET,
         if not (cdn and ver):
             _mark(key, True, so_version="")
             return f"{image}: BlueStacks serves no hotfix lib for it" + \
-                   (" (Tiramisu64 images from before client build 5.22.296 get none)"
+                   (" (Tiramisu64 images from before client build 5.22.290 get none)"
                     if image == "Tiramisu64" and len(asks) == 1 else "")
         cached = shippable_lib(image, client_build, accept)
         if cached and cached[2]["so_version"] == ver and not pin:

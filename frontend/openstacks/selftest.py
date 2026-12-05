@@ -2280,7 +2280,7 @@ def check_vnc_rotation() -> None:
     import struct
     import types
     from .display import VncDisplay
-    from .vnc import RfbClient
+    from .vnc import RfbClient, RfbError
     a, b = socket.socketpair()
     c = RfbClient()
     c.sock = a
@@ -2305,9 +2305,24 @@ def check_vnc_rotation() -> None:
     d._fb_w, d._fb_h = 1600, 900
     upd()
     ok_disp = (r1, r3, d._rotation, seen) == (1, 3, 0, [1, 3, 0])
-    ok = resized and ok_disp
-    _record(PASS if ok else FAIL, "VNC: DesktopSize resize, display rotation from the frame",
-            f"resized={resized} rotations={r1},{r3},{d._rotation} callbacks={seen}")
+    # a still screen is not an error (NOTES 10ak.1): nothing to read within `wait` -> None
+    a, b = socket.socketpair()
+    c = RfbClient()
+    c.sock = a
+    c._alloc_frame(4, 2)
+    idle = c.read_message(wait=0.05) is None
+    # a rectangle outside the frame (a missed DesktopSize) is refused, not written
+    b.sendall(struct.pack(">BxH", 0, 1) + struct.pack(">4Hi", 0, 0, 8, 2, 0) + bytes(64))
+    try:
+        c.read_message(wait=1.0)
+        outside = False
+    except RfbError:
+        outside = True and len(c.frame) == 4 * 2 * 4
+    a.close()
+    b.close()
+    ok = resized and ok_disp and idle and outside
+    _record(PASS if ok else FAIL, "VNC: DesktopSize resize, display rotation from the frame, idle, bad rect",
+            f"resized={resized} rotations={r1},{r3},{d._rotation} callbacks={seen} idle={idle} outside={outside}")
 
 
 def check_gamepad_virtual_sdl() -> None:

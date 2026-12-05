@@ -3163,6 +3163,35 @@ started, `ensure_stopped` -> `force-stopped`, pid gone (`work/evidence/laptop-fi
 cannot be sent from a script (it needs the player's game-controls channel), so whether Pie64/Android 13 honour it is left to
 the fallback: it makes the question moot.
 
+### 10ak.4 VNC display after Rotate (laptop: sideways for ~10 s "reconnecting", then a sheared landscape for 30+ s)
+
+Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for the test and restored). What was found and fixed:
+
+- **A still screen dropped the connection every 15 s.** `RfbClient.connect` left the 15 s socket timeout on for good, and QEMU
+  answers an incremental update request only when the picture changed, so on a quiet launcher `read_message` raised
+  `TimeoutError`, the thread went to "reconnecting" and reconnected (`work/idle.py`: error at 15.1 s; `work/evidence/laptop-fixes/
+  b1_idle_thread.txt`: 45 s with the fix, one connection, no reconnect). This is the status the laptop showed and, with a slow GUI,
+  the window in which a rotation's frames were late. `read_message(wait=)` now returns None when there is nothing to read.
+- **A slow GUI queued stale frames.** The thread emitted every update as a queued signal with a 5.7 MB copy; on a HiDPI Xwayland
+  window the GUI thread draws slower than QEMU sends, so seconds of frames of the old orientation piled up (a landscape picture
+  in a portrait window). The thread now hands over the latest frame at most ~30 times a second and never more than two ahead of
+  what the GUI has acknowledged (`VncClientThread.ack()`, called by `_on_frame`).
+- **A rectangle outside the frame stretched it.** A raw rectangle beyond the frame we hold (a missed DesktopSize) was written with a
+  slice assignment that silently grows a `bytearray`; the picture then no longer matched its width. It now raises `RfbError`
+  (reconnect from a clean ServerInit).
+- Raw RFB against QEMU (own parser, `work/rawgrab.py`): portrait ServerInit says 912x1600 (QEMU rounds the width to 16) and is
+  followed by DesktopSize 900x1600, which the client handles; landscape is 1600x900 throughout. `RfbClient` and the raw parser
+  agree to the byte on 7 rotations (`work/cmpgrab.py`: mean diff 0.00). The transition from portrait to landscape is a stream of thin
+  diagonal rectangles (the guest's rotation animation) that ends in a full frame.
+- Verified in the real player (front-end Rotate button, Android 13, VNC): 3 round trips portrait/landscape, frames at 1/3/6/10 s
+  each, all upright, status "connected" the whole time (`rot_cycleA.png` with the old client, `rot_cycleB.png` with the new).
+- **Left for the laptop:** the sheared landscape. The laptop's own raw grab of the landscape state was solid black while the player
+  showed a sheared picture, which says QEMU's VNC server image (not the front-end) held garbage there. Suspects on the QEMU side:
+  `pga_con_tick`'s surface swap racing the VNC worker threads, or `gx_frame` dropping a frame whose size differs
+  (`gfxstream frame WxH != fb`, logged once as `gr_once 0xd0`) while the renderer's own display rotation is on. Check
+  `logs/<name>.qemu.log` on the laptop for that line, grab with `work/rawgrab.py` (prints every DesktopSize and rectangle) right after
+  a Rotate back, and compare with a fresh connection.
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

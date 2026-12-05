@@ -22,6 +22,7 @@ No external deps at all (PySide6 only for the QThread wrapper).
 
 from __future__ import annotations
 
+import select
 import socket
 import struct
 import time
@@ -118,8 +119,16 @@ class RfbClient:
             raise RfbError("not connected")
         self._send_lock.sendall(payload)
 
-    def read_message(self) -> bool:
-        """Read one RFB message. Returns True if a framebuffer update landed."""
+    def read_message(self, wait: float | None = None) -> bool | None:
+        """Read one RFB message. Returns True if a framebuffer update landed, False for any
+        other message, None when `wait` seconds passed with nothing to read (a still screen:
+        QEMU answers an incremental request only when something changed, so silence is not an
+        error; before this the socket's 15 s timeout dropped the connection and the player
+        flipped to "reconnecting" every 15 s on a quiet screen, NOTES 10ak.1)."""
+        if wait is not None:
+            ready, _, _ = select.select([self.sock], [], [], wait)
+            if not ready:
+                return None
         mtype = readn(self.sock, 1)[0]
         if mtype == 0:                                   # FramebufferUpdate
             # header is exactly 3 more bytes: pad(1) + nrect(2)
@@ -162,6 +171,12 @@ class RfbClient:
                 break
             if enc != RAW_ENC:
                 raise RfbError(f"unexpected encoding {enc}")
+            if rx + rw > self.width or ry + rh > self.height:
+                # a rectangle outside the frame we hold: the geometry is out of step with the
+                # server's (a missed DesktopSize). Writing it would stretch the frame and shear
+                # the picture; drop the connection, the reconnect starts from a clean ServerInit.
+                raise RfbError(f"rectangle {rw}x{rh}+{rx}+{ry} outside the {self.width}x"
+                               f"{self.height} frame")
             payload = readn(self.sock, rw * rh * self.REDUCED)
             w = self.width
             for row in range(rh):                        # blit row by row
@@ -233,6 +248,7 @@ class VncClientThread(QThread):
         self.on_send_error = on_send_error
         self._stopping = False
         self._client: RfbClient | None = None
+        self._inflight = 0              # frames emitted and not yet taken by the GUI (ack())
 
     # -- networking loop -------------------------------------------------------
     def run(self) -> None:
@@ -255,13 +271,24 @@ class VncClientThread(QThread):
             self._client = client
             self.stateChanged.emit("connected")
             try:
+                pending = False             # a frame the GUI has not been given yet
+                last = 0.0
+                self._inflight = 0
                 while not self._stopping:
-                    client.read_message()
-                    # pace the request loop: exactly one update in flight at a
-                    # time, which naturally throttles to whatever QEMU sends
-                    client.request_refresh(incremental=True)
-                    data = bytes(client.frame)      # snapshot for the GUI
-                    self.frameUpdated.emit(client.width, client.height, data)
+                    got = client.read_message(wait=0.05)
+                    if got is not None:
+                        # pace the request loop: exactly one update in flight at a
+                        # time, which naturally throttles to whatever QEMU sends
+                        client.request_refresh(incremental=True)
+                        pending = pending or bool(got)
+                    # the GUI gets the latest frame at most ~30 times a second and never more
+                    # than two ahead of what it has drawn: a slow GUI (HiDPI laptop) used to
+                    # queue seconds of stale frames (a sideways picture after a rotation)
+                    now = time.monotonic()
+                    if pending and self._inflight < 2 and now - last >= 0.033:
+                        self._inflight += 1
+                        pending, last = False, now
+                        self.frameUpdated.emit(client.width, client.height, bytes(client.frame))
             except (OSError, RfbError, ConnectionError) as e:
                 self._client = None
                 client.close()
@@ -271,6 +298,11 @@ class VncClientThread(QThread):
                 if not self._sleep(1.0):
                     return
         self.stateChanged.emit("stopped")
+
+    def ack(self) -> None:
+        """The GUI drew (or dropped) a frame frameUpdated gave it."""
+        if self._inflight > 0:
+            self._inflight -= 1
 
     def _sleep(self, seconds: float) -> bool:
         """Interruptible sleep on the QThread event loop."""

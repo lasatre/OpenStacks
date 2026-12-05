@@ -552,7 +552,11 @@ class PlayerPane(QWidget):
 
     # -- VNC thread callbacks ------------------------------------------------------
     def _on_frame(self, w: int, h: int, data: object) -> None:
-        self.display.set_frame(w, h, data)
+        try:
+            self.display.set_frame(w, h, data)
+        finally:
+            if self.vnc_thread is not None:
+                self.vnc_thread.ack()
 
     def _on_vnc_state(self, state: str) -> None:
         port = self.inst.vnc_port

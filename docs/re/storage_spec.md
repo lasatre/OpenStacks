@@ -350,17 +350,15 @@ The plan below (3.1-3.7) was followed with these differences:
   calls with `O_NOFOLLOW`/`AT_SYMLINK_NOFOLLOW`; FIFOs, sockets and devices are never opened.
   Links are reported as symlinks (lstat), opening one is refused (`VERR_ACCESS_DENIED`),
   SYMLINK answers `VERR_WRITE_PROTECT` (EPERM). Removing or renaming a link acts on the link
-  itself. **READLINK [built, NOTES 10ai.1]** answers only for a link whose final target (every
-  hop followed, `..` and absolute targets as the host resolves them) lies under the share
-  root, with the path from the link's directory to that object (`../x/y`, `.` for the
-  directory itself; built from the final path names of two opened handles, never from the link's
-  own text; guests resolve relative targets against the link's directory). Links to the outside,
-  dangling links and loops are refused (guest: EPROTO / ENOENT). No other call follows a link:
-  the guest resolves each hop with LOOKUP + READLINK, so every hop is confined on its own.
-  Windows opens the target relative to the verified parent handle with reparse following and
-  checks `GetFinalPathNameByHandleW`; Linux opens it `O_PATH` relative to the walked parent fd
-  and compares `/proc/self/fd/N` paths (absolute in-share targets work, which
-  `RESOLVE_BENEATH` would refuse).
+  itself. **READLINK [built, NOTES 10ai.1, rewritten in 10ai.5]** answers
+  only for a link whose target, resolved without ever touching anything outside the share, stays under the
+  root, with the path from the link's directory (`../x/y`, `.`). Linux: `openat2(root fd, path,
+  RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS)` (absolute links refused, no fallback without openat2).
+  Windows: the link's text is read (`FSCTL_GET_REPARSE_POINT`), absolute targets must be `\??\X:\` paths
+  textually under the root (UNC, device, pipe: refused unopened), and the target is walked hop by hop from the root
+  handle with the non-following open (40 links at most). Every refusal of a target is the same status
+  (`VERR_ACCESS_DENIED`): no existence oracle for what lies outside. No other call follows a link; the
+  guest resolves each hop with LOOKUP + READLINK. A client without SET_UTF8 gets NOT_SUPPORTED.
 * **Names.** Windows-only rejects as planned (3.4.3) plus `CONIN$`/`CONOUT$`/`CLOCK$`, `COM0`/
   `LPT0` and the superscript-digit `COM¹`-style names; components are limited to 255 UTF-16
   units on Windows, 255 bytes on Linux; listings skip names that are not valid UTF-8.

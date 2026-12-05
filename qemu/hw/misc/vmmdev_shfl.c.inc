@@ -788,6 +788,9 @@ static int shfl_fn_readlink(VMMDevState *s, ShflClient *cl, HgcmCtx *c, char *lo
     if (c->cparms != 3 || !hgcm_u32(c, 0, &root)) {
         return SHFL_VERR_INVALID_PARAMETER;
     }
+    if (!cl->utf8) {                     /* the answer is UTF-8; a pre-SET_UTF8 client is not */
+        return SHFL_VERR_NOT_SUPPORTED;
+    }
     rc = shfl_root_check(s, cl, root);
     if (rc) {
         return rc;

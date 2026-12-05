@@ -2554,6 +2554,8 @@ Four BACKLOG items, one commit each on `backlog-c2` (stacked on `backlog-c`). Ev
 
 ### 10ai.1 Shared folder: links that stay inside the share, and a read-only share mounted `ro`
 
+(The resolution model below, "the final target counts", was replaced after review: see 10ai.5.)
+
 **Links.** Host links (junctions, symlinks) were listed as symlinks (lstat) but READLINK answered
 NOT_SUPPORTED, so the guest's `ls` printed "Protocol error" for every one. Now READLINK answers
 for a link whose *final* target is inside the share, and nothing else changed: **no other call
@@ -2820,6 +2822,75 @@ the cache, the FUSE mount from `--appimage-mount`; `appimage_test.txt`, `frozen_
 SELinux labels of `~/.cache` and `noexec` homes: the `--version` start check falls back to the bundle
 for them, but it was only exercised for the working case. A full instance start from the AppImage (no display and no assets in WSL): the engine
 code path was exercised through `resolved_qemu_path` and `-device help`, not a boot.
+
+### 10ai.5 Review round (READLINK confinement, copy and rumble details)
+
+Two independent reviews of `backlog-c2`. The READLINK findings were security bugs; PoCs of the
+reviewers (`rl_poc.c` A-D, `rl_poc2.c`) are now cases of `shfl_host_test` (Windows 144 checks,
+Linux with ASan 139).
+
+**READLINK rewritten (supersedes the "final target counts" model of 10ai.1).**
+* *H1, existence oracle.* The old code opened the link's target with the OS following it, so a
+  missing outside target gave FILE_NOT_FOUND and an existing one ACCESS_DENIED: the guest could
+  rename a planted relative link deeper or shallower and learn what exists next to the share
+  (also visible as timing for slow outside lookups). Now every refusal of a target (outside,
+  missing, dangling, loop, device, too deep, absolute on Linux) is VERR_ACCESS_DENIED. The status
+  of the guest's own entry (`/nosuch` -> not found, a regular file -> invalid parameter) is unchanged: it is about
+  the share. `shfl_host_test` asserts eight different refusal causes give one code, and moves a
+  planted link one level (PoC A).
+* *M1, side effects.* Following made QEMU connect to `\\.\pipe\x` (PoC B: the pipe server saw a
+  client, impersonation possible), would contact `\\server\share` (NTLM) and could hang on
+  autofs / stale NFS. Now nothing outside the share is ever opened:
+  * **Linux**: `openat2(root fd, "<guest path>", O_PATH, RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
+    from the fd the parent walk started from. The kernel refuses (EXDEV) at the first step that
+    would leave the root. No `openat2` (kernel < 5.6) or blocked by a sandbox: READLINK answers
+    NOT_SUPPORTED, there is no following fallback. **Absolute links are refused, also those that
+    point into the share** (RESOLVE_BENEATH rejects them); relative links, `..` that stays inside
+    and chains (the kernel's own 40-link limit) work.
+  * **Windows**: the OS does not follow the link at all. The target text is read from the link
+    (`FSCTL_GET_REPARSE_POINT` on a handle opened with FILE_OPEN_REPARSE_POINT; symlink and
+    junction formats). An absolute target must be `\??\X:\...` (or a Volume{guid} path) and lie
+    textually under the root's final path (case-insensitive, `/` and `\` normalised); UNC,
+    `\\.\`, pipes, devices, `C:x`, `\x` (drive-relative) and everything else are refused unopened.
+    The target is then walked hop by hop from the verified root handle with the same non-following
+    relative open as every other call (`..` pops the walk and never leaves the root, a link on the
+    way is expanded in place, an absolute one restarts at the root, at most 40 links, each name
+    checked with `shfl_win_name_ok`). A chain that leaves the share textually and comes back is
+    refused (before, the final target counted).
+* *M2.* On Linux the parent the walk ended in was compared with nothing: an ancestor renamed during the
+  call gave answers like `../../../t` (PoC rl_poc2, 3 of 12 tries) that climb past the guest's mount
+  point. The parent's path relative to the root (from `/proc/self/fd`) must now equal the guest's own
+  components, else the call is refused (3 s race test: 260 000 calls, 0 wrong answers on Linux, 24 000 on
+  Windows, where the base is the guest's own component list by construction).
+* *L1.* The share root is no longer opened a second time by name (PoC C swapped it for a link to `/`):
+  the walk's own root fd is used for the lookup and the path comparison (test: 480 000 calls, 0
+  answers for outside links).
+* *L2.* A client that never sent SET_UTF8 gets NOT_SUPPORTED (the reply is UTF-8; vboxsf always sends
+  it first).
+* *L3.* The refusal-code and PoC tests above. `shfl_probe` against a live Pie64: outside link (exists and
+  missing), pipe, UNC and `\\.\NUL` links all `rc=-38`, in-share answers as before (`review_pie_probe_links_probe.txt`;
+  `ls -l`, `cat` through a chain, `ls` through `in_dirlink` and `readlink -f` in the guest still work).
+
+**Rumble, IRQ and copy details.**
+* The copy's `_in_use` compares the resolved path (a symlinked `~/.cache` missed running copies);
+  `ensure()` refreshes `.complete` on every call, not only when it copies, so another version's
+  cleanup does not take a long-running front-end's copy for an unused one (the 10-minute grace still
+  applies to a copy nobody has asked for); a copy that fails verification while a process executes from
+  it is left alone and the bundle is used; leftover `.broken-*` folders are removed like `.tmp-*`
+  ones; the cache folder must not be a symlink and must belong to the user, else the bundle is used.
+* The first copy no longer runs on the GUI thread: `resolved_qemu_path(block=False)` (preflight,
+  settings dialog) starts it in a thread and answers with the bundled path meanwhile; the launch
+  (a worker thread) waits for it.
+* The network argv comment now points at the `SLOT_*` comment; `check_irq_slots` skips on a QEMU
+  without the bst devices.
+* Rumble: stopped when the tab loses the pads (`_sync_owner`) and in `Engine.stop()`; both
+  `bst.enable_gamepad_detection` and `bst.enable_gamepad_vibration` are required (as HD-Player); the
+  `_on_vibrate` docstring no longer claims SDL rate-limits (each call restarts the rumble, none queue); the selftest tests the 5 s cap
+  through `Gamepads.clamp_ms` and that a long request is still running after 0.35 s, and fails (not
+  raises) when no stop was recorded.
+* `check_qemucopy` restores `OPENSTACKS_CACHE`, tests the rename-collision branch (the winner's copy is used,
+  ours discarded; simulated by completing the final folder from inside the copy), `block=False`,
+  the `.complete` refresh and (Linux) a symlinked cache folder.
 
 ## 11. Next
 

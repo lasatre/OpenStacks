@@ -334,6 +334,11 @@ int main(int argc, char **argv)
     readlink_probe("dangling link", S("/dangling"), 256);
     readlink_probe("outside via '..' in the target", S("/out_rel"), 256);
     readlink_probe("link inside an outside link", S("/esc_junction/inner"), 256);
+    readlink_probe("outside, exists (oracle)", S("/a_exist"), 256);
+    readlink_probe("outside, missing (oracle)", S("/a_miss"), 256);
+    readlink_probe("link to a named pipe", S("/a_pipe"), 256);
+    readlink_probe("link to a UNC path", S("/a_unc"), 256);
+    readlink_probe("link to the NUL device", S("/a_nul"), 256);
     readlink_probe("regular file", S("/hello.txt"), 256);
     readlink_probe("directory", S("/sub"), 256);
     readlink_probe("share root", S("/"), 256);

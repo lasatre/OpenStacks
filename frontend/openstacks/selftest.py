@@ -2115,6 +2115,30 @@ def check_window_state() -> None:
     _record(PASS if ok else FAIL, "player window size/position per instance (restore guard)",
             f"monitor2={on2} unplugged={gone} portrait={port} capped={big} edge={edge} "
             f"clamp={clamp}")
+    # NOTES 10ak.5: the saved corner is the FRAME's; move() takes the frame on Windows and the
+    # client area on X11 (title bar 28 px). Restart five times on each model: stable.
+    def restart(title: int, start_y: int, cycles: int = 5) -> list[int]:
+        ys, saved = [], (500, start_y)
+        for _ in range(cycles):
+            last = saved
+            frame = lambda m: (m[0], m[1] - title)       # noqa: E731  where move(m) puts the frame
+            for _try in range(4):
+                nxt = W.corrected_move(saved, frame(last), last)
+                if nxt is None:
+                    break
+                last = nxt
+            saved = frame(last)                          # the next save writes frameGeometry
+            ys.append(saved[1])
+        return ys
+    win, x11 = restart(0, 179), restart(28, 179)
+    naive = []                                           # what it did before: move(saved) as is
+    y = 179
+    for _ in range(3):
+        y -= 28
+        naive.append(y)
+    ok_geo = win == [179] * 5 and x11 == [179] * 5 and naive == [151, 123, 95]         and W.corrected_move((5, 7), (5, 7), (9, 9)) is None
+    _record(PASS if ok_geo else FAIL, "player window position does not creep (frame vs client move)",
+            f"windows={win} x11={x11} before-the-fix x11={naive}")
 
 
 def check_wheel_gestures() -> None:

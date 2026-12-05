@@ -41,7 +41,7 @@ from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence
 from PySide6.QtWidgets import (QFileDialog, QInputDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
                                QMessageBox, QSlider,
-                               QPushButton, QTabWidget, QToolButton,
+                               QPushButton, QScrollArea, QTabWidget, QToolButton,
                                QToolBar, QVBoxLayout, QWidget)
 
 from .adb import Adb, AdbError, BootState
@@ -1449,13 +1449,33 @@ class PlayerWindow(QMainWindow):
         rail.setObjectName("sideRail")
         rail.setFixedWidth(46)
         # native look: the window background + the style's flat tool buttons
-        col = QVBoxLayout(rail)
-        col.setContentsMargins(4, 8, 4, 8)
+        outer = QVBoxLayout(rail)
+        outer.setContentsMargins(4, 8, 4, 8)
+        outer.setSpacing(4)
+        # The tools sit in a scroll area: the 13 of them stacked (38 px each) used to be the
+        # window's minimum height (~960 px at 1.45x on a laptop), so a window narrower than
+        # ~1560 px could not keep the guest's aspect. Now the window can be as short as the
+        # Android buttons plus a few tools; the tools scroll with the wheel (NOTES 10ak.5).
+        tools = QWidget(rail)
+        col = QVBoxLayout(tools)
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(4)
+        scroll = QScrollArea(rail)
+        scroll.setObjectName("sideRailScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumHeight(3 * 38 + 2 * 4)
+        scroll.setWidget(tools)
+        scroll.viewport().setAutoFillBackground(False)      # native look: the window's own background
+        tools.setAutoFillBackground(False)
+        outer.addWidget(scroll, 1)
+        self._rail_scroll = scroll
         self._rail_buttons: dict[str, QToolButton] = {}
 
         def button(method: str, icon_name: str, tip: str, key: str,
-                   slot=None) -> QToolButton:
+                   slot=None, into=None) -> QToolButton:
             act = QAction(icon(icon_name), tip, self)
             act.setProperty("ostIcon", icon_name)   # redrawn on a theme change
             if key:
@@ -1464,13 +1484,13 @@ class PlayerWindow(QMainWindow):
             act.setToolTip(tip)
             act.triggered.connect(slot or (lambda _=False, m=method: self._with_pane(m)))
             self.addAction(act)                 # shortcuts work even without focus
-            b = QToolButton(rail)
+            b = QToolButton(rail if into is not None else tools)
             b.setDefaultAction(act)
             b.setIconSize(QSize(22, 22))
             b.setFixedSize(38, 38)
             b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             b.setAutoRaise(True)
-            col.addWidget(b, 0, Qt.AlignHCenter)
+            (into if into is not None else col).addWidget(b, 0, Qt.AlignHCenter)
             self._rail_buttons[method] = b
             return b
 
@@ -1487,8 +1507,8 @@ class PlayerWindow(QMainWindow):
                    lambda _=False: self._toggle_input_mode())
         self.act_input_mode = b.defaultAction()
         col.addStretch(1)
-        for method, ic, tip, key in self._NAV:
-            button(method, ic, tip, key)
+        for method, ic, tip, key in self._NAV:      # Android navigation: always visible
+            button(method, ic, tip, key, into=outer)
 
         # tabs + rail side by side
         holder = QWidget(self)
@@ -1895,10 +1915,34 @@ class PlayerWindow(QMainWindow):
         self._resize_area(area, sw, sh)
         self._snap_size = (sw, sh)
         if move or (x, y) != (fg.x(), fg.y()):
-            self.move(x, y)
+            self._move_frame_to(x, y)
         if want_max:                        # the normal geometry first: un-maximizing returns to it
             self.showMaximized()
         return True
+
+    def _move_frame_to(self, x: int, y: int, tries: int = 0, last=None) -> None:
+        """Put the window's FRAME at (x, y). On Windows move() does that; on X11 it places the
+        client area, and every restart then crept up by a title bar (the saved position is the
+        frame's). So after the move, once the window manager has decorated the window, the
+        frame is measured and the move repeated with the difference (winstate.corrected_move)."""
+        from . import winstate
+        from shiboken6 import isValid
+        if not isValid(self):
+            return
+        if last is None:
+            last = (x, y)
+            self.move(x, y)
+        if sys.platform == "win32" or self.isMaximized() or self.isFullScreen():
+            return
+        fg, g = self.frameGeometry(), self.geometry()
+        decorated = fg.height() > g.height() or fg.width() > g.width() or fg.y() < g.y()
+        if not decorated and tries < 12:        # the manager has not framed the window yet
+            QTimer.singleShot(100, lambda: self._move_frame_to(x, y, tries + 1, last))
+            return
+        nxt = winstate.corrected_move((x, y), (fg.x(), fg.y()), last)
+        if nxt is not None and tries < 12 and abs(nxt[0] - x) < 300 and abs(nxt[1] - y) < 300:
+            self.move(*nxt)
+            QTimer.singleShot(150, lambda: self._move_frame_to(x, y, tries + 1, nxt))
 
     def fit_to_screen(self, pane: Optional["PlayerPane"] = None) -> None:
         """Resize the window so the Screen tab has exactly the guest's aspect ratio (no

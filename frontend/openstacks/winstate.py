@@ -100,3 +100,19 @@ def place(entry: dict, gw: int, gh: int, chrome: tuple[int, int],
         x = min(max(x, sx), sx + sww - w)
         y = min(max(y, sy), sy + shh - h)
     return x, y, sw, sh
+
+
+def corrected_move(want: tuple[int, int], frame_pos: tuple[int, int],
+                   last_move: tuple[int, int]) -> Optional[tuple[int, int]]:
+    """Where to move() the window so its FRAME lands on `want`, given where the frame ended up
+    (`frame_pos`) after the last move(`last_move`). None when it already is there.
+
+    Saved positions are frame positions (frameGeometry). What move() takes depends on the
+    platform: on Windows it is the frame, on X11 (KDE under Xwayland) the client area, so the
+    window came back one title-bar height higher on every restart (NOTES 10ak.5). Instead of
+    guessing the platform, measure where the frame landed and shift the next move by the
+    difference; the same rule is right for both."""
+    dx, dy = want[0] - frame_pos[0], want[1] - frame_pos[1]
+    if dx == 0 and dy == 0:
+        return None
+    return last_move[0] + dx, last_move[1] + dy

@@ -3192,6 +3192,38 @@ Not reproduced as such on Windows (Android 13, `display=vnc` set in memory for t
   `logs/<name>.qemu.log` on the laptop for that line, grab with `work/rawgrab.py` (prints every DesktopSize and rectangle) right after
   a Rotate back, and compare with a fresh connection.
 
+### 10ak.5 Player window: no creep per restart on KDE/Xwayland, and a much lower minimum height
+
+**Creep.** `_save_geometry` stores `frameGeometry()` (frame corner), `_restore_geometry` called `move(x, y)`. On Windows `move()` takes the
+frame, on X11 it places the client area and the window manager decorates around it, so the frame landed one title bar higher on every
+start (laptop: saved y 179 -> 151 -> 123, x stable). Fix without guessing the platform: after the move, once the window is decorated
+(retry up to ~1 s), `PlayerWindow._move_frame_to` measures where the frame went and repeats the move shifted by the difference
+(`winstate.corrected_move(want, frame_pos, last_move)`), bounded to 12 tries and 300 px. Save and restore are now the same kind
+(frame). Selftest "player window position does not creep": models of a Windows move (frame) and an X11 move (client, 28 px title
+bar), five restarts each, stable at 179. Windows path unchanged (returns after the first move).
+
+**Minimum height.** The window's minimum came from the right-hand rail: 13 tools + 3 Android buttons, 38 px each with 4 px spacing and
+8 px margins = about 690 px, plus tabs and status bar (measured here: minimum window 394x702 px at 100% scale; at the laptop's 1.45x
+that is the ~961 px, which with the aspect snap means 16:9 needs ~1560 px width). The tools now sit in a `QScrollArea` (no frame, no
+scroll bars, wheel scrolls) and only the three navigation buttons are fixed at the bottom: minimum window 394x360 px (same host,
+`work/evidence/laptop-fixes/b4_min_518.png`), full-height window unchanged (`b4_rail_full.png`). Tools hidden in a short window are
+reached with the mouse wheel over the rail.
+Still the laptop's: confirm the move correction on KDE (the frame y must now stay put over 3 restarts) and the new minimum there.
+
+### 10ak.6 Typing: one of every doubled key lost on X11 (zero-gap press after release)
+
+Cause is ours, in `gr_display_x11.c.inc`, not the PS/2 queue: the KeyRelease handler dropped a KeyRelease that is followed by a KeyPress of
+the same keycode with the same X timestamp (the old way to detect auto-repeat). With `XkbSetDetectableAutoRepeat` on (the normal case,
+logged as "detectable key auto-repeat on") the server never sends such pairs for repeats, so every pair is real, and a synthetic
+injector (xdotool, XTest, a compositor's virtual keyboard) that releases and presses within one timestamp lost the first letter of each
+doubled pair ("ii" -> "i"; with 5 ms gaps all 124 characters arrived). Fix: the pair filter only runs when detectable auto-repeat is
+unavailable, and then only when the key has been held >= 100 ms (a repeat cannot start sooner; last KeyPress time per keycode).
+`gr_input_drain`, `g_heldQnum` and the PS/2 throttle do not drop a down after an up: the drain handles events strictly in order, and held
+state only feeds the focus-loss release (checked by reading, and on Windows below).
+Windows: zero-gap `keybd_event` doubles (10x "i", 2x each of a b c d, gap 0 and 5 ms) all arrive in the guest's `getevent`
+(`work/evidence/laptop-fixes/b5_typing_windows.txt`), as expected, since the X11 code is not on that path. The Linux QEMU builds in
+OpenStacksDev with the change; running it needs the laptop (zero-gap injection on X11 through Xwayland).
+
 ## 11. Next
 
 - DONE: good path is the boot.py default; pristine Root.vhd boots (p66A).

@@ -55,6 +55,7 @@ static bool g_xLockOn;
 static Cursor g_xBlank;
 static void grx_wake(void);
 static bool g_xShow, g_xMouseDown;
+static bool g_xLayoutDue, g_xRepaintDue;  /* UI thread: work coalesced over one event batch */
 static Atom g_xWmDelete;
 static QemuThread g_xThread;
 
@@ -150,6 +151,17 @@ static void grx_layout(void)
     }
 }
 
+/* the layout grx_thread would run after this batch of events, run now: a click or motion
+ * in the same batch as a resize must map through the new picture rect (g_cx..g_ch) */
+static void grx_layout_if_due(void)
+{
+    if (g_xLayoutDue) {
+        g_xLayoutDue = false;
+        g_xRepaintDue = false;
+        grx_layout();
+    }
+}
+
 /* GR_SHOW: a top-level window follows the guest's aspect, like the Win32 one */
 static void grx_fit_shown(int o)
 {
@@ -217,7 +229,7 @@ static void grx_event(XEvent *e)
 {
     if (e->type == Expose && e->xany.window != (Window)g.hwnd) {
         /* gfxstream's subwindow (grx_watch_children) */
-        if (e->xexpose.count == 0 && gr_gfx()) gx_repaint();
+        if (e->xexpose.count == 0) g_xRepaintDue = true;
         return;
     }
     if (e->xany.window != (Window)g.hwnd) return;      /* a previous window's leftovers */
@@ -231,20 +243,25 @@ static void grx_event(XEvent *e)
         /* SubstructureNotify also reports the subwindow's: only ours count */
         if (e->xconfigure.window != (Window)g.hwnd) break;
         if (e->xconfigure.width != g_xw || e->xconfigure.height != g_xh) {
+            /* not laid out here: grx_thread does it once the queue is drained (see
+             * g_xLayoutDue). A drag sends one ConfigureNotify per pointer step and a
+             * layout costs a vsync swap or two; one layout per event fell seconds behind
+             * on KWin/XWayland, the picture stuck at an old size, cropped or small (10an) */
             g_xw = e->xconfigure.width;
             g_xh = e->xconfigure.height;
-            grx_layout();
+            g_xLayoutDue = true;
         }
         break;
     case Expose:
         /* mapped again (the player's Screen tab shown after another tab: Qt unmaps
          * the hidden container) or uncovered: the GL subwindow keeps stale pixels
          * until the next guest frame, which an idle screen never sends */
-        if (e->xexpose.count == 0 && gr_gfx()) gx_repaint();
+        if (e->xexpose.count == 0) g_xRepaintDue = true;
         break;
     case ButtonPress:
     case ButtonRelease: {
         bool down = e->type == ButtonPress;
+        grx_layout_if_due();
         unsigned b = e->xbutton.button;
         if (down) x11.XSetInputFocus(g_xdpy, (Window)g.hwnd, RevertToParent, CurrentTime);
         if (b == Button1) {
@@ -268,6 +285,7 @@ static void grx_event(XEvent *e)
         break;
     }
     case MotionNotify:
+        if (g_xMouseDown || g_xLockOn || gr_hover_wanted()) grx_layout_if_due();
         if (g_xLockOn) {
             int dx = e->xmotion.x - g_xw / 2, dy = e->xmotion.y - g_xh / 2;
             if (dx || dy) {
@@ -352,7 +370,9 @@ static void *grx_thread(void *arg)
             { .fd = g_xpipe[0], .events = POLLIN },
         };
         int o;
-        poll(p, 2, 500);
+        /* events Xlib already read off the socket (the layout's XQueryTree round trip
+         * pulls them in) are invisible to poll(): don't sleep on them (10an) */
+        poll(p, 2, x11.XEventsQueued(g_xdpy, QueuedAlready) ? 0 : 500);
         if (p[1].revents & POLLIN) {
             char buf[64];
             while (read(g_xpipe[0], buf, sizeof(buf)) == (ssize_t)sizeof(buf)) {
@@ -362,6 +382,14 @@ static void *grx_thread(void *arg)
             XEvent e;
             x11.XNextEvent(g_xdpy, &e);
             grx_event(&e);
+        }
+        /* coalesced: one layout for the latest size and one repaint for any number of
+         * Expose events (each is a full present); a layout presents the frame anyway */
+        if (g_xLayoutDue) {
+            grx_layout_if_due();
+        } else if (g_xRepaintDue) {
+            g_xRepaintDue = false;
+            if (gr_gfx()) gx_repaint();
         }
         if (g_recreate && g.ready) {
             g_recreate = false;

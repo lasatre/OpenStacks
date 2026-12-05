@@ -3577,3 +3577,18 @@ Evidence in `work/evidence/fix-050/`; the test that found these is `work/evidenc
   exactly one L (down/up) from the plain L pressed afterwards (no dialog). Linux: `gr_render.c`/`bst_vmsg.c` compile in
   OpenStacksDev (`qemu_build_linux.log`); the X11 path shares `gr_input_key` and was not run there. Not run live: Ctrl+S, Ctrl+I,
   Ctrl+Shift+R/F/P (same path, codes checked by the selftest), the controls yield rule.
+
+### 10ao.7 Game compatibility guide
+
+- `docs/game_compatibility.md` (linked from the README's feature list): a players' guide, plain language, with a game x Android
+  7/9/11/13 table (works / broken / untested + a note), general rules (ARM-only games and houdini, Free Fire on Android 13 #14,
+  emulator-refusing games, ARM-only Minecraft #26), which images get the app-patch library, how to pick an image and how to report a
+  game, then a short technical section. Everything is marked 0.5.0 / December 2026.
+- Source of the results: the full Windows test (`work/evidence/full-test/games_*.txt`, screenshots) plus the 10ao.1 re-check of Brawl
+  Stars, Free Fire MAX and Roblox on Android 13. A game/version not tried is "Untested", never guessed. Package names that the
+  test files do not show (Hide Ball) are left out of the table.
+- Keep it current: a new result is one table cell; a changed fix (e.g. #14, #26) changes the rules-of-thumb text.
+
+**10ao.5 addendum (regression run).** After the xsave fix, with the state really read back: Android13 cold boot, Brawl Stars alive after
+90 s and Free Fire MAX at its login screen after 60 s, no `Fatal signal` in logcat (`a13_regress.txt`, `a13_post_xsave_*.png`), and
+no `xsave` line in that instance's QEMU log over the boot, both games and a normal stop (`a13_qemu_after_xsave_fix.log`).

@@ -38,12 +38,7 @@ pick the version in New instance).
 | **Fall Buddies** (`com.kitkagames.fallbuddies`) | Works: age gate screen | Works: age gate screen | Works | Works: age gate screen |
 | **Toca Kitchen 2** (`com.tocaboca.tocakitchen2`) | Not installable: needs Android 9 or newer (minSdk 28) | Works: start screen, but flaky: the first two tries went back to the home screen | Works | Works: start screen |
 | **Fishing Food** (`com.dicedpixel.fishingfood`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Works: first playable screen | Works | Works: first playable screen |
-| **Iron Ball 2** (`com.pronetis.ironball2`) | Broken: black screen after the app's own start-up error | Works: menu | Broken: crashed to the home screen on 4 of 4 tries (an earlier test run had it working)| Works: menu |
 | **I Am Monkey** (`com.NewFolderGames.IAmMonkey`) | Not installable: needs Android 11 or newer (minSdk 30) | Not installable: needs Android 11 or newer (minSdk 30) | Works | Works: start screen |
-| **Car** (`io.heseri.car`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Flaky: reached its start screen on 1 of 5 tries, the others crashed (an earlier test run had it working) | Works | Works |
-| **Dinosaur Evolution** (`com.dino.runnergames.adventure.evolution`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Works | Works: terms screen | Works: loading screen |
-| **Hide Ball** (modded APK, `com.hide.ball.mod`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Works: first playable screen | Broken: crashes to the home screen (3 of 3 tries) | Works: reaches the first puzzle after the notification prompt was allowed, stays up for 2 minutes |
-| **Draw Car** (`com.higame.draw.car`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Broken: crashes with the app's own Kotlin error, then comes back showing nothing | Broken: the same app error, comes back showing nothing | Broken: the same app error, back to the home screen |
 
 ## Rules of thumb
 
@@ -69,7 +64,7 @@ world loads (issue #26), and BlueStacks has the same problem. The official Minec
 Store ships PC-native code and does not have this problem.
 
 **Old Android versions.** Android 7 and 9 are lighter and start quicker, but many current games
-need newer system parts. Use them for older or simpler games, not as the default. Some games cannot be installed at all there: Brawl Stars and Minecraft need Android 10 or newer, I Am Monkey Android 11, Roblox Android 8, Toca Kitchen 2 Android 9. Several ARM-only Unity games that run on 9 and newer crash at launch on Android 7.
+need newer system parts. Use them for older or simpler games, not as the default. Some games cannot be installed at all there: Brawl Stars and Minecraft need Android 10 or newer, I Am Monkey Android 11, Roblox Android 8, Toca Kitchen 2 Android 9. Fishing Food, which runs on 9 and newer, crashes at launch on Android 7.
 
 ## Games that need BlueStacks' app patching
 

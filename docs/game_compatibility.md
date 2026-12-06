@@ -2,7 +2,7 @@
 
 Tested with **OpenStacks 0.5.0, December 2026**, on one Windows PC (Windows 11, WHPX, the open
 renderer). This is a snapshot, not a promise: games update, and a result here says "it worked
-when we tried it", not "it will always work". "Untested" means exactly that, not "broken".
+when we tried it", not "it will always work". Every game was tried on every Android version in the table; where one cannot be installed, that is the result.
 
 If you only read one thing: **start with Android 11** unless this page says your game needs
 something else. It is the version most games were checked on, and nearly everything on the list
@@ -14,7 +14,8 @@ ran there.
 |---|---|
 | Works | Started and reached its menu, login screen or first playable screen. Nothing was played for long and no online matches were joined. |
 | Broken | Crashed, showed a black or white screen, or never got going. The note says what we saw. |
-| Untested | Nobody tried it on this version. |
+| Flaky | Worked on some tries and crashed on others. The note says how often. |
+| Not installable | The game's own file refuses to install on this Android version (it needs a newer one). |
 
 We never signed in, created accounts, bought anything or joined online matches. "Works" for an
 online game means "reached the login or home screen", not "tested a full match".
@@ -26,23 +27,18 @@ pick the version in New instance).
 
 | Game | Android 7 | Android 9 | Android 11 | Android 13 |
 |---|---|---|---|---|
-| **Free Fire MAX** (`com.dts.freefiremax`) | Untested | Untested | Untested | Works: reaches the login screen. May freeze later in a session, see issue #14 |
-| **Free Fire** (`com.dts.freefireth`) | Untested | Untested | Works | Works to its menu; the same freeze risk as Free Fire MAX (issue #14) |
-| **Free Fire India** (`com.garena.game.ffi`) | Untested | Untested | Untested | Broken: crashes within about 40 seconds of the start and drops back to the home screen. Checked twice: also after the Android 13 patch-library fix of this release (the fault is in the game's Unity thread) |
-| **Roblox** (`com.roblox.client`) | Untested | Untested | Works: home screen | Works: home screen |
-| **Stardew Valley** (`com.chucklefish.stardewvalley`) | Broken: white screen, restarts over and over | Broken: black screen | Untested | Works |
-| **Brawl Stars** (`com.supercell.brawlstars`) | Untested | Untested | Works | Works since the fix in this release: loads, no crash loop. Before it, an Android 13 instance made with the older 5.22.290 download crashed every app (see below) |
-| **Standoff 2** (`com.axlebolt.standoff2`) | Untested | Untested | Broken: black screen. The game refuses to run on emulators | Untested |
-| **Minecraft** (modded, ARM-only APK, `com.mojang.minecraftpe`) | Untested | Untested | Broken: exits at launch (issue #26) | Untested |
-| **Fall Buddies** (`com.kitkagames.fallbuddies`) | Untested | Untested | Works | Untested |
-| **Toca Kitchen 2** (`com.tocaboca.tocakitchen2`) | Untested | Untested | Works | Untested |
-| **Fishing Food** (`com.dicedpixel.fishingfood`) | Untested | Untested | Works | Untested |
-| **Iron Ball 2** (`com.pronetis.ironball2`) | Untested | Untested | Works | Untested |
-| **I Am Monkey** (`com.NewFolderGames.IAmMonkey`) | Untested | Untested | Works | Untested |
-| **Car** (`io.heseri.car`) | Untested | Works | Works | Works |
-| **Dinosaur Evolution** (`com.dino.runnergames.adventure.evolution`) | Untested | Works | Untested | Untested |
-| **Hide Ball** (modded APK, `com.hide.ball.mod`) | Untested | Untested | Untested | Starts: only its notification permission prompt was seen, nothing beyond it was checked |
-| **Draw Car** (`com.higame.draw.car`) | Untested | Broken: crashes with the app's own Kotlin error, then comes back showing nothing | Broken: the same app error, comes back showing nothing | Untested |
+| **Free Fire MAX** (`com.dts.freefiremax`) | Works: login screen after its consent and storage prompts | Works: login screen after its consent and storage prompts | Works: login screen | Works: reaches the login screen. May freeze later in a session, see issue #14 |
+| **Free Fire** (`com.dts.freefireth`) | Works: login screen after its consent and storage prompts. The first try stayed black, the second was fine | Works: login screen after its consent and storage prompts | Works | Works to its menu; the same freeze risk as Free Fire MAX (issue #14) |
+| **Free Fire India** (`com.garena.game.ffi`) | Works: login screen after its consent and storage prompts | Works: login screen after its consent and storage prompts | Works: login screen, but flaky: the first two tries crashed, the third was fine | Broken: crashes within about 40 seconds of the start and drops back to the home screen. Checked twice: also after the Android 13 patch-library fix of this release (the fault is in the game's Unity thread) |
+| **Roblox** (`com.roblox.client`) | Not installable: needs Android 8 or newer (minSdk 26) | Works: sign-in screen | Works: home screen | Works: home screen |
+| **Stardew Valley** (`com.chucklefish.stardewvalley`) | Broken: white screen, restarts over and over | Broken: black screen | Broken: black screen, game process stays up | Works |
+| **Brawl Stars** (`com.supercell.brawlstars`) | Not installable: needs Android 10 or newer (minSdk 29) | Not installable: needs Android 10 or newer (minSdk 29) | Works | Works since the fix in this release: loads, no crash loop. Before it, an Android 13 instance made with the older 5.22.290 download crashed every app (see below) |
+| **Standoff 2** (`com.axlebolt.standoff2`) | Broken: black screen after the storage prompt. The game refuses to run on emulators | Broken: black screen after the storage prompt. The game refuses to run on emulators | Broken: black screen. The game refuses to run on emulators | Broken: drops back to the home screen right after the start. The game refuses to run on emulators |
+| **Minecraft** (modded, ARM-only APK, `com.mojang.minecraftpe`) | Not installable: needs Android 10 or newer (minSdk 29) | Not installable: needs Android 10 or newer (minSdk 29) | Broken: exits at launch (issue #26) | Broken: exits at launch (issue #26) |
+| **Fall Buddies** (`com.kitkagames.fallbuddies`) | Works: age gate screen | Works: age gate screen | Works | Works: age gate screen |
+| **Toca Kitchen 2** (`com.tocaboca.tocakitchen2`) | Not installable: needs Android 9 or newer (minSdk 28) | Works: start screen, but flaky: the first two tries went back to the home screen | Works | Works: start screen |
+| **Fishing Food** (`com.dicedpixel.fishingfood`) | Broken: crashes at launch and drops to the home screen (2 of 2 tries) | Works: first playable screen | Works | Works: first playable screen |
+| **I Am Monkey** (`com.NewFolderGames.IAmMonkey`) | Not installable: needs Android 11 or newer (minSdk 30) | Not installable: needs Android 11 or newer (minSdk 30) | Works | Works: start screen |
 
 ## Rules of thumb
 
@@ -50,12 +46,12 @@ pick the version in New instance).
 translator (houdini, the same one BlueStacks uses). It works for most games but is a different,
 slower and sometimes crashier path than a game that has native PC (x86) code. Android 11 and 13
 each have their own translator version, and the result can differ between them: Stardew Valley's
-ARM build is black or white on Android 9 and 7 but fine on 13. If a game fails on one version,
+ARM build is black or white on Android 7, 9 and 11 but fine on 13. If a game fails on one version,
 try another before giving up.
 
 **Free Fire on Android 13.** It starts, but long sessions can freeze (issue #14, a problem inside
 the translator). On Android 11 the Free Fire game we tried was fine. Free Fire India crashed on
-Android 13 in this test and has not been tried elsewhere.
+Android 13 in this test; it reached its login screen on Android 7, 9 and 11 (on 11 only after two crashed tries).
 
 **Games that refuse emulators.** Some games detect an emulator and quit or show a black screen
 (Standoff 2). BlueStacks itself fixes some of these by patching the game while it loads; see
@@ -68,7 +64,7 @@ world loads (issue #26), and BlueStacks has the same problem. The official Minec
 Store ships PC-native code and does not have this problem.
 
 **Old Android versions.** Android 7 and 9 are lighter and start quicker, but many current games
-need newer system parts. Use them for older or simpler games, not as the default.
+need newer system parts. Use them for older or simpler games, not as the default. Some games cannot be installed at all there: Brawl Stars and Minecraft need Android 10 or newer, I Am Monkey Android 11, Roblox Android 8, Toca Kitchen 2 Android 9. Fishing Food, which runs on 9 and newer, crashes at launch on Android 7.
 
 ## Games that need BlueStacks' app patching
 
@@ -118,7 +114,7 @@ Open an issue at <https://github.com/lasatre/OpenStacks/issues> with:
   the end of `adb logcat -d` right after the crash, and the instance's `logs/<name>.qemu.log`
   from the data folder.
 
-Please do not post account details or tokens. A result for a version marked Untested is
+Please do not post account details or tokens. A result for a game or version not on the list is
 especially welcome.
 
 ## Technical notes
@@ -136,7 +132,15 @@ especially welcome.
   it was seen working on 5.22.296 (NOTES 10aj.6); NOTES 10ao.1 lifts that. Without the lib the
   loader's hook points still run: app processes fault at `0xdead0000`.
 - Test method: each game started with the launcher intent, left alone for 2 minutes, a screenshot
-  and the crash buffer taken; no taps. Evidence: `work/evidence/full-test/` (local, not in the
-  repository) and `work/evidence/fix-050/`.
+  at 20 seconds and at 2 minutes and the crash buffer taken. The first runs used no taps; in the
+  full matrix, system permission prompts and plain consent screens were accepted to get past them (no sign-in). Evidence: `work/evidence/full-test/` (local, not in the
+  repository), `work/evidence/fix-050/` and `work/evidence/game-matrix/` (with `results.md`: every
+  cell with its APK version and ABI splits).
+- Every game was tested from one pulled APK set (all `pm path` files plus OBB) installed on all four
+  images and checked by sha256: stored in `work/ost-game-apks/<package>/<versionCode>/` on the test
+  PC (manifest.json lists versions, hashes and ABI splits). Most are ARM-only (arm64 libraries run
+  through houdini); Roblox ships an x86_64 split. Every image reports the same ABI list
+  (x86_64, x86, arm64-v8a, armeabi-v7a, armeabi). Results vary a little from run to run on the
+  ARM games; cells marked Flaky say so.
 - Open problems: Free Fire freeze on Android 13 (#14), ARM-only Minecraft (#26): see
   [BACKLOG.md](../BACKLOG.md).

@@ -65,8 +65,9 @@ def _autohide_taskbar() -> bool:
     return bool(shell.SHAppBarMessage(4, ctypes.byref(abd)) & 1)      # ABM_GETSTATE, ABS_AUTOHIDE
 
 
-def handle(win, addr: int):
-    """nativeEvent body: (handled, result) or None to leave the message to Qt."""
+def handle(win, addr: int, title_bar=None, resizable: bool = True):
+    """nativeEvent body: (handled, result) or None to leave the message to Qt. `title_bar`
+    defaults to win.title_bar; resizable=False (dialogs) gives no resize border."""
     msg = wintypes.MSG.from_address(addr)
     if msg.message == WM_NCCALCSIZE and msg.wParam:
         hwnd = msg.hWnd
@@ -84,11 +85,11 @@ def handle(win, addr: int):
                     rc.bottom -= 1
         return True, 0
     if msg.message == WM_NCHITTEST:
-        return True, _hit(win, msg.hWnd, msg.lParam)
+        return True, _hit(win, msg.hWnd, msg.lParam, title_bar or win.title_bar, resizable)
     return None
 
 
-def _hit(win, hwnd: int, lparam: int) -> int:
+def _hit(win, hwnd: int, lparam: int, tb, resizable: bool = True) -> int:
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QToolButton
     x = ctypes.c_short(lparam & 0xFFFF).value
@@ -96,7 +97,7 @@ def _hit(win, hwnd: int, lparam: int) -> int:
     rc = wintypes.RECT()
     u32.GetWindowRect(hwnd, ctypes.byref(rc))
     lx, ly, w, h = x - rc.left, y - rc.top, rc.right - rc.left, rc.bottom - rc.top
-    if not u32.IsZoomed(hwnd):
+    if resizable and not u32.IsZoomed(hwnd):
         b = border_px(hwnd)
         left, right, top, bottom = lx < b, lx >= w - b, ly < b, ly >= h - b
         code = {(1, 0, 1, 0): HTTOPLEFT, (0, 1, 1, 0): HTTOPRIGHT, (1, 0, 0, 1): HTBOTTOMLEFT,
@@ -107,7 +108,6 @@ def _hit(win, hwnd: int, lparam: int) -> int:
             return code
     dpr = win.devicePixelRatioF() or 1.0
     child = win.childAt(QPoint(int(lx / dpr), int(ly / dpr)))
-    tb = win.title_bar
     if child is not None and (child is tb or tb.isAncestorOf(child)) \
             and not isinstance(child, QToolButton):
         return HTCAPTION
@@ -133,3 +133,33 @@ def apply_dwm(hwnd: int, dark: bool, border_rgb: tuple[int, int, int]) -> None:
         dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(v), 4)
     except (OSError, AttributeError):
         pass
+
+
+from PySide6.QtCore import QAbstractNativeEventFilter          # noqa: E402
+
+
+class DialogNativeFilter(QAbstractNativeEventFilter):
+    """The same frame hiding for framed dialogs (theme.Framer): they are found by window handle."""
+
+    def __init__(self, framer):
+        super().__init__()
+        self.framer = framer
+
+    def nativeEventFilter(self, event_type, message):
+        try:
+            if bytes(event_type) != b"windows_generic_MSG":
+                return False, 0
+            addr = int(message)
+            m = wintypes.MSG.from_address(addr)
+            if m.message not in (WM_NCCALCSIZE, WM_NCHITTEST):
+                return False, 0
+            d = self.framer.hwnds.get(m.hWnd)
+            if d is None:
+                return False, 0
+            tb = getattr(d, "_title_bar", None)
+            if tb is None:
+                return False, 0
+            r = handle(d, addr, tb, resizable=False)
+            return r if r is not None else (False, 0)
+        except (RuntimeError, ValueError):                     # a dialog being destroyed
+            return False, 0

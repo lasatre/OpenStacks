@@ -3981,6 +3981,88 @@ while True:
                 f"returned {r} in {took:.2f}s")
 
 
+def check_instance_dialog() -> None:
+    """New/Edit instance dialog (NOTES 10ap.3): the redesigned form saves what the old one did
+    (an untouched dialog changes nothing), the simple-view presets drive the exact values, and
+    the result survives a trip through instances.conf."""
+    import dataclasses
+    import os
+    import tempfile
+    from pathlib import Path
+    try:
+        from PySide6.QtWidgets import QApplication
+        from .config import Store
+        from .instance_dialog import InstanceEditDialog
+    except ImportError as e:
+        _record(SKIP, "instance dialog", f"no Qt: {e}")
+        return
+    bad: list[str] = []
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication
+    cur = QCoreApplication.instance()
+    if cur is None:
+        QApplication([])
+    elif not isinstance(cur, QApplication):       # an earlier check made a GUI-less application
+        _record(SKIP, "instance dialog", "a non-widget QApplication already exists")
+        return
+    st = Store(Path(tempfile.mkdtemp()) / "d.conf")
+    st.check_host_ports = False
+    st.create("A", cpus=3, ram_mb=3000, dpi=280, resolution="1000x1700", adb_port=5601,
+              microphone=True, clipboard="to_host", guest_links="never", gamepad="android",
+              notifications=False, cpu_model="host", shared_folder_ro=False)
+    inst = st.get_instance("A")
+    dlg = InstanceEditDialog(inst, None, store=st)
+    out = dataclasses.replace(inst)
+    dlg.apply_to(out)
+    if dataclasses.asdict(out) != dataclasses.asdict(inst):
+        diff = {k: (v, dataclasses.asdict(out)[k]) for k, v in dataclasses.asdict(inst).items()
+                if dataclasses.asdict(out)[k] != v}
+        bad.append(f"untouched dialog changed {diff}")
+    # presets drive the exact values
+    d = InstanceEditDialog(st.get_instance("A"), None, store=st)
+    k = d.cb_cpus.findData(2)
+    d.cb_cpus.setCurrentIndex(k)
+    d._cpu_picked(k)
+    k = d.cb_mem.findData(2048)
+    d.cb_mem.setCurrentIndex(k)
+    d._mem_picked(k)
+    d._dpi_radios[320].setChecked(True)
+    d.ed_res.setText("1600x900")
+    d.cb_orient.setCurrentIndex(1)
+    d._res_picked()
+    o2 = dataclasses.replace(inst)
+    d.apply_to(o2)
+    if (o2.cpus, o2.ram_mb, o2.dpi, o2.resolution) != (2, 2048, 320, "900x1600"):
+        bad.append(f"presets: {(o2.cpus, o2.ram_mb, o2.dpi, o2.resolution)}")
+    # exact values show as Custom, and the combos follow the exact fields
+    d.sp_cpus.setValue(3)
+    d.sp_ram.setValue(3000)
+    d.sp_dpi.setValue(200)
+    if "Custom (3 cores)" not in d.cb_cpus.currentText() or "3000" not in d.cb_mem.currentText()             or any(r.isChecked() for r in d._dpi_radios.values()):
+        bad.append("custom values not reflected in the presets")
+    # saved to the conf and read back
+    st.update(o2)
+    st2 = Store(st.path) if hasattr(st, "path") else None
+    if st2 is not None and dataclasses.asdict(st2.get_instance("A")) != dataclasses.asdict(o2):
+        bad.append("instances.conf round trip differs")
+    # new dialog: count, title, button, ADB port suggestion
+    dn = InstanceEditDialog(None, None, suggested_adb_port=5700, store=st)
+    dn.sp_count.setValue(3)
+    if dn.count() != 3 or dn.ed_adbport.text() != "5700" or dn.btn_ok.text() != "Create"             or not dn.windowTitle().startswith("New instance"):
+        bad.append(f"new dialog: count {dn.count()} port {dn.ed_adbport.text()} {dn.windowTitle()!r}")
+    if InstanceEditDialog(inst, None, store=st).count() != 1:
+        bad.append("edit dialog count")
+    # every option of the old dialog still has its widget
+    for name in ("ed_name", "cb_image", "sp_cpus", "sp_ram", "ed_res", "sp_dpi", "ed_adbport",
+                 "ed_devices", "cb_renderer", "cb_cpu", "cb_bstver", "ck_notes", "ck_mic",
+                 "cb_camera", "cb_gamepad", "cb_clip", "cb_links", "ed_share", "ck_share_ro",
+                 "ed_append"):
+        if not hasattr(dn, name):
+            bad.append(f"missing {name}")
+    _record(FAIL if bad else PASS, "instance dialog: same saved values, presets, conf round trip",
+            "; ".join(bad) if bad else "untouched dialog is a no-op, presets, Custom, conf, count")
+
+
 def check_manager_thumbs() -> None:
     """Manager thumbnails (NOTES 10af.2) from a raw screencap: RGBA/RGBX/BGRA decoded with
     the right channel order and scaled into the 256x144 box; an all-dark frame (boot screen)
@@ -4126,6 +4208,7 @@ def main() -> int:
     check_root_image_keys()
     check_store_roundtrip()
     check_append()
+    check_instance_dialog()
     check_argv_shape()
     check_irq_slots()
     check_microphone_argv()

@@ -203,6 +203,8 @@ def _draw(name: str, p: QPainter) -> None:
         p.drawRect(QRectF(6.5, 9, 8.5, 8.5))
         p.drawPolyline([QPointF(9, 9), QPointF(9, 6.5), QPointF(17.5, 6.5),
                         QPointF(17.5, 15), QPointF(15, 15)])
+    elif name == "check":
+        p.drawPolyline([QPointF(5.5, 12.5), QPointF(10, 17), QPointF(18.5, 7.5)])
     elif name == "close":
         p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
         p.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))

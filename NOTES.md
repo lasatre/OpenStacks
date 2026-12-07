@@ -3726,3 +3726,24 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   minimize/restore leave the size unchanged; clicks on our maximize/minimize buttons work; captures are not black. Animations not asserted.
 - Sort combo: own `::drop-down` (26 px, no border) and `::down-arrow` (our chevron rendered to a PNG in the temp dir, theme colours, hover /
   open / disabled variants) plus a styled popup list in both themes; the old native arrow is gone.
+
+### 10ap.3 New/Edit instance dialog, one theme for all dialogs
+- `instance_dialog.py` (moved out of `manager.py`, same widget names and `apply_to`): a short default view (Name, Android version for new
+  instances, CPU cores and Memory presets capped at the host's cores/RAM, Resolution as orientation + size presets, DPI 160/240/320, Instance
+  count for new) and an "Advanced settings" scroll area with sections: Performance (vCPUs, RAM, CPU model), Display (resolution, DPI exact),
+  Graphics (GPU renderer; shown disabled with the reason where only gfxstream exists), Peripherals (microphone, camera, gamepad), Desktop
+  integration (clipboard, links from Android, notifications), Files (shared folder, read-only), Network and ports (ADB port), System (reported
+  version, PCI devices, extra -append). "Custom" in a preset combo opens the matching exact field. Port validation and saving are unchanged;
+  an old-vs-new run of the same choices (git master's dialog) gave identical Instances; selftest `instance dialog` covers the round trip.
+  The dialog stays under 680 px high (advanced area scrolls). New instances now also store the options `Store.create()` has no argument for
+  (renderer, notifications, microphone, camera, gamepad, clipboard, links, shared folder): the old New dialog showed them but dropped them.
+  "Instance count" creates name, name_2, ... with the next free ADB port each (the store picks VNC/monitor ports).
+- `theme.py` is the single place for colours (TOKENS), the application stylesheet (manager rules scoped by object name, dialog rules by
+  `QDialog`), the dialog palette, and the `Framer`: an application event filter that gives every top-level `QDialog` (ours, QMessageBox,
+  QInputDialog, the player's and the controls editor's) a themed title bar (title + close), and `ProgressDialog` (replaces QProgressDialog,
+  which lays its children out by hand). Windows: real window styles + `winframe.DialogNativeFilter` (NCCALCSIZE/NCHITTEST, DWM shadow,
+  round corners); elsewhere frameless + `startSystemMove` + a painted outline. `OST_NATIVE_FRAME=1`: normal frame, still themed inside.
+  QFileDialog stays native (the platform's own picker). The player window is not a QDialog and matches no rule (grab with and without the
+  stylesheet is pixel-identical, `work/evidence/ui-manager/player_check.py`).
+- Selftest gotcha: a check that needs a widget `QApplication` must run before the camera checks (they create a GUI-less one; creating widgets
+  on it aborts the process with 0xC0000409), so `check_instance_dialog` runs early.

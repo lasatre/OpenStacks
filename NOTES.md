@@ -3821,6 +3821,8 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   height, centred in the bar).
 
 ### 10ap.9 Player resize on Windows: no calls into QEMU during the size loop
+- **Superseded by 10ap.10** (the user's re-test: still broken, and the title bar no longer dragged the window). The diagnosis below was
+  half right; the fix (`WA_NativeWindow` on the display) caused the title-bar regression and did not stop the see-through chrome.
 - Report: dragging an edge of the player on Windows lagged, the window stopped repainting (the title bar and rail were not drawn while the frame
   followed the cursor), the edge ended far from the cursor. The screen recording shows the new frame outline but the old content.
 - Cause: every resize step re-laid the embedded renderer window out (`NativeDisplay._layout` -> `container.setGeometry`), and moving or resizing a window
@@ -3841,3 +3843,54 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   simple and complex layout, landscape and portrait, right edge, bottom edge and corner: edge within 3 px of the cursor. A drag that makes the window
   taller than the desktop cannot follow (the aspect lock caps the height at the work area); that is by design, not tracked as an error.
   The manager (Windows native path): 15 of 16 drags clean; the bottom-edge drag up to the work-area limit shows 1-2 px jitter at the limit.
+
+### 10ap.10 Player resize on Windows, done right; title-bar drag back
+- **Reports.** (1) Dragging an edge of the player was "very broken": the screen recording (c910d5f, Android11) shows the frame outline at the cursor
+  but the title bar, side panel and status bar see-through (the windows behind show), only the Android picture drawn, and the size jumping between
+  states. (2) After 2c6c96a (10ap.9) resizing was still bad and the title bar no longer moved the window at all.
+- **Title bar (2c6c96a's regression).** 10ap.9 set `WA_NativeWindow` on `NativeDisplay`. Qt then makes every ancestor *and their siblings*
+  native: the title bar became a child HWND of its own (EnumChildWindows: 16 Qt child windows, `WindowFromPoint` over the title = that
+  child, its `WM_NCHITTEST` = HTCLIENT). Windows sends the hit test to the child under the cursor, so the top-level's HTCAPTION never
+  happened: no drag, no double-click maximize, no snap. Without the attribute the only child HWND is QEMU's `gr_renderHostWnd` (Qt's window
+  container parents a foreign window to the top-level, not to the container), and the title hit test is HTCAPTION again. Reverted.
+- **Resize, measured** (`work/evidence/ui-manager/v10/`, Pie64, real mouse input through `SendInput`, a fast bottom-right drag of 300 events
+  ~2-8 ms apart, the window rect and the screen sampled during the drag):
+  | variant | edge behind cursor | chrome on screen |
+  |---|---|---|
+  | c910d5f as shipped | up to 124-202 px, catching up after the mouse stops | see-through most frames (= the user's GIF) |
+  | aspect handling off (`_aspect_chrome` -> None) | 135 px | see-through |
+  | QEMU window not laid out during the drag | 5-6 px | **still see-through** |
+  | same + `SWP_ASYNCWINDOWPOS` instead of Qt's `setGeometry` | 184 px | see-through |
+  | QEMU window released from the player | 9 px | painted every frame |
+  | QEMU window hidden (`ShowWindowAsync`) during the drag | 5 px | painted every frame |
+  | the manager (no foreign child) | 4 px | painted |
+  Two causes, both from QEMU's window being a child window of another process: (a) each layout step resizes it, and its `WM_SIZE`
+  (gr_render.c `gr_layout` -> `gx_show_in` -> gfxstream re-creates its subwindow surface) runs on QEMU's thread while our UI thread waits
+  (the two threads' input queues are attached by the cross-process parent/child link, so `SWP_ASYNCWINDOWPOS` does not help); and (b) while that
+  child is shown, the top-level's own repaints do not reach the screen during the size loop, even with the child left alone (Qt painted
+  every step: 140 resize / 141 paint events of the window in one drag), so the frame grew around a see-through window. The WM_SIZING aspect
+  code was not involved (same result with it off), and nothing resizes the window programmatically inside the loop on Windows.
+- **Fix** (`NativeDisplay.size_loop`, called from `PlayerWindow.nativeEvent` and the pop-out `ScreenWindow`): when Windows' size loop
+  starts from a border (`WM_ENTERSIZEMOVE` with the window's own hit test at the cursor = HTLEFT..HTBOTTOMRIGHT; the first `WM_SIZING`
+  for keyboard sizing) the display takes a screenshot of the picture (GDI `BitBlt` from the screen, ~10-20 ms: the renderer presents through
+  DXGI, so the window's own DC is empty), hides QEMU's window with `ShowWindowAsync` (posted, never waits) and draws the screenshot scaled
+  into its target rect while the edge moves; no layout and no `GetWindowText` poll into QEMU's window meanwhile. `WM_EXITSIZEMOVE`: one
+  layout, `ShowWindowAsync(SW_SHOWNA)`, the screenshot dropped 400 ms later (QEMU's window covers it by then; gfxstream re-presents the last
+  frame when its window is shown, `gx_repaint`). A move by the title bar never hides anything (DWM moves the surface). Safety net: if the
+  loop's end were missed, the display's 250 ms poll ends the hold once our thread no longer has the mouse capture. `OST_SIZE_LIVE=1`
+  keeps the old live layout (comparison). Linux is untouched (no size loop there).
+- **Live check** (`work/evidence/ui-manager/v10/`: `h.py` = the app with an exec socket, `verify.py` + `rec.py` + `final_misc.py` +
+  `final_mgr.py`, run by `final_all.py`, log `final_all.log`): Pie64, Simple and Complex layouts, landscape and portrait. Per combination: title
+  drag 1:1; 12 border drags (four edges out and in, four corners), 60 steps of 22 ms: the dragged edge within 3 px of the cursor, sizes monotonic,
+  the area at the guest's aspect (<1 %), afterwards the picture fills the area (<= 1 px bar) and QEMU's window sits on it, shown. Screen recordings
+  (`rec_<layout>_<orientation>_<what>.gif` + frames): slow corner, fast corner, left edge, top edge, title drag: title bar, side panel / border
+  and status bar painted in every frame (pixel probes at the window's current rect, 9 px inside the moving edges: the compositor shows the
+  window one frame, 2-5 px, behind GetWindowRect). Also: Aero Snap by dragging to the left edge of the left monitor and away again (size
+  restored), double-click maximize / restore, minimize button / restore, side-panel Home (Settings -> launcher in the guest), a click on the
+  screen arrives as touch (getevent), the manager's title drag and edge resizes unchanged (<= 3 px).
+  Result: 202 of 203 checks pass; the one miss is a portrait recording whose window ran past the bottom of the screen (probes off-screen; the
+  frames show the chrome painted). Android13 (`a13run.py`): title drag, corner and left-edge drags, slow / fast / title recordings, 10 of 10.
+  The picture is a still for the length of a drag (the guest keeps running; it comes back live on release). Not re-run: `OST_NATIVE_FRAME=1`
+  (same messages, so the same path) and the Linux build (untouched code path).
+- Not changed: dragging a top or bottom edge into the screen edge triggers Windows 11's vertical snap (full work-area height at the old
+  width), which bypasses WM_SIZING, so the picture gets bars until the next resize. Pre-existing.

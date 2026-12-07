@@ -110,7 +110,7 @@ class BootStateWatch(QThread):
 # -- Windows messages from/for the native screen ------------------------------------------
 # Files dropped on the native screen arrive from QEMU (gr_render.c) as WM_COPYDATA
 # (dwData 'OSTD', UTF-16 paths joined by '\n'); WM_SIZING keeps the pop-out proportional.
-_WM_COPYDATA, _WM_SIZING = 0x004A, 0x0214
+_WM_COPYDATA, _WM_SIZING, _WM_ENTERSIZEMOVE, _WM_EXITSIZEMOVE = 0x004A, 0x0214, 0x0231, 0x0232
 _DROP_MAGIC = 0x4F535444
 
 
@@ -119,6 +119,27 @@ def _win_msg(message):
         return None
     from ctypes import wintypes
     return wintypes.MSG.from_address(int(message))
+
+
+def _sizing_by_mouse(hwnd: int) -> bool:
+    """WM_ENTERSIZEMOVE: is this a resize from a border (not a move by the caption)? The
+    window's own hit test at the cursor says (HTLEFT .. HTBOTTOMRIGHT). WM_SIZING, one mouse
+    step later, catches the rest (keyboard sizing)."""
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    pt = wintypes.POINT()
+    if not u32.GetCursorPos(ctypes.byref(pt)):
+        return False
+    lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+    return 10 <= u32.SendMessageW(wintypes.HWND(hwnd), 0x0084, 0, wintypes.LPARAM(lp)) <= 17
+
+
+def _size_loop(display, on: bool) -> None:
+    """Tell a native display that Windows' size loop starts (first WM_SIZING) or ended
+    (WM_EXITSIZEMOVE); see NativeDisplay.size_loop. Other displays (VNC) have nothing to do."""
+    f = getattr(display, "size_loop", None)
+    if f is not None:
+        f(on)
 
 
 def _dropped_paths(msg) -> Optional[list[str]]:
@@ -251,7 +272,13 @@ class ScreenWindow(QWidget):
             if paths:
                 self.pane.drop_files(paths)
                 return True, 1
+        elif msg is not None and msg.message == _WM_EXITSIZEMOVE:
+            _size_loop(self.pane.display, False)
+        elif msg is not None and msg.message == _WM_ENTERSIZEMOVE:
+            if _sizing_by_mouse(int(msg.hWnd)):       # before the first step, not after it
+                _size_loop(self.pane.display, True)
         elif msg is not None and msg.message == _WM_SIZING:
+            _size_loop(self.pane.display, True)      # picture held while the edge is dragged
             # always proportional, like BlueStacks (maximized: letterboxed in the window colour)
             if _keep_aspect(msg, int(msg.hWnd), *self.pane._screen_size()):
                 return True, 1
@@ -2096,12 +2123,10 @@ class PlayerWindow(ChromeMixin, QMainWindow):
             if res is not None:
                 return res
         msg = _win_msg(message)
-        if msg is not None and msg.message in (0x0231, 0x0232):   # WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE
-            for pane in getattr(self, "_panes", lambda: [])():
-                hold = getattr(pane.display, "hold_layout", None)
-                if hold is not None:
-                    hold(msg.message == 0x0231)
         paths = _dropped_paths(msg) if msg is not None and msg.message == _WM_COPYDATA else None
+        if msg is not None and msg.message == _WM_EXITSIZEMOVE:
+            for pane in self._panes():
+                _size_loop(pane.display, False)
         if paths:                     # dropped on a native screen: its pane, else the current
             sender = int(msg.wParam or 0)
             target = self.current_pane()
@@ -2114,6 +2139,13 @@ class PlayerWindow(ChromeMixin, QMainWindow):
             if target is not None:
                 target.drop_files(paths)
             return True, 1
+        if msg is not None and (msg.message == _WM_SIZING or (
+                msg.message == _WM_ENTERSIZEMOVE and _sizing_by_mouse(int(msg.hWnd)))):
+            # a press on the resize border starts Windows' size loop: hold the picture from
+            # there (the first WM_SIZING is one step late); WM_SIZING covers keyboard sizing
+            pane = self.current_pane()
+            if pane is not None and pane.screen_window is None:
+                _size_loop(pane.display, True)
         if msg is not None and msg.message == _WM_SIZING:
             # dragging an edge keeps the Android screen at the guest's aspect (no letterbox
             # strips growing on one side); never touch winId() here, see ScreenWindow

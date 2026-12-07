@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from . import __version__, paths
+from .chrome import EdgeResize
 from .manager_ui import (TOKENS, InstanceRow, TitleBar, _tool, android_label, android_rank,
                          retint, statusbar_stylesheet, stylesheet)
 from .adb import Adb, AdbError
@@ -172,7 +173,8 @@ class ManagerWindow(QMainWindow):
         # Windows: keep the real window styles (resize, Aero Snap, animations) and hide the
         # frame in nativeEvent (winframe.py); elsewhere: a frameless window moved/resized by
         # the window system (startSystemMove / startSystemResize)
-        self._winframe = self._frameless and sys.platform == "win32"
+        self._winframe = (self._frameless and sys.platform == "win32"
+                          and os.environ.get("OST_FORCE_FRAMELESS", "") != "1")
         if self._frameless and not self._winframe:
             self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(780, 600)
@@ -184,9 +186,8 @@ class ManagerWindow(QMainWindow):
         self._compact = self._tiny = False
         self.setCentralWidget(self._build_ui())
         self.statusBar().setSizeGripEnabled(False)
-        self._edge_cursor = False
         self._apply_frame()
-        QApplication.instance().installEventFilter(self)
+        self._edge_resize = EdgeResize(self, lambda: self._frameless and not self._winframe)
 
         self.statusBar().showMessage("Tip: double-click an instance to open its player; tick several to start, stop or delete them together.")
         self.micFailed.connect(lambda m: self.statusBar().showMessage(m, 8000))
@@ -370,8 +371,6 @@ class ManagerWindow(QMainWindow):
             pass
 
     # -- frameless window --------------------------------------------------------------------
-    EDGE = 5                                    # px of the window edge that resizes
-
     def _show_menu(self) -> None:
         m = QMenu(self)
         m.setObjectName("mgrMenu")
@@ -412,57 +411,6 @@ class ManagerWindow(QMainWindow):
             p.setPen(QColor(self._tokens["border"]))
             p.drawRect(self.rect().adjusted(0, 0, -1, -1))
             p.end()
-
-    def _edges_at(self, gpos) -> Qt.Edges:
-        pos = self.mapFromGlobal(gpos)
-        r, e = self.rect(), self.EDGE
-        edges = Qt.Edges()
-        if pos.x() < e:
-            edges |= Qt.LeftEdge
-        if pos.x() >= r.width() - e:
-            edges |= Qt.RightEdge
-        if pos.y() < e:
-            edges |= Qt.TopEdge
-        if pos.y() >= r.height() - e:
-            edges |= Qt.BottomEdge
-        return edges
-
-    @staticmethod
-    def _edge_shape(edges) -> Qt.CursorShape:
-        h = bool(edges & (Qt.LeftEdge | Qt.RightEdge))
-        v = bool(edges & (Qt.TopEdge | Qt.BottomEdge))
-        if h and v:
-            diag = bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge)
-            return Qt.SizeFDiagCursor if diag else Qt.SizeBDiagCursor
-        return Qt.SizeHorCursor if h else Qt.SizeVerCursor
-
-    def eventFilter(self, obj, ev) -> bool:
-        """Edge / corner resize of the frameless window (system resize: snapping, Wayland
-        and X11 handled by the window system). No margins while maximized."""
-        t = ev.type()
-        if (not self._frameless or self._winframe or t not in (QEvent.MouseMove, QEvent.MouseButtonPress)
-                or not isinstance(obj, QWidget) or obj.window() is not self
-                or self.isMaximized() or self.isFullScreen()):
-            if self._edge_cursor and not (self._frameless and t == QEvent.MouseMove):
-                QApplication.restoreOverrideCursor()
-                self._edge_cursor = False
-            return False
-        edges = self._edges_at(ev.globalPosition().toPoint())
-        if not edges:
-            if self._edge_cursor:
-                QApplication.restoreOverrideCursor()
-                self._edge_cursor = False
-            return False
-        if t == QEvent.MouseMove and not self._edge_cursor:
-            QApplication.setOverrideCursor(QCursor(self._edge_shape(edges)))
-            self._edge_cursor = True
-        elif t == QEvent.MouseMove:
-            QApplication.changeOverrideCursor(QCursor(self._edge_shape(edges)))
-        if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
-            wh = self.windowHandle()
-            if wh is not None and wh.startSystemResize(edges):
-                return True
-        return False
 
     def nativeEvent(self, event_type, message):
         if self._winframe and bytes(event_type) == b"windows_generic_MSG":

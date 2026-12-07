@@ -1823,9 +1823,6 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         super().showEvent(ev)
         self.chrome_shown()
 
-    def eventFilter(self, obj, ev) -> bool:
-        return self.chrome_event_filter(obj, ev) or super().eventFilter(obj, ev)
-
     def attach_side_panel(self, panel: QWidget) -> None:
         """Dock a panel (the controls editor) at the window's right edge, BlueStacks-style."""
         self._side_row.addWidget(panel)

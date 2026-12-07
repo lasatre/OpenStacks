@@ -257,8 +257,8 @@ def player_sheet(t: dict) -> str:
 #playerWin QTabBar::close-button:hover {{ background: {t['danger']}; border-radius: 3px; }}
 #playerTitle {{ background: {t['panel']}; border: none; border-bottom: 1px solid {t['border']}; }}
 #playerTitle QLabel {{ background: transparent; color: {t['text']}; }}
-#playerTitleName {{ font-weight: bold; font-size: 13px; }}
-#playerTitleSub {{ color: {t['muted']}; font-size: 10px; }}
+#playerTitleSub {{ color: {t['muted']}; padding: 0; margin: 0; }}
+#playerTitleName {{ padding: 0; margin: 0; }}
 #playerTitle QToolButton {{ background: transparent; border: none; border-radius: 0; padding: 0; }}
 #playerTitle QToolButton:hover {{ background: {t['tile_hover']}; }}
 #playerTitle QToolButton#winClose:hover {{ background: {t['danger']}; }}

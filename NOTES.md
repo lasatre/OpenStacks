@@ -3807,3 +3807,15 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
 - Live check (`work/evidence/ui-manager/live_bg.py`: Pie64, pixel samples of the real window): bar beside the picture and QEMU's own
   letterbox (the aspect is forced off to expose it) in landscape and portrait, full screen, after a live theme switch, in both player layouts,
   the bar never black while rotating.
+
+### 10ap.8 Frameless resize zone, compact title text
+- User test on Fedora: the 5 px resize edge of the frameless windows could hardly be grabbed. One helper, `chrome.EdgeResize` (manager and player share
+  it; the duplicated filter code in `ManagerWindow` and `ChromeMixin` is gone): 10 logical px along a side (scales with the screen DPI), 16 px along
+  each side of a corner. An application-wide filter takes the press over any child widget; a 40 ms timer follows the pointer for the cursor (mouse
+  move events only reach widgets that track the mouse). The player's Android screen is a native child that takes its own events, so the player keeps a
+  reserved margin of `CHROME_BORDER` = 8 px (panel colour, 1 px outline off Windows) around it; the Windows hit-test border of the manager is
+  SM_CXSIZEFRAME + SM_CXPADDEDBORDER (8 px at 100 %) and the player's is now the same 8 px. Dialogs are fixed-size and have no resize zone.
+- `OST_FORCE_FRAMELESS=1` runs the non-Windows path on Windows. `work/evidence/ui-manager/edge_test.py` drives it with real mouse input: grabs at 3, 6
+  and 9 px from every edge and corner of the manager and the player, checking the size change and the cursor shape.
+- Title text: the player title's name and subtitle are one compact block (zero spacing and margins, fixed fonts, label height = the font's line
+  height, centred in the bar).

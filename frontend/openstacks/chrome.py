@@ -17,14 +17,15 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QPainter
+from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QToolButton, QVBoxLayout,
                                QWidget)
 
 from . import icons
 
-CHROME_BORDER = 5                        # px (logical) of the window edge that resizes
+CHROME_BORDER = 8                        # px (logical) of the window edge that resizes
+EDGE_ZONE, CORNER_ZONE = 10, 16           # frameless resize grab zone: along the side / along each side of a corner
 TITLE_H = 40
 
 
@@ -63,16 +64,30 @@ class PlayerTitleBar(QWidget):
         self.logo.setPixmap(brand.app_icon().pixmap(QSize(22, 22)))
         h.addWidget(self.logo)
         h.addSpacing(8)
-        col = QVBoxLayout()
+        # name + subtitle: one compact two-line block, centred in the bar. Fonts are set here
+        # (not in the stylesheet) so each label's height is its font's line height, no more
+        block = QWidget(self)                     # fixed height: spare bar height never opens a gap
+        col = QVBoxLayout(block)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
-        self.title = QLabel("OpenStacks Player", self)
+        self.title = QLabel("OpenStacks Player", block)
         self.title.setObjectName("playerTitleName")
-        self.subtitle = QLabel("", self)
+        self.subtitle = QLabel("", block)
         self.subtitle.setObjectName("playerTitleSub")
-        col.addWidget(self.title)
-        col.addWidget(self.subtitle)
-        h.addLayout(col)
+        for lb, px, bold in ((self.title, 13, True), (self.subtitle, 10, False)):
+            f = lb.font()
+            f.setPixelSize(px)
+            f.setBold(bold)
+            lb.setFont(f)
+            lb.setContentsMargins(0, 0, 0, 0)
+            lb.setIndent(0)
+            lb.setMargin(0)
+            lb.setFixedHeight(QFontMetrics(f).height())
+            lb.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            col.addWidget(lb)
+        self._block = block
+        block.setFixedHeight(self.title.height())
+        h.addWidget(block, 0, Qt.AlignVCenter)
         h.addSpacing(10)
         self.btns: dict[str, QToolButton] = {}
         h.addWidget(self._add("back", "arrow_left", "Back (Android back; from a log view, to the screen)",
@@ -98,6 +113,7 @@ class PlayerTitleBar(QWidget):
         self.title.setText(name)
         self.subtitle.setText(subtitle)
         self.subtitle.setVisible(bool(subtitle))
+        self._block.setFixedHeight(self.title.height() + (self.subtitle.height() if subtitle else 0))
 
     def _set_icon(self, key: str, name: str, tip: str) -> None:
         b = self.btns[key]
@@ -129,6 +145,103 @@ class PlayerTitleBar(QWidget):
         super().mouseDoubleClickEvent(ev)
 
 
+class EdgeResize(QObject):
+    """Edge and corner resize of a frameless window (everywhere but the Windows native path),
+    shared by the manager and the player. The window system does the resizing
+    (QWindow.startSystemResize: snapping, X11 and Wayland); this finds the grab zone and shows
+    the cursor. An application-wide filter sees presses over any child widget, and a short timer
+    follows the pointer for the cursor (mouse-move events only reach widgets that track the
+    mouse). EDGE_ZONE logical px along a side (so it scales with the screen's DPI), CORNER_ZONE
+    along each side of a corner. A native child window (the player's Android screen) takes its
+    own events: the player keeps a reserved margin of CHROME_BORDER around it."""
+
+    def __init__(self, win: QWidget, enabled):
+        super().__init__(win)
+        self.win = win
+        self.enabled = enabled                    # () -> bool: frameless and not maximized
+        self._cursor_on = False
+        self._tick = QTimer(self)
+        self._tick.setInterval(40)
+        self._tick.timeout.connect(self._poll)
+        QApplication.instance().installEventFilter(self)
+        self._tick.start()
+
+    def _active(self) -> bool:
+        w = self.win
+        return (bool(self.enabled()) and w.isVisible() and not w.isMaximized()
+                and not w.isFullScreen() and not w.isMinimized())
+
+    def edges_at(self, gpos) -> "Qt.Edges":
+        w = self.win
+        p = w.mapFromGlobal(gpos)
+        r = w.rect()
+        edges = Qt.Edges()
+        if not r.contains(p):
+            return edges
+        e, c = EDGE_ZONE, CORNER_ZONE
+        left, right = p.x() < e, p.x() >= r.width() - e
+        top, bottom = p.y() < e, p.y() >= r.height() - e
+        # corners: the zone reaches CORNER_ZONE along both sides
+        if p.x() < c and p.y() < c and (left or top):
+            return Qt.LeftEdge | Qt.TopEdge
+        if p.x() >= r.width() - c and p.y() < c and (right or top):
+            return Qt.RightEdge | Qt.TopEdge
+        if p.x() < c and p.y() >= r.height() - c and (left or bottom):
+            return Qt.LeftEdge | Qt.BottomEdge
+        if p.x() >= r.width() - c and p.y() >= r.height() - c and (right or bottom):
+            return Qt.RightEdge | Qt.BottomEdge
+        if left:
+            edges |= Qt.LeftEdge
+        if right:
+            edges |= Qt.RightEdge
+        if top:
+            edges |= Qt.TopEdge
+        if bottom:
+            edges |= Qt.BottomEdge
+        return edges
+
+    @staticmethod
+    def shape(edges) -> Qt.CursorShape:
+        h = bool(edges & (Qt.LeftEdge | Qt.RightEdge))
+        v = bool(edges & (Qt.TopEdge | Qt.BottomEdge))
+        if h and v:
+            diag = bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge)
+            return Qt.SizeFDiagCursor if diag else Qt.SizeBDiagCursor
+        return Qt.SizeHorCursor if h else Qt.SizeVerCursor
+
+    def _set_cursor(self, edges) -> None:
+        if edges:
+            cur = QCursor(self.shape(edges))
+            if self._cursor_on:
+                QApplication.changeOverrideCursor(cur)
+            else:
+                QApplication.setOverrideCursor(cur)
+                self._cursor_on = True
+        elif self._cursor_on:
+            QApplication.restoreOverrideCursor()
+            self._cursor_on = False
+
+    def _poll(self) -> None:
+        if not self._active() or QApplication.mouseButtons() != Qt.NoButton:
+            self._set_cursor(Qt.Edges())
+            return
+        # only while the pointer is over this window and nothing (a popup) is above it
+        if QApplication.activePopupWidget() is not None:
+            self._set_cursor(Qt.Edges())
+            return
+        self._set_cursor(self.edges_at(QCursor.pos()))
+
+    def eventFilter(self, obj, ev) -> bool:
+        if (ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton
+                and isinstance(obj, QWidget) and obj.window() is self.win and self._active()):
+            edges = self.edges_at(ev.globalPosition().toPoint())
+            if edges:
+                wh = self.win.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    return True
+        return False
+
+
 class ChromeMixin:
     """For a QMainWindow whose menu widget is a PlayerTitleBar."""
 
@@ -136,9 +249,11 @@ class ChromeMixin:
         self.chrome_bar = bar
         self.chrome_border = CHROME_BORDER
         self._chrome_on = os.environ.get("OST_NATIVE_FRAME", "") != "1"
-        self._chrome_win = self._chrome_on and sys.platform == "win32"
+        # OST_FORCE_FRAMELESS=1: the non-Windows path (frameless + system move / resize) on
+        # Windows too, so it can be tested there
+        self._chrome_win = (self._chrome_on and sys.platform == "win32"
+                            and os.environ.get("OST_FORCE_FRAMELESS", "") != "1")
         self._chrome_dwm = False
-        self._edge_cursor = False
         self._want_size = None
         if self._chrome_on and not self._chrome_win:
             self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -147,8 +262,7 @@ class ChromeMixin:
         bar.minimizeClicked.connect(self.showMinimized)
         bar.maximizeClicked.connect(self.chrome_toggle_maximize)
         bar.closeClicked.connect(self.close)
-        if self._chrome_on and not self._chrome_win:
-            QApplication.instance().installEventFilter(self)
+        self._edge_resize = EdgeResize(self, lambda: self._chrome_on and not self._chrome_win)
         self.chrome_apply()
 
     # -- state ---------------------------------------------------------------------------
@@ -169,7 +283,7 @@ class ChromeMixin:
         full = self.isFullScreen()
         self.chrome_bar.setVisible(self._chrome_on and not full)
         edge = self._chrome_on and not full and not self.isMaximized()
-        m = (self.chrome_border if self._chrome_win else 1) if edge else 0
+        m = self.chrome_border if edge else 0       # reserved: a native child takes the events at the edge
         self.setContentsMargins(m, 0, m, m)
         self.chrome_bar.set_maximized(self.isMaximized())
         self.update()
@@ -179,9 +293,12 @@ class ChromeMixin:
         if not self._chrome_on or self.isFullScreen() or self.isMaximized():
             return
         from . import theme
+        t = theme.tokens()
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(theme.tokens()["border"] if not self._chrome_win
-                                       else theme.tokens()["panel"]))
+        p.fillRect(self.rect(), QColor(t["panel"]))
+        if not self._chrome_win:                    # 1 px outline: the window is frameless
+            p.setPen(QColor(t["border"]))
+            p.drawRect(self.rect().adjusted(0, 0, -1, -1))
         p.end()
 
     def chrome_native(self, addr: int):
@@ -218,54 +335,3 @@ class ChromeMixin:
             c = QColor(theme.tokens()["border"])
             winframe.apply_dwm(int(self.winId()), brand.is_dark(), (c.red(), c.green(), c.blue()))
         self.chrome_bar.retint()
-
-    # -- Linux / non-Windows: edge resize ---------------------------------------------------
-    def _chrome_edges(self, gpos) -> Qt.Edges:
-        pos = self.mapFromGlobal(gpos)
-        r, e = self.rect(), 5
-        edges = Qt.Edges()
-        if pos.x() < e:
-            edges |= Qt.LeftEdge
-        if pos.x() >= r.width() - e:
-            edges |= Qt.RightEdge
-        if pos.y() < e:
-            edges |= Qt.TopEdge
-        if pos.y() >= r.height() - e:
-            edges |= Qt.BottomEdge
-        return edges
-
-    @staticmethod
-    def _chrome_shape(edges) -> Qt.CursorShape:
-        h = bool(edges & (Qt.LeftEdge | Qt.RightEdge))
-        v = bool(edges & (Qt.TopEdge | Qt.BottomEdge))
-        if h and v:
-            diag = bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge)
-            return Qt.SizeFDiagCursor if diag else Qt.SizeBDiagCursor
-        return Qt.SizeHorCursor if h else Qt.SizeVerCursor
-
-    def chrome_event_filter(self, obj, ev) -> bool:
-        t = ev.type()
-        if (not self._chrome_on or self._chrome_win or t not in (QEvent.MouseMove, QEvent.MouseButtonPress)
-                or not isinstance(obj, QWidget) or obj.window() is not self
-                or self.isMaximized() or self.isFullScreen()):
-            if self._edge_cursor and not (self._chrome_on and t == QEvent.MouseMove):
-                QApplication.restoreOverrideCursor()
-                self._edge_cursor = False
-            return False
-        edges = self._chrome_edges(ev.globalPosition().toPoint())
-        if not edges:
-            if self._edge_cursor:
-                QApplication.restoreOverrideCursor()
-                self._edge_cursor = False
-            return False
-        if t == QEvent.MouseMove:
-            if not self._edge_cursor:
-                QApplication.setOverrideCursor(QCursor(self._chrome_shape(edges)))
-                self._edge_cursor = True
-            else:
-                QApplication.changeOverrideCursor(QCursor(self._chrome_shape(edges)))
-        elif ev.button() == Qt.LeftButton:
-            wh = self.windowHandle()
-            if wh is not None and wh.startSystemResize(edges):
-                return True
-        return False

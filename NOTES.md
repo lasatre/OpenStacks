@@ -3947,3 +3947,64 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
 - Harness lesson: the v10/v11 recorders grabbed the screen from a thread inside the app, which holds the GIL ~40 ms per grab and slows
   every size step; that magnified the bug (and is why the 10ap.10 numbers were so large). `ext_drag.py` records from its own process.
 
+
+
+## 10aq. First-launch setup, offline mode, images without the internet, BlueStacks import (`first-launch`)
+
+### 10aq.1 Setup screen (`setup.py`)
+A themed `QDialog` (the app's dialog frame), step indicator and Back / Next: **Welcome** (theme System / Light / Dark, applied live),
+**Internet** (Online | Offline cards; separate checkbox "Block internet inside Android too"), **Online features** (one switch per feature, each
+with what it does and the host it contacts; skipped when Offline), **Get started** (Create an instance = the normal New instance dialog,
+Import from BlueStacks, Skip). Settings > Internet has the same switches and "Run setup again...". Nothing is saved before the step to
+Get started (`commit()` writes the choices, `setup_done=true`); until then `netpolicy.hold(True)` keeps the whole app offline, so closing the
+setup early leaves a quiet app and the setup shows again next time. First launch = no `setup_done` and no instances
+(`Store.needs_setup()`); a user who already has instances is marked done silently with today's settings (everything online).
+New global settings: `setup_done offline images_download third_party_downloads block_guest_net` (+ the existing `controls_download`,
+`online_refresh`, `follow_lib_updates`, `update_check`); new instance setting `block_net`.
+
+### 10aq.2 Network policy (`netpolicy.py` over `patches/_net.py`)
+`_net.py` (stdlib only, shared by the front-end and the in-process patches) owns the policy and the only `urlopen`: `_net.urlopen(feature, req,
+timeout, opener=None)` raises `OfflineError("<feature> is turned off in Settings")` (an `OSError`; " (OpenStacks is set to Offline)" is added
+when the master switch is the reason) before any socket is touched. Features and their switches: `images` (images_download), `controls`
+(controls_download), `hotfix` (online_refresh), `update` (update_check), `thirdparty` (third_party_downloads: Lawnchair, Magisk, adb
+platform-tools); `offline` overrides all. `hotfix.configure(g)` (already called at manager start, player start, Settings save, CLI tools)
+pushes the settings in; patches read the same module (`import _net`) and the env `OST_NET_BLOCK` mirrors it for child processes.
+Routed through it: images.py (`_open`, install start), `_hpp._get`, controls/cloud.py (`fetch` returns "offline" without recording a failure),
+updatecheck.py, magisk.py, checks.py, `_lib.fetch`. Selftest `every outbound request goes through netpolicy` greps for any other
+`urlopen`/`opener.open`. Not covered on purpose: 127.0.0.1 traffic and links opened in the user's own browser. UI: the preflight's "Download
+platform-tools" button is hidden when blocked; the image dialogs explain what is off.
+**Block internet inside Android**: `restrict=on` on the user netdev (`qemu_engine.guest_net_blocked`: instance `block_net` or global). The
+`hostfwd` adb port, the controls channel, monitor and VNC are untouched (verified: boot, adb, `ping 8.8.8.8` gets no answer).
+
+### 10aq.3 Images while offline (`images.py`, `imageflow.py`)
+Sources: **download** (needs `images` allowed), **installed BlueStacks** (`install_from_bluestacks`: reads Engine/<Image>/fastboot.vdi for the boot
+files, copies Root.vhd / Data_orig.vhdx / oem files, then runs the patches; BlueStacks is only read; Windows only, hidden elsewhere; before
+this an installed-engine build was never patched), **a downloaded installer** (`install_from_file`: `identify_installer` matches size then md5
+against every catalog build, refuses wrong / damaged / other-image files; unpack + patch as a download; the user's file is never deleted).
+The instance dialog shows an "Image source" row for an image that is not installed; `ImageSourceDialog` asks otherwise (setup, import).
+Patches offline: `_lib.fetch` uses the deps cache, else raises OfflineError; `10_debloat_lawnchair` then skips the launcher swap **and keeps
+BlueStacks' launchers** (otherwise the image has none), `30_hpp_hotfix` uses the rule snapshot and ships no lib; each calls `_net.note(...)`.
+`apply_patches(info=)` returns the notes, stored in `manifest.source.notes` (and the instance's Activity log). The patch fingerprint does not
+contain the network state, so nothing re-patches in a loop (selftest: `ensure_patched` returns None for an offline-patched image). Once the
+matching switches allow it, the manager shows a one-line bar (`images.pending_online_fixes`) with "Apply them now" = the normal `repatch`.
+
+### 10aq.4 Import from BlueStacks (`bsimport.py`, `importdlg.py`)
+Reads only `display_name cpus ram fb_width fb_height dpi` per `bst.instance.<name>.*` of `ProgramData/BlueStacks_nxt/bluestacks.conf` (the file also
+holds an account name) and lists instances that have `Engine/<name>/Data.vhdx`; image = name without `_<n>` (Pie64_5 -> Pie64 -> Android 9). Clones
+are full copies, not differencing disks: on this machine Pie64_4 has its own `Root_4.vhd` and Pie64_5 references Pie64's Root.vhd, all three
+`Data.vhdx` are type="Normal" with no VHDX parent locator. `vhdx_info` reads the header (File Parameters HasParent flag / parent locator
+item); such a disk is listed as "cannot be imported". Import = `copy_disk` through `Data.vhdx.part` (progress, cancel, error: partial removed),
+then `Store.create` with the same cores / RAM / resolution / DPI; refuses when HD-Player & co run, when free space < size + 2 GB. The Root.vhd
+is ours (the base image's assets), not the clone's copy. Test: see 10aq.6.
+
+### 10aq.5 Selftest
+`python -m openstacks.selftest` (or `--first-launch` for only these): offline mode with tripwires on socket / urllib / http.client running the update
+check, controls lookup, hotfix refresh, image install start, third-party fetches and a whole patch run (0 attempts); source scan; guest restrict;
+setup flow; BlueStacks import on a synthetic folder (incl. a differencing VHDX); installer identification and an offline install from a
+fabricated 7z. Known failing check on this box that is unrelated: `shfl host C test` ("link to a named pipe").
+
+### 10aq.6 Live checks (`work/evidence/first-launch/`)
+Screenshots of every setup page, the import list (real BlueStacks instances), Settings and the instance dialog, both themes (real windows).
+`fresh_run.log`: fresh profile, Offline, Pie64 from the installed BlueStacks (6 s), instance with `restrict=on`, boots to the launcher
+(BlueStacks' own: no Lawnchair offline) in ~18 s, guest cannot ping out, 0 non-loopback connection attempts by the front-end (tripwires).
+`import_run.log`: Pie64_5 (smallest, 15.4 GB) imported and booted.

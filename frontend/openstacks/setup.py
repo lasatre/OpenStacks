@@ -458,7 +458,7 @@ class SetupDialog(QDialog):
     # -- look -------------------------------------------------------------------------------
     def _restyle(self) -> None:
         t = theme.tokens()
-        self.setStyleSheet(f"""
+        sheet = f"""
 QLabel#setupH1 {{ font-size: 22px; font-weight: bold; color: {t['text']}; }}
 QFrame#setupCard {{ background: {t['row']}; border: 2px solid {t['border']}; border-radius: 10px; }}
 QFrame#setupCard:hover {{ border-color: {t['muted']}; background: {t['row_hover']}; }}
@@ -470,7 +470,11 @@ QFrame#setupCard[off="true"] QLabel {{ color: {t['muted']}; }}
 QFrame#setupCard QLabel#cardBadge {{ color: {t['on_accent']}; background: {t['accent']};
     border-radius: 8px; padding: 1px 8px; }}
 QCheckBox#featTitle {{ font-weight: bold; }}
-""")
+"""
+        if sheet == getattr(self, "_sheet", None):
+            return                      # setStyleSheet itself raises palette events: no loop
+        self._sheet = sheet
+        self.setStyleSheet(sheet)
         self.logo.setPixmap(brand.logo(110, stacked=True)) if hasattr(self, "logo") else None
         self.steps.update()
         for lb, server, text in getattr(self, "_feat_labels", []):

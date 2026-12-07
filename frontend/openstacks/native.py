@@ -127,68 +127,6 @@ if sys.platform == "win32":
             _user32.ShowWindow(hwnd, 0)        # SW_HIDE
             _user32.SetParent(hwnd, None)
 
-    _user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
-    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-
-    def _size_loop_over() -> bool:
-        """Windows' size loop holds the mouse capture of our UI thread; none = it ended."""
-        return not _user32.GetCapture()
-
-    def _set_shown_async(hwnd: int, on: bool) -> None:
-        """Hide / show QEMU's window without waiting for QEMU's thread (posted to it)."""
-        if hwnd and _user32.IsWindow(hwnd):
-            _user32.ShowWindowAsync(hwnd, 8 if on else 0)      # SW_SHOWNA / SW_HIDE
-
-    def _screen_snapshot(hwnd: int):
-        """What QEMU's window shows right now, as a QImage, read back from the screen (the
-        composed desktop: the renderer presents through DXGI, so the window's own DC is
-        empty). None when that fails."""
-        from PySide6.QtGui import QImage
-        r = wintypes.RECT()
-        if not hwnd or not _user32.GetWindowRect(hwnd, ctypes.byref(r)):
-            return None
-        w, h = r.right - r.left, r.bottom - r.top
-        if w <= 0 or h <= 0 or w * h > 64_000_000:
-            return None
-        gdi = ctypes.windll.gdi32
-        gdi.CreateCompatibleDC.restype = wintypes.HDC
-        gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-        gdi.SelectObject.restype = wintypes.HGDIOBJ
-        gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-        gdi.BitBlt.argtypes = [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.HDC, ctypes.c_int,
-                                                                     ctypes.c_int, wintypes.DWORD]
-        gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
-                                  ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
-        gdi.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-        gdi.DeleteDC.argtypes = [wintypes.HDC]
-        _user32.GetDC.restype = wintypes.HDC
-        _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-        sdc = _user32.GetDC(None)
-        if not sdc:
-            return None
-        mdc = gdi.CreateCompatibleDC(sdc)
-        bmp = gdi.CreateCompatibleBitmap(sdc, w, h)
-        img = None
-        try:
-            if mdc and bmp:
-                old = gdi.SelectObject(mdc, bmp)
-                ok = gdi.BitBlt(mdc, 0, 0, w, h, sdc, r.left, r.top, 0x00CC0020)   # SRCCOPY
-                gdi.SelectObject(mdc, old)
-                if ok:
-                    # BITMAPINFOHEADER: top-down 32 bpp
-                    bih = (ctypes.c_uint32 * 10)(40, w, (-h) & 0xFFFFFFFF, 1 | (32 << 16), 0,
-                                                 0, 0, 0, 0, 0)
-                    buf = ctypes.create_string_buffer(w * h * 4)
-                    if gdi.GetDIBits(mdc, bmp, 0, h, buf, bih, 0) == h:
-                        img = QImage(buf.raw, w, h, w * 4, QImage.Format_RGB32).copy()
-        finally:
-            if bmp:
-                gdi.DeleteObject(bmp)
-            if mdc:
-                gdi.DeleteDC(mdc)
-            _user32.ReleaseDC(None, sdc)
-        return img
-
 else:
     # -- X11 (Xlib through ctypes, on a connection of our own) --------------------------
     class _XClassHint(ctypes.Structure):                 # Xlib-allocated: XFree both
@@ -378,15 +316,6 @@ else:
             x.XReparentWindow(d, xid, x.XDefaultRootWindow(d), 0, 0)
             x.XSync(d, 0)
 
-    def _set_shown_async(xid: int, on: bool) -> None:      # Windows only (size loop)
-        pass
-
-    def _size_loop_over() -> bool:
-        return True
-
-    def _screen_snapshot(xid: int):
-        return None
-
 
 class NativeDisplay(QWidget):
     """Hosts the renderer window, letterboxed to the guest's aspect ratio."""
@@ -399,11 +328,6 @@ class NativeDisplay(QWidget):
         self._rotation = 0
         self._lost = False             # our embedded window died while QEMU kept running
         self._bg: Optional[QColor] = None   # letterbox colour (the theme's display colour)
-        self._sizing = False           # Windows' size loop runs: QEMU's window is hidden, not laid out
-        self._snap = None              # QImage of the picture, shown scaled while sizing
-        self._snap_clear = QTimer(self, singleShot=True, interval=400)
-        self._snap_clear.timeout.connect(self._drop_snapshot)
-        self._lost_loop = 0            # polls that found the size loop gone while still sizing
         self._pid_since = 0.0
         self._pid = 0
         self._hwnd = 0                 # HWND (Windows) / XID (X11)
@@ -434,36 +358,6 @@ class NativeDisplay(QWidget):
         self._bg = QColor(color)
         self.update()
 
-    def size_loop(self, on: bool) -> None:
-        """Windows: the user drags an edge of our window (WM_ENTERSIZEMOVE from a border, or the
-        first WM_SIZING, .. WM_EXITSIZEMOVE).
-        QEMU's window is a child from another process: laying it out on every mouse step is
-        a synchronous call that waits for QEMU's display thread (which re-creates the
-        renderer's surface on every WM_SIZE), so the edge fell far behind the cursor; and while
-        that child is shown, Windows did not show our own repaints during the drag (title bar,
-        side panel and status bar went see-through). So for the drag the picture is a
-        screenshot scaled into the display area and QEMU's window is hidden (asynchronously:
-        no waiting on QEMU); one layout and a show when the drag ends (NOTES 10ap.10)."""
-        if on == self._sizing:
-            return
-        if on:
-            if self._container is None or not self._hwnd or os.environ.get("OST_SIZE_LIVE") == "1":
-                return
-            self._snap_clear.stop()
-            self._snap = _screen_snapshot(self._hwnd)
-            self._sizing = True
-            _set_shown_async(self._hwnd, False)
-            self.update()
-        else:
-            self._sizing = False
-            self._layout()
-            _set_shown_async(self._hwnd, True)
-            self._snap_clear.start()           # covered by QEMU's window once it shows again
-
-    def _drop_snapshot(self) -> None:
-        self._snap = None
-        self.update()
-
     def set_aspect(self, w: int, h: int) -> None:
         self._aspect = (max(1, w), max(1, h))
         self._layout()
@@ -489,14 +383,7 @@ class NativeDisplay(QWidget):
                 self._embed(hwnd)
             else:
                 self.update()              # keep the waiting text current
-        if self._sizing and _size_loop_over():
-            # safety net: the end of the loop was missed (it normally comes as WM_EXITSIZEMOVE)
-            self._lost_loop += 1
-            if self._lost_loop >= 2:
-                self.size_loop(False)
-        else:
-            self._lost_loop = 0
-        if self._hwnd and not self._sizing:     # GetWindowText waits for QEMU's thread too
+        if self._hwnd:
             rot = display_rotation(self._hwnd)
             if rot != self._rotation:      # portrait <-> landscape: re-letterbox
                 self._rotation = rot
@@ -536,7 +423,6 @@ class NativeDisplay(QWidget):
         present window (in QEMU) down with the player."""
         if self._hwnd:
             _release(self._hwnd)
-        self._sizing, self._snap = False, None
         if self._container is not None:
             self._container.hide()
             self._container.setParent(None)
@@ -560,8 +446,6 @@ class NativeDisplay(QWidget):
         return QRect((w - tw) // 2, (h - th) // 2, tw, th)
 
     def _layout(self) -> None:
-        if self._sizing:                 # laid out once when the size loop ends
-            return
         if self._container is not None:
             self._container.setGeometry(self._target_rect())
 
@@ -573,8 +457,6 @@ class NativeDisplay(QWidget):
         p = QPainter(self)
         # letterbox strips (window not at the guest's aspect) blend with the window
         p.fillRect(self.rect(), self._bg if self._bg is not None else self.palette().window())
-        if self._snap is not None and self._container is not None:
-            p.drawImage(self._target_rect(), self._snap)   # a stand-in: fast, unsmoothed scaling
         if self._container is None:
             p.setPen(QColor("#7d8590"))
             p.drawText(self.rect(), Qt.AlignCenter, self.state())

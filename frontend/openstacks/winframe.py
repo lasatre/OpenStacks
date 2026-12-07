@@ -65,12 +65,29 @@ def _autohide_taskbar() -> bool:
     return bool(shell.SHAppBarMessage(4, ctypes.byref(abd)) & 1)      # ABM_GETSTATE, ABS_AUTOHIDE
 
 
+u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+u32.DefWindowProcW.restype = ctypes.c_ssize_t
+
+
 def handle(win, addr: int, title_bar=None, resizable: bool = True):
     """nativeEvent body: (handled, result) or None to leave the message to Qt. `title_bar`
     defaults to win.title_bar; resizable=False (dialogs) gives no resize border."""
     msg = wintypes.MSG.from_address(addr)
     if msg.message == WM_NCCALCSIZE and msg.wParam:
         hwnd = msg.hWnd
+        if resizable and not u32.IsZoomed(hwnd):
+            # Only the caption goes: the standard left / right / bottom frame stays non-client
+            # (Windows computes it; on Windows 10/11 it is the invisible resize border outside
+            # the 1 px DWM outline, so nothing changes on screen). A window whose client area
+            # is the WHOLE window rect gets a broken live resize: Windows' size loop works from
+            # stale mouse positions (the edge fell 150 px behind the cursor) and its own
+            # repaints did not reach the screen while a child window of another process
+            # (QEMU's display) was inside - NOTES 10ap.11. Any non-client strip avoids it.
+            rc = ctypes.cast(msg.lParam, ctypes.POINTER(wintypes.RECT)).contents
+            top = rc.top
+            u32.DefWindowProcW(hwnd, msg.message, msg.wParam, msg.lParam)
+            rc.top = top
+            return True, 0
         if u32.IsZoomed(hwnd):
             # maximized: the window is placed beyond the monitor by the frame thickness; use
             # the monitor's work area instead (and leave 1 px for an auto-hide taskbar)
@@ -98,10 +115,23 @@ def _hit(win, hwnd: int, lparam: int, tb, resizable: bool = True) -> int:
     u32.GetWindowRect(hwnd, ctypes.byref(rc))
     lx, ly, w, h = x - rc.left, y - rc.top, rc.right - rc.left, rc.bottom - rc.top
     if resizable and not u32.IsZoomed(hwnd):
-        # a window with a native child (the player's Android screen) says how wide its own
-        # margin is: the child would swallow the hit test over the standard border
-        b = int(round(getattr(win, "chrome_border", 0) * (win.devicePixelRatioF() or 1)))             or border_px(hwnd)
-        left, right, top, bottom = lx < b, lx >= w - b, ly < b, ly >= h - b
+        # Left / right / bottom: the non-client frame (outside the client rect; see handle) and,
+        # for a window with a margin of its own (the player keeps `chrome_border` px around its
+        # native Android screen), that margin too. Top: inside the client area (the caption is
+        # client), the margin or the standard border width.
+        inner = int(round(getattr(win, "chrome_border", 0) * (win.devicePixelRatioF() or 1)))
+        cr = wintypes.RECT()
+        u32.GetClientRect(hwnd, ctypes.byref(cr))
+        org = wintypes.POINT(0, 0)
+        u32.ClientToScreen(hwnd, ctypes.byref(org))
+        cl, ct = org.x - rc.left, org.y - rc.top
+        cr_, cb = cl + cr.right, ct + cr.bottom
+        bw = border_px(hwnd)
+        # a side without a non-client strip (not expected) gets the standard width inside
+        left = lx < cl + (inner or (0 if cl > 0 else bw))
+        right = lx >= cr_ - (inner or (0 if w - cr_ > 0 else bw))
+        bottom = ly >= cb - (inner or (0 if h - cb > 0 else bw))
+        top = ly < ct + (inner or bw)
         code = {(1, 0, 1, 0): HTTOPLEFT, (0, 1, 1, 0): HTTOPRIGHT, (1, 0, 0, 1): HTBOTTOMLEFT,
                 (0, 1, 0, 1): HTBOTTOMRIGHT, (1, 0, 0, 0): HTLEFT, (0, 1, 0, 0): HTRIGHT,
                 (0, 0, 1, 0): HTTOP, (0, 0, 0, 1): HTBOTTOM}.get(

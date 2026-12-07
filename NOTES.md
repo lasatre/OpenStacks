@@ -3845,6 +3845,8 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   The manager (Windows native path): 15 of 16 drags clean; the bottom-edge drag up to the work-area limit shows 1-2 px jitter at the limit.
 
 ### 10ap.10 Player resize on Windows, done right; title-bar drag back
+- **The size-loop workaround below (screenshot stand-in, QEMU's window hidden during the drag) is superseded by 10ap.11** and removed: the real
+  cause was the window having no non-client area at all. The title-bar part (no `WA_NativeWindow`) stands.
 - **Reports.** (1) Dragging an edge of the player was "very broken": the screen recording (c910d5f, Android11) shows the frame outline at the cursor
   but the title bar, side panel and status bar see-through (the windows behind show), only the Android picture drawn, and the size jumping between
   states. (2) After 2c6c96a (10ap.9) resizing was still bad and the title bar no longer moved the window at all.
@@ -3894,3 +3896,54 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   (same messages, so the same path) and the Linux build (untouched code path).
 - Not changed: dragging a top or bottom edge into the screen edge triggers Windows 11's vertical snap (full work-area height at the old
   width), which bypasses WM_SIZING, so the picture gets bars until the next resize. Pre-existing.
+
+### 10ap.11 Player resize on Windows: the real cause (client area = whole window)
+- **Root cause.** `winframe.handle` answered `WM_NCCALCSIZE` with "client = the whole window rect", so the window had **no non-client
+  area at all**. Windows' modal size loop then stops jumping to the latest mouse position: it works through the queued mouse moves one by
+  one (a fast drag of 300 input events gave ~200 size steps instead of ~100, and the rect proposed in `WM_SIZING` trailed the live cursor
+  more with every step). As long as a step is cheap nobody notices; any per-step work on the UI thread (re-layout of the window and of
+  QEMU's display window, paint, Python handlers; much more on a slower machine or with the in-process screen recorder of 10ap.9/10) makes
+  the edge fall behind and keep catching up long after the mouse stops, and the window's own repaints did not get on screen in time
+  (the see-through title bar / side panel). QEMU's child window is **not** needed for it: with QEMU's window hidden the same lag appears;
+  hiding it (10ap.10) only helped because it made each step cheaper. Master's player has the native frame (non-client area), which is
+  why the same QEMU binary and the same per-step `setGeometry` were fine there.
+- **Fix.** Keep the standard left / right / bottom frame as non-client: `WM_NCCALCSIZE` calls `DefWindowProc` and only puts the top back
+  (the caption goes), as Windows Terminal does. On Windows 10/11 that frame is the invisible resize border outside the 1 px DWM outline
+  (`DWMWA_EXTENDED_FRAME_BOUNDS` is 7 px inside `GetWindowRect` on those sides), so the window looks the same (cropped frames compared).
+  Maximized: unchanged (work area). Dialogs (not resizable) keep client = whole window (no size loop). `_hit`: left / right / bottom =
+  outside the client rect, plus the player's own `chrome_border` margin inside it; top = inside (margin or the standard width).
+  `NativeDisplay.size_loop`, the screenshot stand-in, `_sizing_by_mouse` and `OST_SIZE_LIVE` are removed (native.py / player.py back to
+  c910d5f): the picture is live during the drag again, QEMU's window is laid out on every step like on master.
+- **Variables, one at a time** (Pie64, Simple layout, fast bottom-right / right drags, magenta backdrop; `work/evidence/ui-manager/v12/`).
+  In-process recorder (the v10/v11 harness, where the capture thread makes every step slow):
+  | WM_NCCALCSIZE / DWM variant | edge lag max / mean px | after the mouse stops | see-through frames |
+  |---|---|---|---|
+  | client = whole window (c910d5f..5719a53 with `OST_SIZE_LIVE=1`) | 132-153 / 71-78 | 125-146 | 27-35 of ~125 |
+  | same, `DwmExtendFrameIntoClientArea` margins 0 instead of top 1 | 141-151 / 75 | 139-148 | 18-23 |
+  | `DefWindowProc` frame computed, then client set back to the whole window | 150 / 75-77 | 145-148 | 23-26 |
+  | not handled (native frame visible) | 13-14 / 3 | 0 | 0 |
+  | `DefWindowProc` frame, top restored (**the fix**) | 13-15 / 3 | 0-4 | 0 |
+  | client inset 8,0,8,8 by hand (no DefWindowProc) | 15-17 / 3 | 1-4 | 0 |
+  | client inset 1 px at the bottom only | 14-16 / 3 | 0-4 | 0 (but the 1 px strip draws dark at the corner) |
+  So the variable is "is there any non-client area", not DWM margins, not DefWindowProc, not QEMU. Out-of-process recorder
+  (`ext_drag.py`: input + capture in a separate process) with an artificial per-step cost (busy loop in the player's resize event):
+  | per-step cost | old frame: lag max / mean, after stop, size steps | fix: lag max / mean, after stop, size steps |
+  |---|---|---|
+  | 0 ms | 3-4 / 1.8, 0-1, 205-211 | 2-5 / 1.9, 0-1, 110 |
+  | 15 ms | 36-45 / 19-20, 31-36, 195-201 | 6 / 3, 0-1, 103 |
+  | 30 ms | 139-140 / 69-71, 135, 189-190 | 5 / 1.3, 1-2, 89-93 |
+  | 30 ms, QEMU's window hidden | 147 / 74, 141, 196 | 5 / 2.2, 2, 74 |
+- **Live check** (`v12/suite.py` in `h.py`, log `full.log`, table `table_full.json`; Pie64, real mouse input, Simple and Complex, landscape and
+  portrait): 12 slow edge / corner drags per combination (edge within 8 px, monotonic, aspect, afterwards the picture fills the area and
+  QEMU's window sits on it); fast drags of all four edges and corners plus slow BR / L / T and a title drag with the out-of-process
+  recorder and the magenta backdrop: the driving edge within 1-6 px of the cursor (mean <= 2), 0 see-through frames in all 48 recordings.
+  The ten "failures" in the log are portrait corner drags where the scripted cursor path is not at the guest's aspect: the window height
+  follows the width (aspect lock), so the cursor's y is off by design; x (the driving side) is within 1-2 px. During a border drag
+  QEMU's window stays shown and is resized ~40 times (live picture); title drag 1:1; Aero Snap to the left monitor and back (size
+  restored); double-click maximize / restore; minimize / restore; side-panel Home; taps reach the guest (getevent); manager title drag
+  and edge drags <= 3 px. `OST_NATIVE_FRAME=1` (`native.log`): landscape, both layouts, the same slow and fast drags, 120 of 120, plus
+  double-click maximize / restore and a tap. Not re-run: full screen (F11 / Alt+Enter; the window loses WS_THICKFRAME there, so
+  `DefWindowProc` gives no border), Android 11/13 instances, other DPIs and Windows 10, the Linux build (untouched path).
+- Harness lesson: the v10/v11 recorders grabbed the screen from a thread inside the app, which holds the GIL ~40 ms per grab and slows
+  every size step; that magnified the bug (and is why the 10ap.10 numbers were so large). `ext_drag.py` records from its own process.
+

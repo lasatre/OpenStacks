@@ -185,6 +185,27 @@ def _draw(name: str, p: QPainter) -> None:
         p.drawRoundedRect(QRectF(3.5, 5, 17, 11), 1.5, 1.5)
         p.drawLine(QPointF(9, 19.5), QPointF(15, 19.5))
         p.drawLine(QPointF(12, 16), QPointF(12, 19.5))
+    elif name == "help":                    # title bar: help / about (?)
+        p.drawEllipse(QRectF(4, 4, 16, 16))
+        path = QPainterPath(QPointF(9.5, 9.8))
+        path.cubicTo(9.5, 6.6, 14.5, 6.6, 14.5, 9.8)
+        path.cubicTo(14.5, 11.8, 12, 11.8, 12, 13.8)
+        p.drawPath(path)
+        p.drawPoint(QPointF(12, 16.6))
+    elif name == "menu":                    # title bar: three lines
+        for y in (7, 12, 17):
+            p.drawLine(QPointF(5, y), QPointF(19, y))
+    elif name == "minimize":
+        p.drawLine(QPointF(6, 12), QPointF(18, 12))
+    elif name == "maximize":
+        p.drawRect(QRectF(6.5, 6.5, 11, 11))
+    elif name == "restore":
+        p.drawRect(QRectF(6.5, 9, 8.5, 8.5))
+        p.drawPolyline([QPointF(9, 9), QPointF(9, 6.5), QPointF(17.5, 6.5),
+                        QPointF(17.5, 15), QPointF(15, 15)])
+    elif name == "close":
+        p.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
+        p.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))
     else:                                   # unknown: a dot
         p.drawEllipse(QRectF(10, 10, 4, 4))
 

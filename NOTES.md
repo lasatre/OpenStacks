@@ -3698,3 +3698,15 @@ The manager's `QListWidget` + button row became a multi-instance-manager layout:
 batch actions need no "current item". `manager_ui.py` holds the colour tokens (dark and light), the single stylesheet (set on the central
 widget only, so dialogs keep the app look) and the row. New line icons (`gear clone trash chevron_* search info plus monitor`) in `icons.py`.
 Below 640 px the Android label moves under the name, below 560 px the small thumbnail goes (the details panel keeps the big one).
+
+### 10ap.1 Frameless manager, themed status bar (live feedback)
+- The status bar is styled from the same tokens as the bottom bar (`statusbar_stylesheet`), grip off; the window draws a 1 px outline in
+  `border` (paintEvent) and the title bar, rows, bottom bar and status bar are the only things on screen, so no un-themed strip remains.
+- The manager is frameless with its own `TitleBar` (icon + OpenStacks, help = About, menu = Settings/About, minimize, maximize/restore,
+  close). Move = `QWindow.startSystemMove()`, edge/corner resize = `startSystemResize()` from an application event filter (5 px zone,
+  resize cursors, none while maximized), double-click title = maximize. Window title is still set (taskbar, Alt+Tab); Qt keeps
+  WS_SYSMENU/WS_MINIMIZEBOX on the frameless window (checked with GetWindowLong), so taskbar minimize and Alt+F4 work.
+  Not done: WS_THICKFRAME / DWM shadow and rounded corners (needs WM_NCCALCSIZE handling; nice-to-have).
+- Escape hatches: `OST_NATIVE_FRAME=1`, and `_go_native()` when `startSystemMove()` returns False.
+- A row's Android label comes from `Instance.image` (`config.py`, default `Pie64` when the conf has no `image=` key). Rvc64_2 in
+  `frontend/instances.conf` has no `image=` line, so it is a Pie64 instance as far as the app is concerned (it boots the Pie64 assets).

@@ -51,6 +51,14 @@ def stylesheet(t: dict) -> str:
 #mgrRoot QCheckBox::indicator:hover {{ border-color: {t['text']}; }}
 #mgrBar {{ background: {t['bg']}; }}
 #mgrBottom {{ background: {t['panel']}; border-top: 1px solid {t['border']}; }}
+#mgrTitle {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; }}
+#mgrTitle QLabel {{ font-weight: bold; }}
+QToolButton#winClose:hover {{ background: {t['danger']}; }}
+#mgrRoot QMenu, QMenu#mgrMenu {{ background: {t['panel']}; color: {t['text']};
+    border: 1px solid {t['border']}; padding: 4px; }}
+QMenu#mgrMenu::item {{ padding: 6px 22px; border-radius: 3px; }}
+QMenu#mgrMenu::item:selected {{ background: {t['accent']}; color: {t['on_accent']}; }}
+QMenu#mgrMenu::separator {{ height: 1px; background: {t['border']}; margin: 4px 6px; }}
 #mgrUpdate {{ background: {t['panel']}; border-bottom: 1px solid {t['border']}; }}
 #mgrUpdate QLabel {{ color: {t['text']}; }}
 #mgrUpdate QLabel a {{ color: {t['accent_hover']}; }}
@@ -99,6 +107,13 @@ QScrollBar::handle:vertical {{ background: {t['border']}; border-radius: 4px; mi
 QScrollBar::handle:vertical:hover {{ background: {t['muted']}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 """
+
+
+def statusbar_stylesheet(t: dict) -> str:
+    """The status bar is a QMainWindow child outside the central widget: styled separately,
+    from the same tokens, to read as one piece with the bottom bar above it."""
+    return (f"QStatusBar {{ background: {t['panel']}; color: {t['muted']}; border: none; }}"
+            f" QStatusBar::item {{ border: none; }}")
 
 
 # -- android label ------------------------------------------------------------------------
@@ -377,4 +392,69 @@ class InstanceRow(QFrame):
     def mouseDoubleClickEvent(self, ev) -> None:
         if ev.button() == Qt.LeftButton:
             self.activated.emit(self.name)
+        super().mouseDoubleClickEvent(ev)
+
+
+class TitleBar(QWidget):
+    """Themed title bar of the frameless manager: icon + name, then help, menu, minimize,
+    maximize/restore and close. Dragging uses the window system's own move (Aero Snap on
+    Windows, X11/Wayland move), so snapping and tiling keep working."""
+    helpClicked = Signal()
+    menuClicked = Signal()
+    minimizeClicked = Signal()
+    maximizeClicked = Signal()
+    closeClicked = Signal()
+    moveFailed = Signal()               # the platform can't do a system move: go native
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mgrTitle")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(36)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(12, 0, 4, 0)
+        h.setSpacing(2)
+        from . import brand
+        self.icon = QLabel(self)
+        pm = brand.app_icon().pixmap(QSize(18, 18))
+        self.icon.setPixmap(pm)
+        h.addWidget(self.icon)
+        h.addSpacing(6)
+        self.title = QLabel(title, self)
+        h.addWidget(self.title)
+        h.addStretch(1)
+        self.btns: dict[str, QToolButton] = {}
+        for key, tip, sig in (("help", "About OpenStacks", self.helpClicked),
+                              ("menu", "Menu", self.menuClicked),
+                              ("minimize", "Minimize", self.minimizeClicked),
+                              ("maximize", "Maximize", self.maximizeClicked),
+                              ("close", "Close", self.closeClicked)):
+            b = _tool(key, tip, self, 16)
+            b.setFixedSize(40, 30) if key in ("minimize", "maximize", "close") \
+                else b.setFixedSize(32, 30)
+            b.setObjectName("winClose" if key == "close" else "winBtn")
+            b.clicked.connect(sig)
+            h.addWidget(b)
+            self.btns[key] = b
+
+    def set_maximized(self, on: bool, color: str) -> None:
+        b = self.btns["maximize"]
+        b.setProperty("iconName", "restore" if on else "maximize")
+        b.setToolTip("Restore" if on else "Maximize")
+        retint(b, color)
+
+    def retint(self, color: str) -> None:
+        for b in self.btns.values():
+            retint(b, color)
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.LeftButton:
+            wh = self.window().windowHandle()
+            if wh is None or not wh.startSystemMove():
+                self.moveFailed.emit()
+        super().mousePressEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev) -> None:
+        if ev.button() == Qt.LeftButton:
+            self.maximizeClicked.emit()
         super().mouseDoubleClickEvent(ev)

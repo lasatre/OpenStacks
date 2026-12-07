@@ -19,17 +19,17 @@ from pathlib import Path
 from dataclasses import replace
 from typing import Optional
 
-from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QProgressDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QMainWindow, QMessageBox, QPushButton,
+                               QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
                                QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from . import __version__, paths
-from .manager_ui import (TOKENS, InstanceRow, _tool, android_label, android_rank, retint,
-                         stylesheet)
+from .manager_ui import (TOKENS, InstanceRow, TitleBar, _tool, android_label, android_rank,
+                         retint, statusbar_stylesheet, stylesheet)
 from .adb import Adb, AdbError
 from .config import Instance, KNOWN_DEVICES, Store
 from .qemu_engine import ENGINE as qemu_engine
@@ -431,7 +431,12 @@ class ManagerWindow(QMainWindow):
             fixed = []
         if fixed:
             self._announce_port_repair(fixed)
-        self.setWindowTitle("OpenStacks")
+        self.setWindowTitle("OpenStacks")            # also the taskbar / Alt+Tab text
+        # own themed title bar unless OST_NATIVE_FRAME=1 (or the platform can't move a
+        # frameless window: TitleBar.moveFailed -> _go_native)
+        self._frameless = os.environ.get("OST_NATIVE_FRAME", "") != "1"
+        if self._frameless:
+            self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(780, 600)
         self.setMinimumSize(430, 340)
 
@@ -439,6 +444,10 @@ class ManagerWindow(QMainWindow):
         self._current = ""
         self._compact = self._tiny = False
         self.setCentralWidget(self._build_ui())
+        self.statusBar().setSizeGripEnabled(False)
+        self._edge_cursor = False
+        self._apply_frame()
+        QApplication.instance().installEventFilter(self)
 
         self.statusBar().showMessage("Tip: double-click an instance to open its player; tick several to start, stop or delete them together.")
         self.micFailed.connect(lambda m: self.statusBar().showMessage(m, 8000))
@@ -507,6 +516,14 @@ class ManagerWindow(QMainWindow):
         lay = QVBoxLayout(root)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        self.title_bar = TitleBar("OpenStacks", root)
+        self.title_bar.helpClicked.connect(self._about)
+        self.title_bar.menuClicked.connect(self._show_menu)
+        self.title_bar.minimizeClicked.connect(self.showMinimized)
+        self.title_bar.maximizeClicked.connect(self._toggle_maximize)
+        self.title_bar.closeClicked.connect(self.close)
+        self.title_bar.moveFailed.connect(self._go_native)
+        lay.addWidget(self.title_bar)
         self._update_bar = self._build_update_bar(root)
         lay.addWidget(self._update_bar)
 
@@ -578,21 +595,10 @@ class ManagerWindow(QMainWindow):
             bl.addWidget(b)
             self.batch_btns[key] = b
         bl.addStretch(1)
-        self._logo = QLabel(bot)                    # the lockup, swapped with the theme
-        self._logo.setPixmap(brand.logo(22))
-        self._logo.setToolTip(f"OpenStacks {__version__}")
-        bl.addWidget(self._logo)
-        ver = QLabel(f"v{__version__}", bot)
+        ver = QLabel(f"OpenStacks v{__version__}", bot)
         ver.setProperty("muted", True)
         bl.addWidget(ver)
-        self.btn_prefs = _tool("gear", "OpenStacks settings (theme, emulator, folders)", bot, 20)
-        self.btn_prefs.clicked.connect(self._app_settings)
-        bl.addWidget(self.btn_prefs)
-        self.btn_about = _tool("info", "About OpenStacks", bot, 20)
-        self.btn_about.clicked.connect(self._about)
-        bl.addWidget(self.btn_about)
         lay.addWidget(bot)
-        self._chrome_tools = [self.btn_prefs, self.btn_about]
         self._apply_theme(root)
         self._update_batch()
         return root
@@ -603,8 +609,10 @@ class ManagerWindow(QMainWindow):
         dark = brand.is_dark()
         self._tokens = TOKENS["dark" if dark else "light"]
         root.setStyleSheet(stylesheet(self._tokens))
-        for b in self._chrome_tools:
-            retint(b, self._tokens["icon"])
+        self.title_bar.retint(self._tokens["icon"])
+        self.title_bar.set_maximized(self.isMaximized(), self._tokens["icon"])
+        self.statusBar().setStyleSheet(statusbar_stylesheet(self._tokens))
+        self.update()
         for r in self._rows.values():
             r.retint(self._tokens["icon"])
 
@@ -615,7 +623,102 @@ class ManagerWindow(QMainWindow):
             self._compact, self._tiny = compact, tiny
             for r in self._rows.values():
                 r.set_compact(compact, tiny)
-            self._logo.setVisible(not tiny)
+            pass
+
+    # -- frameless window --------------------------------------------------------------------
+    EDGE = 5                                    # px of the window edge that resizes
+
+    def _show_menu(self) -> None:
+        m = QMenu(self)
+        m.setObjectName("mgrMenu")
+        m.setStyleSheet(stylesheet(self._tokens))
+        m.addAction("OpenStacks settings...", self._app_settings)
+        m.addAction("About OpenStacks", self._about)
+        b = self.title_bar.btns["menu"]
+        m.popup(b.mapToGlobal(b.rect().bottomLeft()))
+        m.aboutToHide.connect(m.deleteLater)
+
+    def _toggle_maximize(self) -> None:
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def _go_native(self) -> None:
+        """The platform refused a system move: give the window its normal frame back."""
+        if not self._frameless:
+            return
+        self._frameless = False
+        geo = self.geometry()
+        self.setWindowFlag(Qt.FramelessWindowHint, False)
+        self.show()
+        self.setGeometry(geo)
+        self._apply_frame()
+
+    def _apply_frame(self) -> None:
+        fl = self._frameless
+        self.title_bar.setVisible(fl)
+        m = 1 if fl and not (self.isMaximized() or self.isFullScreen()) else 0
+        self.setContentsMargins(m, m, m, m)          # room for the 1 px outline (paintEvent)
+        if hasattr(self, "_tokens"):
+            self.title_bar.set_maximized(self.isMaximized(), self._tokens["icon"])
+        self.update()
+
+    def paintEvent(self, ev) -> None:
+        super().paintEvent(ev)
+        if self._frameless and not (self.isMaximized() or self.isFullScreen()):
+            p = QPainter(self)
+            p.setPen(QColor(self._tokens["border"]))
+            p.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            p.end()
+
+    def _edges_at(self, gpos) -> Qt.Edges:
+        pos = self.mapFromGlobal(gpos)
+        r, e = self.rect(), self.EDGE
+        edges = Qt.Edges()
+        if pos.x() < e:
+            edges |= Qt.LeftEdge
+        if pos.x() >= r.width() - e:
+            edges |= Qt.RightEdge
+        if pos.y() < e:
+            edges |= Qt.TopEdge
+        if pos.y() >= r.height() - e:
+            edges |= Qt.BottomEdge
+        return edges
+
+    @staticmethod
+    def _edge_shape(edges) -> Qt.CursorShape:
+        h = bool(edges & (Qt.LeftEdge | Qt.RightEdge))
+        v = bool(edges & (Qt.TopEdge | Qt.BottomEdge))
+        if h and v:
+            diag = bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge)
+            return Qt.SizeFDiagCursor if diag else Qt.SizeBDiagCursor
+        return Qt.SizeHorCursor if h else Qt.SizeVerCursor
+
+    def eventFilter(self, obj, ev) -> bool:
+        """Edge / corner resize of the frameless window (system resize: snapping, Wayland
+        and X11 handled by the window system). No margins while maximized."""
+        t = ev.type()
+        if (not self._frameless or t not in (QEvent.MouseMove, QEvent.MouseButtonPress)
+                or not isinstance(obj, QWidget) or obj.window() is not self
+                or self.isMaximized() or self.isFullScreen()):
+            if self._edge_cursor and not (self._frameless and t == QEvent.MouseMove):
+                QApplication.restoreOverrideCursor()
+                self._edge_cursor = False
+            return False
+        edges = self._edges_at(ev.globalPosition().toPoint())
+        if not edges:
+            if self._edge_cursor:
+                QApplication.restoreOverrideCursor()
+                self._edge_cursor = False
+            return False
+        if t == QEvent.MouseMove and not self._edge_cursor:
+            QApplication.setOverrideCursor(QCursor(self._edge_shape(edges)))
+            self._edge_cursor = True
+        elif t == QEvent.MouseMove:
+            QApplication.changeOverrideCursor(QCursor(self._edge_shape(edges)))
+        if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemResize(edges):
+                return True
+        return False
 
     def _app_settings(self) -> None:
         from .settings import SettingsDialog
@@ -692,11 +795,11 @@ class ManagerWindow(QMainWindow):
         th.start()
         self._threads.append(th)
 
-    def changeEvent(self, ev) -> None:            # light/dark switch: swap the logo
-        from PySide6.QtCore import QEvent
-        if ev.type() == QEvent.PaletteChange and hasattr(self, "_logo"):
+    def changeEvent(self, ev) -> None:            # light/dark switch; maximize/restore
+        if ev.type() == QEvent.WindowStateChange and hasattr(self, "title_bar"):
+            self._apply_frame()
+        if ev.type() == QEvent.PaletteChange and hasattr(self, "title_bar"):
             from . import brand
-            self._logo.setPixmap(brand.logo(22))
             self._apply_theme()
         super().changeEvent(ev)
 

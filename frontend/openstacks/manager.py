@@ -1,10 +1,11 @@
 """OpenStacks instance manager - the BlueStacks-multi-instance analogue.
 
-QMainWindow with:
-  * a QListWidget of instances (thumbnail icon, name, resolution, ports,
-    running state refreshed by a timer),
-  * Launch / Stop / Clone / Delete / Settings (+ New) buttons,
-  * double-click opens-or-focuses the instance's player tab (PlayerWindow).
+QMainWindow laid out like a multi-instance manager (look and colours: manager_ui.py):
+  * toolbar: Select all, Sort by, Search,
+  * a scrolling list of instance rows (checkbox, thumbnail, name, Android version,
+    Start/Stop, settings, clone, delete, expand for details),
+  * bottom bar: + Instance, batch Start/Stop/Delete of the checked rows, app Settings, About,
+  * double-click a row opens-or-focuses the instance's player tab (PlayerWindow).
 
 Run via:  python -m openstacks.manager
 """
@@ -23,11 +24,12 @@ from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QProgressDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMessageBox, QPushButton,
-                               QSpinBox, QVBoxLayout, QWidget)
+                               QLineEdit, QMainWindow, QMessageBox, QPushButton,
+                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from . import __version__, paths
+from .manager_ui import (TOKENS, InstanceRow, _tool, android_label, android_rank, retint,
+                         stylesheet)
 from .adb import Adb, AdbError
 from .config import Instance, KNOWN_DEVICES, Store
 from .qemu_engine import ENGINE as qemu_engine
@@ -59,8 +61,9 @@ def run_app() -> QApplication:
 # -- thumbnail generation ---------------------------------------------------------
 
 def make_thumb_placeholder(inst: Instance, running: bool,
-                           max_w: int = 128, max_h: int = 72) -> QPixmap:
-    """Simple painted placeholder: resolution box + name + state dot."""
+                           max_w: int = 128, max_h: int = 72, name: bool = True) -> QPixmap:
+    """Simple painted placeholder: resolution box + name + state dot (name=False: no name,
+    for the small thumbnail of a list row)."""
     w, h = inst.res_wh()
     pm = QPixmap(max_w, max_h)
     pm.fill(Qt.transparent)
@@ -71,7 +74,8 @@ def make_thumb_placeholder(inst: Instance, running: bool,
     p.setBrush(QColor(running and "#272463" or "#1E1B4B"))
     p.drawRoundedRect(6, 6, max_w - 13, max_h - 13, 6, 6)
     p.setPen(QColor(running and "#FFFFFF" or "#A5B4FC"))
-    p.drawText(QRect(8, 10, max_w - 18, 20), Qt.AlignCenter, inst.name)
+    if name:
+        p.drawText(QRect(8, 10, max_w - 18, 20), Qt.AlignCenter, inst.name)
     p.setPen(QColor("#8b8fc7"))
     p.drawText(QRect(8, max_h - 30, max_w - 18, 14),
                Qt.AlignCenter, f"{w}x{h} @{inst.dpi}")
@@ -428,31 +432,15 @@ class ManagerWindow(QMainWindow):
         if fixed:
             self._announce_port_repair(fixed)
         self.setWindowTitle("OpenStacks")
-        self.resize(560, 660)
+        self.resize(780, 600)
+        self.setMinimumSize(430, 340)
 
-        central = QWidget(self)
-        lay = QVBoxLayout(central)
-        lay.addLayout(self._build_header(central))
-        self._update_bar = self._build_update_bar(central)
-        lay.addWidget(self._update_bar)
+        self._rows: dict[str, InstanceRow] = {}
+        self._current = ""
+        self._compact = self._tiny = False
+        self.setCentralWidget(self._build_ui())
 
-        self.list = QListWidget(central)
-        self.list.setIconSize(self._icon_size())
-        self.list.itemDoubleClicked.connect(self._activate)
-        lay.addWidget(self.list, 1)
-
-        btns = QHBoxLayout()
-        for text, slot in (("New", self._new), ("Launch", self._launch),
-                           ("Stop", self._stop), ("Clone", self._clone),
-                           ("Delete", self._delete), ("Set default", self._set_default),
-                           ("Edit", self._edit_settings)):
-            b = QPushButton(text, central)
-            b.clicked.connect(slot)
-            btns.addWidget(b)
-        lay.addLayout(btns)
-        self.setCentralWidget(central)
-
-        self.statusBar().showMessage("Tip: double-click an instance to open its player.")
+        self.statusBar().showMessage("Tip: double-click an instance to open its player; tick several to start, stop or delete them together.")
         self.micFailed.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self._player = None          # PlayerWindow, created lazily
         self._thumbs: dict[str, QPixmap] = {}
@@ -471,8 +459,9 @@ class ManagerWindow(QMainWindow):
     # -- update notice ---------------------------------------------------------------------
     def _build_update_bar(self, parent) -> QWidget:
         bar = QWidget(parent)
+        bar.setObjectName("mgrUpdate")
         row = QHBoxLayout(bar)
-        row.setContentsMargins(6, 2, 6, 2)
+        row.setContentsMargins(14, 6, 10, 6)
         self._update_label = QLabel(bar)
         self._update_label.setOpenExternalLinks(True)
         self._update_label.setTextFormat(Qt.RichText)
@@ -510,27 +499,123 @@ class ManagerWindow(QMainWindow):
         updatecheck.dismiss(self._update_tag)
         self._update_bar.setVisible(False)
 
-    # -- header / about --------------------------------------------------------------------
-    def _build_header(self, parent) -> QHBoxLayout:
+    # -- layout ----------------------------------------------------------------------------
+    def _build_ui(self) -> QWidget:
         from . import brand
-        row = QHBoxLayout()
-        row.setContentsMargins(4, 2, 4, 6)
-        self._logo = QLabel(parent)
-        self._logo.setPixmap(brand.logo(30))
+        root = QWidget(self)
+        root.setObjectName("mgrRoot")
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self._update_bar = self._build_update_bar(root)
+        lay.addWidget(self._update_bar)
+
+        # toolbar: Select all | Sort by | Search
+        bar = QWidget(root)
+        bar.setObjectName("mgrBar")
+        tb = QHBoxLayout(bar)
+        tb.setContentsMargins(14, 10, 14, 8)
+        tb.setSpacing(10)
+        self.cb_all = QCheckBox("Select all", bar)
+        self.cb_all.clicked.connect(self._select_all)
+        tb.addWidget(self.cb_all)
+        tb.addStretch(1)
+        self.sort_box = QComboBox(bar)
+        self.sort_box.setObjectName("sortBox")
+        for label, key in (("Sort by: Name", "name"), ("Sort by: Status", "status"),
+                           ("Sort by: Android", "android"), ("Sort by: Created", "created")):
+            self.sort_box.addItem(label, key)
+        self.sort_box.currentIndexChanged.connect(lambda _i: self._layout_rows(force=True))
+        tb.addWidget(self.sort_box)
+        self.search = QLineEdit(bar)
+        self.search.setObjectName("search")
+        self.search.setPlaceholderText("Search")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda _t: self._layout_rows(force=True))
+        tb.addWidget(self.search)
+        lay.addWidget(bar)
+
+        # the list
+        self.scroll = QScrollArea(root)
+        self.scroll.setObjectName("mgrScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName("mgrList")
+        self._rows_lay = QVBoxLayout(holder)
+        self._rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._rows_lay.setSpacing(0)
+        self._empty = QLabel(holder)
+        self._empty.setAlignment(Qt.AlignCenter)
+        self._empty.setProperty("muted", True)
+        self._empty.setContentsMargins(0, 40, 0, 0)
+        self._rows_lay.addWidget(self._empty)
+        self._rows_lay.addStretch(1)
+        self.scroll.setWidget(holder)
+        lay.addWidget(self.scroll, 1)
+
+        # bottom bar: + Instance, batch actions | version, Settings, About
+        bot = QWidget(root)
+        bot.setObjectName("mgrBottom")
+        bl = QHBoxLayout(bot)
+        bl.setContentsMargins(14, 10, 14, 10)
+        bl.setSpacing(8)
+        self.btn_new = QPushButton("+ Instance", bot)
+        self.btn_new.setObjectName("primary")
+        self.btn_new.setToolTip("Create a new instance")
+        self.btn_new.clicked.connect(self._new)
+        bl.addWidget(self.btn_new)
+        self.batch_btns: dict[str, QPushButton] = {}
+        for key, text, tip, slot in (
+                ("start", "Start", "Start the ticked instances", self._batch_start),
+                ("stop", "Stop", "Shut down the ticked instances", self._batch_stop),
+                ("delete", "Delete", "Delete the ticked instances", self._batch_delete)):
+            b = QPushButton(text, bot)
+            b.setObjectName("secondary")
+            b.setProperty("danger", key == "delete")
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            bl.addWidget(b)
+            self.batch_btns[key] = b
+        bl.addStretch(1)
+        self._logo = QLabel(bot)                    # the lockup, swapped with the theme
+        self._logo.setPixmap(brand.logo(22))
         self._logo.setToolTip(f"OpenStacks {__version__}")
-        row.addWidget(self._logo)
-        row.addStretch(1)
-        ver = QLabel(f"v{__version__}", parent)
-        ver.setEnabled(False)                     # muted text
-        row.addWidget(ver)
-        prefs = QPushButton("Settings", parent)
-        prefs.setToolTip("OpenStacks settings (theme, emulator, folders)")
-        prefs.clicked.connect(self._app_settings)
-        row.addWidget(prefs)
-        about = QPushButton("About", parent)
-        about.clicked.connect(self._about)
-        row.addWidget(about)
-        return row
+        bl.addWidget(self._logo)
+        ver = QLabel(f"v{__version__}", bot)
+        ver.setProperty("muted", True)
+        bl.addWidget(ver)
+        self.btn_prefs = _tool("gear", "OpenStacks settings (theme, emulator, folders)", bot, 20)
+        self.btn_prefs.clicked.connect(self._app_settings)
+        bl.addWidget(self.btn_prefs)
+        self.btn_about = _tool("info", "About OpenStacks", bot, 20)
+        self.btn_about.clicked.connect(self._about)
+        bl.addWidget(self.btn_about)
+        lay.addWidget(bot)
+        self._chrome_tools = [self.btn_prefs, self.btn_about]
+        self._apply_theme(root)
+        self._update_batch()
+        return root
+
+    def _apply_theme(self, root=None) -> None:
+        from . import brand
+        root = root or self.centralWidget()
+        dark = brand.is_dark()
+        self._tokens = TOKENS["dark" if dark else "light"]
+        root.setStyleSheet(stylesheet(self._tokens))
+        for b in self._chrome_tools:
+            retint(b, self._tokens["icon"])
+        for r in self._rows.values():
+            r.retint(self._tokens["icon"])
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        compact, tiny = self.width() < 640, self.width() < 560
+        if (compact, tiny) != (self._compact, self._tiny):
+            self._compact, self._tiny = compact, tiny
+            for r in self._rows.values():
+                r.set_compact(compact, tiny)
+            self._logo.setVisible(not tiny)
 
     def _app_settings(self) -> None:
         from .settings import SettingsDialog
@@ -611,16 +696,14 @@ class ManagerWindow(QMainWindow):
         from PySide6.QtCore import QEvent
         if ev.type() == QEvent.PaletteChange and hasattr(self, "_logo"):
             from . import brand
-            self._logo.setPixmap(brand.logo(30))
+            self._logo.setPixmap(brand.logo(22))
+            self._apply_theme()
         super().changeEvent(ev)
 
     # -- helpers --------------------------------------------------------------------------
-    def _icon_size(self):
-        return QSize(128, 72)
-
     def _selected_name(self) -> Optional[str]:
-        item = self.list.currentItem()
-        return item.data(Qt.UserRole) if item else None
+        """The row last clicked / acted on (what the single-instance actions work on)."""
+        return self._current if self._current in self._rows else None
 
     def _announce_port_repair(self, msgs: list[str]) -> None:
         """Status bar, each instance's activity log, and one dialog (not modal) listing what moved:
@@ -645,53 +728,169 @@ class ManagerWindow(QMainWindow):
         return qemu_engine.is_running(name)
 
     # -- list rendering ---------------------------------------------------------------------
-    def _activate(self, item=None) -> None:
+    def _activate(self, name=None) -> None:
         """Double-click: boot the instance if it is stopped, then show its player."""
-        if item is not None:
-            self.list.setCurrentItem(item)
+        if name:
+            self._set_current(name)
         self._launch()
 
+    def _set_current(self, name: str) -> None:
+        self._current = name
+        for n, r in self._rows.items():
+            r.set_current(n == name)
+
+    def _on(self, fn):
+        """Row signal -> the unchanged single-instance action, on that row."""
+        def slot(name: str) -> None:
+            self._set_current(name)
+            fn()
+        return slot
+
+    def _make_row(self, name: str) -> InstanceRow:
+        r = InstanceRow(name, self.scroll.widget())
+        r.picked.connect(self._set_current)
+        r.activated.connect(self._activate)
+        r.checkedChanged.connect(lambda _n, _on: self._update_batch())
+        r.startStop.connect(self._on(self._start_stop))
+        r.openPlayer.connect(self._on(self._open_player))
+        r.settings.connect(self._on(self._edit_settings))
+        r.cloneReq.connect(self._on(self._clone))
+        r.deleteReq.connect(self._on(self._delete))
+        r.setDefault.connect(self._on(self._set_default))
+        r.set_compact(self._compact, self._tiny)
+        r.retint(self._tokens["icon"])
+        return r
+
+    def _start_stop(self) -> None:
+        name = self._selected_name()
+        if name and qemu_engine.state(name) == "running":
+            self._stop()
+        elif name:
+            self._launch()
+
     def refresh(self) -> None:
-        keep = self._selected_name()
         insts = self.store.instances()
         names = [i.name for i in insts]
-        same = names == [self.list.item(r).data(Qt.UserRole) for r in range(self.list.count())]
-        if not same:
-            self.list.clear()
-        for row, inst in enumerate(insts):
+        for gone in [n for n in self._rows if n not in names]:     # deleted / renamed away
+            r = self._rows.pop(gone)
+            self._rows_lay.removeWidget(r)
+            r.deleteLater()
+        default = self.store.default_name()
+        self._order = {n: k for k, n in enumerate(names)}
+        for inst in insts:
             state = qemu_engine.state(inst.name)        # stopped | running | stopping
             running = state != "stopped"
             err = "; ".join(inst.validate())
-            line1 = f"{inst.name}{'  (default)' if inst.name == self.store.default_name() else ''}"
-            line2 = (f"{inst.resolution}@{inst.dpi}dpi · {inst.cpus}vCPU · {inst.ram_mb}MB"
-                     f" · adb {inst.adb_port} · vnc {inst.vnc_port}"
-                     + (f" · {state.upper()}" if running else "")
-                     + (f" · {err}" if err else ""))
             if not running:                 # a stopped instance shows its placeholder again
                 self._thumbs.pop(inst.name, None)
                 self._thumb_due.pop(inst.name, None)
             pm = self._thumbs.get(inst.name)
+            dpr = self.devicePixelRatioF()
             if pm is None:
-                pm = make_thumb_placeholder(inst, running)
-            text = f"{line1}\n{line2}"
-            # update rows in place: rebuilding the list every tick swallows clicks
-            item = self.list.item(row) if same else QListWidgetItem()
-            if item.text() != text:
-                item.setText(text)
-            if (running, pm.cacheKey()) != item.data(Qt.UserRole + 1):
-                item.setIcon(QIcon(pm))
-                item.setData(Qt.UserRole + 1, (running, pm.cacheKey()))
-            item.setData(Qt.UserRole, inst.name)
-            item.setToolTip(err or f"{inst.name}: adb 127.0.0.1:{inst.adb_port}")
-            item.setForeground(QColor("#f5a524") if state == "stopping"
-                               else QColor("#2ecc71") if running
-                               else self.list.palette().text().color())
-            if not same:
-                self.list.addItem(item)
-                if inst.name == keep:
-                    self.list.setCurrentItem(item)
+                small = make_thumb_placeholder(inst, running, 160, 90, name=False)
+                big = make_thumb_placeholder(inst, running, 416, 234)
+            else:
+                small = big = pm
+            small = self._fit(small, InstanceRow.THUMB, dpr)
+            big = self._fit(big, InstanceRow.BIG_THUMB, dpr)
+            row = self._rows.get(inst.name)
+            if row is None:
+                row = self._rows[inst.name] = self._make_row(inst.name)
+                if not self._current:
+                    self._current = inst.name
+            row.update_row(
+                state=state, android=android_label(inst.image), is_default=inst.name == default,
+                err=err, pixmap=small, big_pixmap=big, tooltip=err or
+                f"{inst.name}: adb 127.0.0.1:{inst.adb_port}",
+                facts={"Android": android_label(inst.image) + f"  ({inst.image})",
+                       "Display": f"{inst.resolution} @ {inst.dpi} dpi",
+                       "CPU / RAM": f"{inst.cpus} vCPU · {inst.ram_mb} MB",
+                       "ADB": f"127.0.0.1:{inst.adb_port}", "VNC": str(inst.vnc_port),
+                       "Status": state.capitalize()})
+            row.set_current(inst.name == self._current)
             if state == "running":
                 self._maybe_fetch_thumb(inst)
+        self._layout_rows()
+        self._update_batch()
+
+    @staticmethod
+    def _fit(pm: QPixmap, size: QSize, dpr: float) -> QPixmap:
+        out = pm.scaled(int(size.width() * dpr), int(size.height() * dpr),
+                        Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        out.setDevicePixelRatio(dpr)
+        return out
+
+    def _sorted_names(self) -> list[str]:
+        key = self.sort_box.currentData()
+        names = list(self._rows)
+        by_created = lambda n: self._order.get(n, 0)
+        if key == "status":                 # running first, then name
+            names.sort(key=lambda n: (qemu_engine.state(n) == "stopped", n.lower()))
+        elif key == "android":
+            names.sort(key=lambda n: (android_rank(self.store.get_instance(n).image), n.lower()))
+        elif key == "created":
+            names.sort(key=by_created)
+        else:
+            names.sort(key=str.lower)
+        return names
+
+    def _layout_rows(self, force: bool = False) -> None:
+        """Order + filter the rows. Widgets are re-inserted only when the order changed: doing
+        it every tick would swallow clicks."""
+        names = self._sorted_names()
+        needle = self.search.text().strip().lower()
+        shown = [n for n in names if needle in n.lower()]
+        sig = (tuple(names), tuple(shown))
+        if force or sig != getattr(self, "_layout_sig", None):
+            self._layout_sig = sig
+            for n in names:
+                self._rows_lay.removeWidget(self._rows[n])
+            for k, n in enumerate(names):
+                self._rows_lay.insertWidget(k, self._rows[n])
+            for n in names:
+                self._rows[n].setVisible(n in shown)
+            for k, n in enumerate(shown):
+                self._rows[n].set_alt(k % 2 == 1)
+        self._empty.setVisible(not shown)
+        self._empty.setText("No instances yet. Press + Instance to create one." if not names
+                            else "No instance matches the search.")
+
+    # -- selection / batch ---------------------------------------------------------------------
+    def _checked(self) -> list[str]:
+        return [n for n in self._sorted_names() if self._rows[n].check.isChecked()]
+
+    def _select_all(self, on: bool) -> None:
+        needle = self.search.text().strip().lower()
+        for n, r in self._rows.items():
+            if needle in n.lower():
+                r.check.setChecked(on)
+
+    def _update_batch(self) -> None:
+        if not hasattr(self, "batch_btns"):
+            return
+        sel = self._checked()
+        running = [n for n in sel if qemu_engine.state(n) == "running"]
+        stopped = [n for n in sel if qemu_engine.state(n) == "stopped"]
+        for key, group in (("start", stopped), ("stop", running), ("delete", stopped)):
+            b = self.batch_btns[key]
+            b.setEnabled(bool(group))
+            b.setText(b.text().split(" (")[0] + (f" ({len(group)})" if group else ""))
+        shown = [r for r in self._rows.values() if not r.isHidden()]
+        all_on = bool(shown) and all(r.check.isChecked() for r in shown)
+        if self.cb_all.isChecked() != all_on:
+            self.cb_all.setChecked(all_on)
+
+    def _batch_start(self) -> None:
+        for n in [n for n in self._checked() if qemu_engine.state(n) == "stopped"]:
+            self._launch(n)
+
+    def _batch_stop(self) -> None:
+        for n in [n for n in self._checked() if qemu_engine.state(n) == "running"]:
+            self._stop(n)
+
+    def _batch_delete(self) -> None:
+        for n in [n for n in self._checked() if qemu_engine.state(n) == "stopped"]:
+            self._delete(n)             # each asks (with its delete-data box) as before
 
     def _maybe_fetch_thumb(self, inst: Instance) -> None:
         """Start a thumbnail fetch for a running instance when one is due (throttled, see
@@ -720,13 +919,12 @@ class ManagerWindow(QMainWindow):
         self._thumb_pending.discard(name)
         if img is not None and not img.isNull() and qemu_engine.state(name) == "running":
             pm = QPixmap.fromImage(img)
-            pm.setDevicePixelRatio(THUMB_W / 128)           # draws in the 128x72 icon box
-            self._thumbs[name] = pm
+            self._thumbs[name] = pm                         # scaled per use in refresh()
             self.refresh()
 
     # -- actions ----------------------------------------------------------------------------
-    def _launch(self) -> None:
-        name = self._selected_name()
+    def _launch(self, name: str = "") -> None:
+        name = name or self._selected_name()
         if not name:
             self.statusBar().showMessage("Select an instance first.", 5000)
             return
@@ -738,13 +936,9 @@ class ManagerWindow(QMainWindow):
         def job():
             res = qemu_engine.start(inst, self.store.global_settings)
             return res
-        self._run_async(job, self._launched)
+        self._run_async(job, lambda res, n=name: self._launched(res, n))
 
-    def _launched(self, res) -> None:
-        name = ""
-        for n, obj in qemu_engine.instances.items():
-            name = n
-            break
+    def _launched(self, res, name: str = "") -> None:
         if not res.ok:
             msg = res.error or "\n".join(res.warnings)
             print(f"[openstacks] launch failed: {msg}", file=sys.stderr, flush=True)
@@ -754,7 +948,7 @@ class ManagerWindow(QMainWindow):
                 self.statusBar().showMessage(w, 8000)
         self.refresh()
         if res.ok:
-            self._open_player()
+            self._open_player(name)
 
     def handle_request(self, req: dict) -> None:
         """A second OpenStacks start forwarded its request (single.py, NOTES 10am.3)."""
@@ -776,15 +970,14 @@ class ManagerWindow(QMainWindow):
 
     def launch_by_name(self, name: str) -> None:
         """Select an instance and launch it (OpenStacks.exe --launch <name>)."""
-        for i in range(self.list.count()):
-            if self.list.item(i).data(Qt.UserRole) == name:
-                self.list.setCurrentRow(i)
-                self._launch()
-                return
+        if name in self._rows:
+            self._set_current(name)
+            self._launch()
+            return
         QMessageBox.warning(self, "OpenStacks", f"No instance named {name!r}.")
 
-    def _stop(self) -> None:
-        name = self._selected_name()
+    def _stop(self, name: str = "") -> None:
+        name = name or self._selected_name()
         if not name or not self._is_running(name):
             return
         def job():
@@ -811,8 +1004,8 @@ class ManagerWindow(QMainWindow):
             QMessageBox.critical(self, "Clone failed", str(e))
         self.refresh()
 
-    def _delete(self) -> None:
-        name = self._selected_name()
+    def _delete(self, name: str = "") -> None:
+        name = name or self._selected_name()
         if not name:
             return
         if self._is_running(name):
@@ -1014,8 +1207,8 @@ class ManagerWindow(QMainWindow):
         self.refresh()
 
     # -- player -----------------------------------------------------------------------------
-    def _open_player(self, item=None) -> None:
-        name = self._selected_name() or (item.data(Qt.UserRole) if item else None)
+    def _open_player(self, name: str = "") -> None:
+        name = name or self._selected_name()
         if not name:
             return
         from .player import PlayerWindow            # late import avoids the cycle
@@ -1045,10 +1238,6 @@ class ManagerWindow(QMainWindow):
             _shutdown_all(self.store)
         super().closeEvent(ev)
         QApplication.quit()
-
-    def showEvent(self, ev) -> None:  # keep current icon size applied
-        self.list.setIconSize(self._icon_size())
-        super().showEvent(ev)
 
 
 class _ImageInstallThread(QThread):

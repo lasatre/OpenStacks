@@ -148,16 +148,57 @@ def _draw(name: str, p: QPainter) -> None:
             p.setBrush(QColor(224, 44, 44))
             p.drawEllipse(QRectF(15, 1.5, 6, 6))
             p.restore()
+    elif name == "gear":                    # manager: settings (a cog)
+        p.drawEllipse(QRectF(9, 9, 6, 6))
+        for k in range(8):
+            a = math.radians(k * 45)
+            p.drawLine(QPointF(12 + 6.5 * math.cos(a), 12 + 6.5 * math.sin(a)),
+                       QPointF(12 + 9 * math.cos(a), 12 + 9 * math.sin(a)))
+        p.drawEllipse(QRectF(6, 6, 12, 12))
+    elif name == "clone":                   # manager: two overlapping sheets
+        p.drawRoundedRect(QRectF(8, 8, 11, 11), 2, 2)
+        p.drawPolyline([QPointF(15, 5), QPointF(7, 5), QPointF(5, 5), QPointF(5, 7),
+                        QPointF(5, 15)])
+    elif name == "trash":                   # manager: bin
+        p.drawLine(QPointF(5, 7), QPointF(19, 7))
+        p.drawLine(QPointF(9.5, 7), QPointF(10, 4.5))
+        p.drawLine(QPointF(10, 4.5), QPointF(14, 4.5))
+        p.drawLine(QPointF(14, 4.5), QPointF(14.5, 7))
+        p.drawPolyline([QPointF(6.5, 7), QPointF(7.5, 19.5), QPointF(16.5, 19.5),
+                        QPointF(17.5, 7)])
+        p.drawLine(QPointF(10, 10.5), QPointF(10, 16.5))
+        p.drawLine(QPointF(14, 10.5), QPointF(14, 16.5))
+    elif name in ("chevron_down", "chevron_up"):     # manager: expand / collapse a row
+        y0, y1 = (9, 15) if name == "chevron_down" else (15, 9)
+        p.drawPolyline([QPointF(6.5, y0), QPointF(12, y1), QPointF(17.5, y0)])
+    elif name == "search":                  # manager: magnifier
+        p.drawEllipse(QRectF(5, 5, 10, 10))
+        p.drawLine(QPointF(14, 14), QPointF(19, 19))
+    elif name == "info":                    # manager: about
+        p.drawEllipse(QRectF(4, 4, 16, 16))
+        p.drawLine(QPointF(12, 11), QPointF(12, 16.5))
+        p.drawPoint(QPointF(12, 7.8))
+    elif name == "plus":                    # manager: new instance
+        p.drawLine(QPointF(12, 5.5), QPointF(12, 18.5))
+        p.drawLine(QPointF(5.5, 12), QPointF(18.5, 12))
+    elif name == "monitor":                 # manager: open the player of a running instance
+        p.drawRoundedRect(QRectF(3.5, 5, 17, 11), 1.5, 1.5)
+        p.drawLine(QPointF(9, 19.5), QPointF(15, 19.5))
+        p.drawLine(QPointF(12, 16), QPointF(12, 19.5))
     else:                                   # unknown: a dot
         p.drawEllipse(QRectF(10, 10, 4, 4))
 
 
-def icon(name: str) -> QIcon:
+def icon(name: str, color: str | QColor | None = None) -> QIcon:
     """Stroke in the theme's text colour so the icons match the rest of the UI."""
     from PySide6.QtGui import QGuiApplication, QPalette
     pal = QGuiApplication.palette()
     normal = pal.color(QPalette.Active, QPalette.WindowText)
     disabled = pal.color(QPalette.Disabled, QPalette.WindowText)
+    if color is not None:                   # an explicit colour (e.g. white on a filled button)
+        normal = QColor(color)
+        disabled = QColor(normal)
+        disabled.setAlphaF(0.4)
     ic = QIcon()
     for mode, color in ((QIcon.Normal, normal), (QIcon.Disabled, disabled)):
         for scale in (1, 2, 3):

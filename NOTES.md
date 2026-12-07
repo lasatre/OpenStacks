@@ -3688,3 +3688,13 @@ no `xsave` line in that instance's QEMU log over the boot, both games and a norm
 - **L-c** a reset-level register write (`level >= WHPX_LEVEL_RESET_STATE`) clears `bst_xsave_unread` (hunk `bst-patch: xsave reset`),
   verified on a fresh tree with the ucrt64 Python (all four whpx hunks, idempotent; `fresh_tree_apply_review2.txt`) and built.
   **L-g** the Kconfig/meson appends and the top `meson.build` write keep LF (`newline="\n"`); the fresh tree's files are plain LF.
+
+## 10ap. Instance manager layout refresh (`ui-manager`)
+
+The manager's `QListWidget` + button row became a multi-instance-manager layout: toolbar (Select all, Sort by, Search), a scrolling list of
+`InstanceRow` widgets (checkbox, thumbnail, name, Android label, Start/Stop, settings, clone, delete, expand chevron), and a bottom bar
+(+ Instance, batch Start/Stop/Delete of the ticked rows, version, app Settings, About). View only: every action still calls the same
+`_launch/_stop/_clone/_delete/_edit_settings/_set_default/_open_player/_new` code; those now take an optional instance name so rows and
+batch actions need no "current item". `manager_ui.py` holds the colour tokens (dark and light), the single stylesheet (set on the central
+widget only, so dialogs keep the app look) and the row. New line icons (`gear clone trash chevron_* search info plus monitor`) in `icons.py`.
+Below 640 px the Android label moves under the name, below 560 px the small thumbnail goes (the details panel keeps the big one).

@@ -342,10 +342,12 @@ class PlayerPane(QWidget):
         self.controls = None
         self._controls_started = False
         if self.native:
+            from . import netpolicy
             from .controls.session import ControlsSession
             self.controls = ControlsSession(
                 inst, self.adb, self.display, parent=self,
-                download=lambda: self.store.global_settings.controls_download)
+                download=lambda: (self.store.global_settings.controls_download
+                                  and netpolicy.allowed("controls")))
             self.controls.status.connect(self.flash)
             self.controls.editor_requested.connect(self.open_controls_editor)
             self.controls.gamepad_chosen.connect(self._gamepad_chosen)

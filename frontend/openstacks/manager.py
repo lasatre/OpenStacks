@@ -156,7 +156,14 @@ class ManagerWindow(QMainWindow):
         self.store = Store()
         # the shutdown's guest sync uses the configured adb (NOTES 10af.1)
         qemu_engine.adb_path = self.store.global_settings.resolved_adb_path() or None
-        from . import hotfix
+        from . import hotfix, netpolicy
+        self._setup_open = False
+        # an existing user is not sent through the setup (setup_done is set silently, everything
+        # stays online as it was); on a first launch nothing may contact the internet until the
+        # setup has been answered
+        self._needs_setup = self.store.needs_setup()
+        if self._needs_setup:
+            netpolicy.hold(True)
         hotfix.configure(self.store.global_settings)    # online_refresh etc. for image installs too
         self.statusMsg.connect(lambda m: self.statusBar().showMessage(m, 15000))
         qemu_engine.status = self.statusMsg.emit
@@ -202,6 +209,7 @@ class ManagerWindow(QMainWindow):
         self.refresh()
         QTimer.singleShot(400, self._preflight)
         QTimer.singleShot(2500, self._start_update_check)
+        QTimer.singleShot(4000, self._check_pending_fixes)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(2000)      # gentle running-state refresh
@@ -225,9 +233,88 @@ class ManagerWindow(QMainWindow):
         self.updateFound.connect(self._show_update)
         return bar
 
+    # -- patches skipped while offline (NOTES 10aq) ----------------------------------------------
+    def _build_fix_bar(self, parent) -> QWidget:
+        bar = QWidget(parent)
+        bar.setObjectName("mgrUpdate")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 6, 10, 6)
+        self._fix_label = QLabel(bar)
+        self._fix_label.setTextFormat(Qt.RichText)
+        self._fix_label.linkActivated.connect(lambda _l: self._apply_pending_fixes())
+        row.addWidget(self._fix_label, 1)
+        close = QPushButton("Not now", bar)
+        close.setFlat(True)
+        close.clicked.connect(lambda: bar.setVisible(False))
+        row.addWidget(close)
+        bar.setVisible(False)
+        self._fix_images: list[str] = []
+        return bar
+
+    def _check_pending_fixes(self) -> None:
+        """An image patched while offline lacks the launcher swap / the app-fix library: once the
+        matching downloads are allowed, offer to apply it (the normal re-patch, one line)."""
+        from . import images, netpolicy
+        if self._setup_open or self._needs_setup:
+            return
+        todo = []
+        for img, notes in images.pending_online_fixes().items():
+            ok = [n for n in notes
+                  if (n.startswith("launcher") and netpolicy.allowed("thirdparty"))
+                  or (n.startswith("app-fix") and netpolicy.allowed("hotfix"))]
+            if ok:
+                todo.append(img)
+        self._fix_images = todo
+        if todo:
+            self._fix_label.setText(
+                f"{', '.join(todo)}: set up while offline, some fixes were skipped. "
+                "<a href=\"apply\">Apply them now</a>")
+        self._fix_bar.setVisible(bool(todo))
+
+    def _apply_pending_fixes(self) -> None:
+        from . import images, netpolicy
+        busy = [i.name for i in self.store.instances()
+                if i.image in self._fix_images and self._is_running(i.name)]
+        if busy:
+            self.statusBar().showMessage("Stop " + ", ".join(busy) + " first, then apply the fixes.", 8000)
+            return
+        todo = list(self._fix_images)
+
+        def work():
+            for img in todo:
+                images.repatch(img, refresh=netpolicy.allowed("hotfix"))
+            return todo
+        th = _LaunchThread(work, self)
+        th.done.connect(lambda _r: (self._fix_bar.setVisible(False),
+                                    self.statusBar().showMessage("Fixes applied: " + ", ".join(todo), 8000)))
+        th.failed.connect(lambda m: self.statusBar().showMessage(f"Could not apply the fixes: {m}", 12000))
+        th.start()
+        self._threads.append(th)
+
+    # -- first-launch setup (NOTES 10aq) ----------------------------------------------------------
+    def maybe_first_setup(self) -> None:
+        if self._needs_setup:
+            self.run_setup()
+
+    def run_setup(self, rerun: bool = False) -> None:
+        from . import netpolicy
+        from .setup import SetupDialog
+        self._setup_open = True
+        dlg = SetupDialog(self.store, self, create_instance=self._new, rerun=rerun)
+        dlg.exec()
+        self._setup_open = False
+        if self.store.global_settings.setup_done:
+            self._needs_setup = False
+            netpolicy.hold(False)
+        self.refresh()
+        QTimer.singleShot(300, self._preflight)
+        QTimer.singleShot(1500, self._start_update_check)
+        QTimer.singleShot(2500, self._check_pending_fixes)
+
     def _start_update_check(self) -> None:
+        from . import netpolicy
         g = self.store.global_settings
-        if not g.update_check:
+        if not g.update_check or not netpolicy.allowed("update"):
             return
         import threading
         from . import updatecheck
@@ -268,6 +355,8 @@ class ManagerWindow(QMainWindow):
         lay.addWidget(self.title_bar)
         self._update_bar = self._build_update_bar(root)
         lay.addWidget(self._update_bar)
+        self._fix_bar = self._build_fix_bar(root)
+        lay.addWidget(self._fix_bar)
 
         # toolbar: Select all | Sort by | Search
         bar = QWidget(root)
@@ -439,7 +528,10 @@ class ManagerWindow(QMainWindow):
 
     def _app_settings(self) -> None:
         from .settings import SettingsDialog
-        SettingsDialog(self.store, self).exec()
+        dlg = SettingsDialog(self.store, self)
+        dlg.exec()
+        if dlg.run_setup_requested:
+            self.run_setup(rerun=True)
 
     def _about(self) -> None:
         from . import brand
@@ -475,6 +567,8 @@ class ManagerWindow(QMainWindow):
     # -- first-run prerequisite check ------------------------------------------------------
     def _preflight(self) -> None:
         from . import checks
+        if self._setup_open or self._needs_setup:
+            return                       # asked again once the setup is answered
         problems = checks.run(self.store.global_settings, self.store.instances())
         if not problems:
             return
@@ -484,7 +578,8 @@ class ManagerWindow(QMainWindow):
         box.setText("Some things OpenStacks needs are missing:")
         box.setInformativeText("\n\n".join(f"\u2022 {p.title}: {p.detail}" for p in problems))
         fix = None
-        if any(p.key == "adb" and p.fixable for p in problems):
+        from . import netpolicy
+        if any(p.key == "adb" and p.fixable for p in problems) and netpolicy.allowed("thirdparty"):
             fix = box.addButton("Download platform-tools", QMessageBox.AcceptRole)
         box.addButton(QMessageBox.Ok)
         box.exec()
@@ -864,21 +959,25 @@ class ManagerWindow(QMainWindow):
             QMessageBox.critical(self, "Delete failed", str(e))
         self.refresh()
 
-    def _new(self) -> None:
+    def _new(self, parent=None) -> bool:
+        """The New instance dialog and, when accepted, the instance(s). True = created. `parent`
+        is the window to sit over (the setup screen); the button's `checked` argument is ignored."""
+        parent = parent if isinstance(parent, QWidget) else self
         dlg = InstanceEditDialog(suggested_adb_port=self.store.suggest_adb_port(),
-                                 parent=self, store=self.store)
+                                 parent=parent, store=self.store)
         if dlg.exec() != QDialog.Accepted:
-            return
+            return False
         inst = Instance()
         dlg.apply_to(inst)
         errs = inst.validate()
         if errs:
-            QMessageBox.critical(self, "Invalid", "\n".join(errs))
-            return
+            QMessageBox.critical(parent, "Invalid", "\n".join(errs))
+            return False
         from . import images
         if inst.image not in images.installed_images():
-            if not self._install_image(inst.image, inst.name):
-                return
+            src, path = dlg.image_source()
+            if not self._install_image_over(parent, inst.image, inst.name, src, path):
+                return False
         base = inst.name
         made: list[str] = []
         try:
@@ -896,76 +995,25 @@ class ManagerWindow(QMainWindow):
                 new = self.store.get_instance(name)
                 for key in ("renderer", "notifications", "microphone", "camera", "camera_device",
                             "gamepad", "clipboard", "guest_links", "shared_folder",
-                            "shared_folder_ro"):
+                            "shared_folder_ro", "block_net"):
                     setattr(new, key, getattr(inst, key))
                 self.store.update(new)
         except ValueError as e:
-            QMessageBox.critical(self, "Create failed", str(e) + (
+            QMessageBox.critical(parent, "Create failed", str(e) + (
                 "\n\nCreated before the error: " + ", ".join(made) if made else ""))
         self.refresh()
+        return bool(made)
 
-    def _install_image(self, image: str, instance: str = "") -> bool:
-        """Download + prepare an engine image with a progress dialog. True = ready.
-        Stages and the outcome also go to the instance's Activity log."""
-        from . import activity, images
+    def _install_image_over(self, parent, image: str, instance: str, source: str, path: str) -> bool:
+        from . import imageflow
+        return imageflow.ensure_image(parent, image, instance, source, path)
 
-        def log(text: str) -> None:
-            if instance:
-                activity.append(instance, f"image {image}: {text}")
-        info = images.image_info(image)
-        if QMessageBox.question(
-                self, "Download Android image",
-                f"{image} (Android {info.android}) is not on this PC yet.\n\n"
-                f"Download it from BlueStacks' servers ({info.size / 2**20:,.0f} MB, "
-                f"about {info.size * 4 / 2**30:.1f} GB on disk once unpacked)?") \
-                != QMessageBox.Yes:
-            return False
-        dlg = ProgressDialog(f"Downloading {image}...", "Cancel", 0, 1000, self)
-        dlg.setWindowTitle("Preparing Android image")
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-        th = _ImageInstallThread(image, self)
-        result = {"ok": False, "err": ""}
-        labels = {"download": "Downloading", "verify": "Verifying", "unpack": "Unpacking",
-                  "assets": "Preparing kernel and disks"}
-
-        last_stage = {"s": ""}
-
-        def on_progress(stage, done, total):
-            if stage != last_stage["s"]:
-                last_stage["s"] = stage
-                log(labels.get(stage, stage))
-            name = labels.get(stage, stage.capitalize())
-            if stage == "download" and total:
-                name += f" {done / 2**20:,.0f} / {total / 2**20:,.0f} MB"
-            dlg.setLabelText(f"{name} - {image}")
-            dlg.setValue(int(1000 * done / total) if total else 0)
-
-        def on_ok(_path):
-            result["ok"] = True
-            dlg.close()
-
-        def on_fail(msg):
-            result["err"] = msg
-            dlg.close()
-
-        th.progress.connect(on_progress)
-        th.finished_ok.connect(on_ok)
-        th.failed.connect(on_fail)
-        dlg.canceled.connect(th.cancel)
-        log(f"download from BlueStacks' servers ({info.size / 2**20:,.0f} MB)")
-        th.start()
-        dlg.exec()
-        th.wait()
-        log("ready" if result["ok"] else f"FAILED: {result['err'] or 'cancelled'}")
-        if not result["ok"]:
-            box = QMessageBox(QMessageBox.Warning, "Image not ready",
-                              f"{image}: {result['err'] or 'cancelled'}", QMessageBox.Ok, self)
-            box.setTextInteractionFlags(Qt.TextSelectableByMouse)   # URL / path to copy
-            box.exec()
-        return result["ok"]
+    def _install_image(self, image: str, instance: str = "", source: str = "", path: str = "") -> bool:
+        """Make an engine image ready (download / installed BlueStacks / a downloaded file) with a
+        progress dialog. True = ready. Stages and the outcome also go to the instance's Activity
+        log (imageflow.py)."""
+        from . import imageflow
+        return imageflow.ensure_image(self, image, instance, source, path)
 
     def _set_default(self) -> None:
         name = self._selected_name()
@@ -1098,33 +1146,6 @@ class ManagerWindow(QMainWindow):
         QApplication.quit()
 
 
-class _ImageInstallThread(QThread):
-    """images.install_image() off the GUI thread (download, extract, patch, assets)."""
-    progress = Signal(str, object, object)     # stage, done, total (can exceed 2^31)
-    finished_ok = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, image: str, parent=None):
-        super().__init__(parent)
-        self.image = image
-        self._cancel = False
-
-    def cancel(self) -> None:
-        self._cancel = True
-
-    def run(self) -> None:
-        from . import images
-        try:
-            out = images.install_image(self.image,
-                                       progress=lambda st, d, t: self.progress.emit(st, d, t),
-                                       cancel=lambda: self._cancel)
-            self.finished_ok.emit(str(out))
-        except images.Cancelled:
-            self.failed.emit("cancelled (the partial download is kept and resumes next time)")
-        except Exception as e:                   # network, disk, 7-Zip ...
-            self.failed.emit(str(e))
-
-
 class _LaunchThread(QThread):
     done = Signal(object)
     failed = Signal(str)
@@ -1184,6 +1205,7 @@ def run_manager(launch: str = "") -> int:
         print("[openstacks] single-instance socket unavailable; running without it",
               file=sys.stderr, flush=True)
     win.show()
+    QTimer.singleShot(0, win.maybe_first_setup)      # first launch: the setup, before anything online
     if launch:
         QTimer.singleShot(600, lambda: win.launch_by_name(launch))
     stop = {"flag": False}

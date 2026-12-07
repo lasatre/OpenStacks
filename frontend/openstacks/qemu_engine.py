@@ -447,6 +447,11 @@ def hmp_many(port: int, commands: list[str], timeout: float = 3.0) -> list[str]:
     return res
 
 
+def guest_net_blocked(inst: Instance, g: GlobalSettings) -> bool:
+    """Android gets no internet: the instance's own switch or the global one (10aq)."""
+    return bool(getattr(inst, "block_net", False) or getattr(g, "block_guest_net", False))
+
+
 class QemuEngine:
     """Builds argv and owns the running QemuInstance objects."""
 
@@ -533,7 +538,10 @@ class QemuEngine:
                               disk_format(data) if has_data else "vhdx")
 
         # the network card sits at a pinned PCI slot (SLOT_NET): see the SLOT_* comment, NOTES 10ai.3
-        argv += ["-netdev", f"user,id=ostnet0,hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555",
+        # restrict=on: the guest keeps its own 10.0.2.x network and the host-forwarded adb port, but
+        # cannot reach the host or the internet (inst.block_net / global block_guest_net, 10aq)
+        restrict = ",restrict=on" if guest_net_blocked(inst, g) else ""
+        argv += ["-netdev", f"user,id=ostnet0{restrict},hostfwd=tcp:127.0.0.1:{inst.adb_port}-10.0.2.15:5555",
                  "-device", f"virtio-net-pci,netdev=ostnet0,mac={guest_mac(inst.name)},"
                             f"addr={SLOT_NET}"]
 

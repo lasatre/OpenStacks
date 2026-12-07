@@ -4333,9 +4333,520 @@ def check_tailbuffer() -> None:
                 f"backfill={ok1} poll+filter={ok2} truncate={ok3}")
 
 
+# ---------------------------------------------------------------------------------------------
+# NOTES 10aq: offline mode, first-launch setup, image sources, BlueStacks import
+# ---------------------------------------------------------------------------------------------
+def check_offline_policy() -> None:
+    """Offline mode really is offline: with the policy set to Offline every online path of the
+    front-end and of the patches is run with socket / urllib / http.client replaced by tripwires
+    (update check, controls lookup, hotfix refresh, image install, third-party fetches, a whole
+    patch run); nothing may try to connect, and each refused request says what is off."""
+    import hashlib
+    import http.client
+    import os
+    import socket
+    import urllib.request
+    from . import hotfix, images, magisk, netpolicy, paths, checks
+    from . import updatecheck as uc
+    from .controls import cloud
+    bad: list[str] = []
+    attempts: list[str] = []
+
+    def ok(cond: bool, what: str) -> None:
+        if not cond:
+            bad.append(what)
+
+    def trip(name):
+        def f(*a, **k):
+            attempts.append(f"{name}{a[:2]!r}")
+            raise AssertionError(f"{name} called while offline")
+        return f
+    tmp = Path(tempfile.mkdtemp(prefix="ost_off_"))
+    env_keys = ("OST_DEPS_DIR", "OST_NET_BLOCK", "OST_HPP_OFFLINE")
+    old_env = {k: os.environ.get(k) for k in env_keys}
+    saved = [(socket, "create_connection"), (socket, "getaddrinfo"), (socket.socket, "connect"),
+             (socket.socket, "connect_ex"), (urllib.request, "urlopen"),
+             (urllib.request.OpenerDirector, "open"), (http.client.HTTPConnection, "connect"),
+             (http.client.HTTPSConnection, "connect")]
+    saved = [(o, n, getattr(o, n)) for o, n in saved]
+    old_deps, old_cache = paths.DEPS_DIR, images.CACHE_DIR
+    old_state = uc.STATE
+    old_flags = (images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES)
+    try:
+        for o, n, _v in saved:
+            setattr(o, n, trip(n))
+        paths.DEPS_DIR = tmp / "deps"
+        images.CACHE_DIR = tmp / "deps" / "images"
+        uc.STATE = tmp / "update_check.json"
+        os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)
+        os.environ.pop("OST_HPP_OFFLINE", None)
+        g = GlobalSettings(offline=True, setup_done=True)
+        hotfix.configure(g)
+        ok(not any(netpolicy.allowed(f) for f in netpolicy.SETTING), "offline: no feature is allowed")
+        ok(images.ONLINE_REFRESH is False, "offline turns the hotfix refresh off")
+        # 1 update check (default fetch = the real GitHub call)
+        ok(uc.check(g, state_path=tmp / "uc.json") is None, "update check: nothing offline")
+        ok(not (tmp / "uc.json").exists(), "update check: no state written (it never tried)")
+        ok(uc.fetch_latest() is None, "update fetch: silent None")
+        # 2 controls lookup
+        ok(cloud.fetch("com.example.game") == "offline", "controls: fetch says offline")
+        try:
+            cloud._get("https://cloud.bluestacks.com/get_cfg_info")
+            bad.append("controls: _get did not raise")
+        except netpolicy.OfflineError as e:
+            ok("turned off in Settings" in str(e), f"controls message: {e}")
+        # 3 hotfix refresh
+        ok(hotfix.refresh_if_due("Pie64", g) == [], "hotfix: refresh_if_due is silent")
+        hpp = images._hpp_module()
+        ok("off" in hpp.refresh_rules(force=True), "hotfix: rules refresh refuses")
+        ok("off" in hpp.refresh_lib("Pie64", force=True), "hotfix: lib refresh refuses")
+        try:
+            hpp._get("https://cloud.bluestacks.com/get_config_file_info", hpp.Deadline())
+            bad.append("hotfix: _get did not raise")
+        except netpolicy.OfflineError:
+            pass
+        # 4 image install starts
+        try:
+            images.install_image("Pie64", out_root=tmp / "assets")
+            bad.append("images: install_image did not raise")
+        except netpolicy.OfflineError as e:
+            ok(str(e) == "Android image download is turned off in Settings (OpenStacks is set to Offline)",
+               f"images message: {e}")
+        try:
+            images.download(images.image_info("Pie64"), cache=tmp / "dl")
+            bad.append("images: download did not raise")
+        except netpolicy.OfflineError:
+            pass
+        ok(not (tmp / "assets").exists(), "images: nothing was created")
+        # 5 third parties
+        sys.path.insert(0, str(paths.PATCH_DIR))
+        import _lib
+        try:
+            _lib.fetch("https://github.com/x/y.apk", tmp / "x.apk", "0" * 64)
+            bad.append("_lib.fetch did not raise")
+        except netpolicy.OfflineError:
+            pass
+        good = tmp / "cached.bin"
+        good.write_bytes(b"cached")
+        ok(_lib.fetch("https://github.com/x/y", good, hashlib.sha256(b"cached").hexdigest()) == good,
+           "_lib.fetch uses the cache offline")
+        old_cache_m = magisk.CACHE
+        magisk.CACHE = tmp / "magisk"
+        try:
+            magisk.ensure_apk(lambda _m: None)
+            bad.append("magisk.ensure_apk did not raise")
+        except netpolicy.OfflineError:
+            pass
+        finally:
+            magisk.CACHE = old_cache_m
+        try:
+            checks.download_platform_tools()
+            bad.append("platform-tools did not raise")
+        except netpolicy.OfflineError:
+            pass
+        # 6 a whole patch run on a real ramdisk, no cache: skipped parts are recorded, the image
+        # keeps a launcher, and the fingerprint does not ask for a re-patch
+        orig = paths.ASSETS_DIR / "Pie64" / "initramfs.orig.bin"
+        if orig.exists():
+            work = tmp / "work"
+            work.mkdir()
+            import shutil
+            shutil.copy2(orig, work / "initramfs.bin")
+            pinfo: dict = {}
+            done = images.apply_patches(work, "Pie64", client_build="", info=pinfo)
+            notes = pinfo.get("notes") or []
+            ok(any(n.startswith("launcher swap skipped") for n in notes), f"patch notes: {notes}")
+            ok(any(n.startswith("app-fix library skipped") for n in notes), f"patch notes (hpp): {notes}")
+            sys.path.insert(0, str(paths.PATCH_DIR))
+            from _lib import Ramdisk
+            rd = Ramdisk.load(work / "initramfs.bin")
+            ok(rd.find("boot/ost/launcher.apk") is None, "no launcher.apk shipped offline")
+            script = rd.read("boot/ost/ost_boot.sh").decode()
+            ok("com.uncube.launcher3" not in script and "com.bluestacks.gamecenter" in script,
+               "BlueStacks' launcher stays, the rest is stripped")
+            out_root = tmp / "assets"
+            (out_root / "Pie64").mkdir(parents=True)
+            fp = images.patch_fingerprint("Pie64", "", out_root=out_root, hpp_state=pinfo.get("hpp_state"))
+            man = {"source": {"patches": done, "client_build": "", "patch_fingerprint": fp,
+                              "notes": notes}}
+            (out_root / "Pie64" / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
+            ok(images.ensure_patched("Pie64", out_root=out_root) is None,
+               "offline-patched image is not re-patched at every start")
+            ok("Pie64" in images.pending_online_fixes(out_root), "skipped fixes are listed for the notice")
+        # 7 blocking one feature only: only that one stops
+        hotfix.configure(GlobalSettings(setup_done=True, update_check=False))
+        ok(netpolicy.allowed("images") and not netpolicy.allowed("update"), "per-feature switch")
+        # 8 first-launch hold
+        netpolicy.hold(True)
+        ok(not netpolicy.allowed("images"), "hold: offline until the setup is answered")
+        netpolicy.hold(False)
+        ok(netpolicy.allowed("images"), "hold released")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"{type(e).__name__}: {e}\n{traceback.format_exc()[-600:]}")
+    finally:
+        for o, n, v in saved:
+            setattr(o, n, v)
+        paths.DEPS_DIR, images.CACHE_DIR, uc.STATE = old_deps, old_cache, old_state
+        images.ONLINE_REFRESH, images.FOLLOW_LIB_UPDATES = old_flags
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        hotfix.configure(GlobalSettings())
+        import shutil as _sh
+        _sh.rmtree(tmp, ignore_errors=True)
+    ok(not attempts, f"connection attempts while offline: {attempts}")
+    _record(FAIL if bad else PASS, "offline mode: no connection attempted by any online path",
+            "; ".join(bad) if bad else "update check, controls, hotfix, images, third parties and a patch run; 0 attempts")
+
+
+def check_offline_source_scan() -> None:
+    """No code outside patches/_net.py opens a connection by itself (grep as a test)."""
+    from . import paths
+    pat = re.compile(r"\burlopen\(|\.build_opener\(|opener\.open\(|http\.client\.HTTPS?Connection\(|"
+                     r"requests\.(get|post)\(")
+    roots = [Path(__file__).resolve().parent, paths.PATCH_DIR]
+    hits = []
+    for root in roots:
+        for p in root.rglob("*.py"):
+            if p.name in ("_net.py", "selftest.py") or "__pycache__" in p.parts:
+                continue
+            for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                code = line.split("#", 1)[0]
+                if pat.search(code) and "netpolicy.urlopen" not in code and "_net.urlopen" not in code:
+                    hits.append(f"{p.name}:{n}: {code.strip()[:80]}")
+    # build_opener() itself only builds (the open goes through urlopen(opener=...)): allowed
+    hits = [h for h in hits if "build_opener(" not in h or "netpolicy" in h]
+    _record(FAIL if hits else PASS, "every outbound request goes through netpolicy",
+            "; ".join(hits) if hits else "no direct urlopen / opener.open in frontend/ or patches/")
+
+
+def check_guest_net_restrict() -> None:
+    """Block internet inside Android (QEMU restrict=on): the instance's switch or the global one;
+    the adb host forward stays."""
+    from .qemu_engine import QemuEngine, guest_net_blocked
+    store = Store(Path(tempfile.mkdtemp()) / "n.conf")
+    store.check_host_ports = False
+    a = store.create("A", adb_port=5611)
+    eng = QemuEngine()
+    g = store.global_settings
+    try:
+        argv, _w = eng.build_argv(a, g)
+    except Exception as e:      # noqa: BLE001 - no qemu / assets
+        _record(SKIP, "guest network restriction", f"cannot build argv: {e}")
+        return
+    net = lambda argv: argv[argv.index("-netdev") + 1]      # noqa: E731
+    bad = []
+    if "restrict" in net(argv):
+        bad.append("restricted by default")
+    a.block_net = True
+    argv, _w = eng.build_argv(a, g)
+    if "restrict=on" not in net(argv) or "hostfwd=tcp:127.0.0.1:5611-10.0.2.15:5555" not in net(argv):
+        bad.append(f"instance switch: {net(argv)}")
+    a.block_net = False
+    g.block_guest_net = True
+    argv, _w = eng.build_argv(a, g)
+    if "restrict=on" not in net(argv) or "hostfwd=tcp:127.0.0.1:5611" not in net(argv):
+        bad.append(f"global switch: {net(argv)}")
+    if not guest_net_blocked(a, g):
+        bad.append("guest_net_blocked")
+    store.save()
+    again = Store(store.path)
+    if not again.global_settings.block_guest_net:
+        bad.append("global switch not saved")
+    _record(FAIL if bad else PASS, "guest network restriction (restrict=on keeps the adb forward)",
+            "; ".join(bad) if bad else net(argv))
+
+
+def check_setup_flow() -> None:
+    """First-launch setup: when it is needed, that an existing user is marked done silently, the
+    page order (Offline skips the online page), what is saved, and live theme apply."""
+    import os
+    try:
+        from PySide6.QtWidgets import QApplication
+        from .setup import SetupDialog
+        from . import netpolicy
+    except ImportError as e:
+        _record(SKIP, "setup flow", f"no Qt: {e}")
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication
+    cur = QCoreApplication.instance()
+    if cur is None:
+        QApplication([])
+    elif not isinstance(cur, QApplication):
+        _record(SKIP, "setup flow", "a non-widget QApplication already exists")
+        return
+    bad: list[str] = []
+    d = Path(tempfile.mkdtemp())
+    st = Store(d / "a.conf")
+    if not st.needs_setup():
+        bad.append("fresh profile: setup not needed")
+    existing = Store(d / "b.conf")
+    existing.check_host_ports = False
+    existing.create("Old", adb_port=5621)
+    existing.global_settings.setup_done = False
+    existing.save()
+    ex = Store(d / "b.conf")
+    if ex.needs_setup() or not ex.global_settings.setup_done:
+        bad.append("existing user was not marked done")
+    ex2 = Store(d / "b.conf")
+    g = ex2.global_settings
+    if not (g.setup_done and not g.offline and g.images_download and g.controls_download
+            and g.online_refresh and g.update_check and g.third_party_downloads):
+        bad.append("existing user's settings changed (should stay all-online)")
+    # offline path
+    dlg = SetupDialog(st, None, rerun=False)
+    seen = [dlg.index]
+    dlg.card_offline.clicked.emit()
+    dlg.next()
+    seen.append(dlg.index)
+    dlg.next()
+    seen.append(dlg.index)
+    if seen != [0, 1, 3]:
+        bad.append(f"offline page order {seen}")
+    g = st.global_settings
+    if not (g.setup_done and g.offline):
+        bad.append("offline choice not committed")
+    dlg.back()
+    if dlg.index != 1:
+        bad.append("back from Get started goes to Internet when offline")
+    dlg.ck_guest.setChecked(True)
+    dlg.card_online.clicked.emit()
+    dlg.next()
+    dlg.f_update.setChecked(False)
+    dlg.f_third.setChecked(False)
+    dlg.f_hotfix.setChecked(True)
+    dlg.f_follow.setChecked(True)
+    if dlg.index != 2:
+        bad.append(f"online page not shown ({dlg.index})")
+    dlg.next()
+    again = Store(st.path).global_settings
+    if again.offline or not again.block_guest_net or again.update_check or again.third_party_downloads \
+            or not again.follow_lib_updates or not again.images_download or not again.setup_done:
+        bad.append(f"online choices not saved: {again}")
+    netpolicy.hold(False)
+    # theme is applied live
+    from . import brand
+    dlg.theme_cards["dark"].clicked.emit()
+    if not brand.is_dark():
+        bad.append("theme pick did not apply")
+    brand.apply_theme(QApplication.instance(), "system")
+    dlg.deleteLater()
+    _record(FAIL if bad else PASS, "first-launch setup (needed, existing user silent, pages, saved)",
+            "; ".join(bad) if bad else "fresh=needed existing=silent offline skips page 3, choices saved")
+
+
+def check_bluestacks_import() -> None:
+    """Import from BlueStacks on a synthetic BlueStacks folder: instance list (names, Android
+    version, clones share their base image), differencing disks detected, free-space refusal, a
+    cancelled copy leaves nothing, a finished one creates the instance with the settings."""
+    import struct
+    import uuid
+    from . import bsimport, images
+    bad: list[str] = []
+    root = Path(tempfile.mkdtemp(prefix="ost_bs_"))
+    (root / "Engine").mkdir()
+    conf = ['bst.instance.Pie64_5.display_name="Five"', 'bst.instance.Pie64_5.cpus="2"',
+            'bst.instance.Pie64_5.ram="3072"', 'bst.instance.Pie64_5.fb_width="1280"',
+            'bst.instance.Pie64_5.fb_height="720"', 'bst.instance.Pie64_5.dpi="320"',
+            'bst.instance.Pie64_5.google_account_logins="someone@example.com"',
+            'bst.instance.Rvc64.display_name="Eleven"', 'bst.instance.Rvc64.cpus="4"',
+            'bst.instance.Nougat64_2.display_name="Seven"',
+            'bst.instance.Tiramisu64_1.display_name="Thirteen"',
+            'bst.instance.Gone.display_name="No disk"']
+    (root / "bluestacks.conf").write_text("\n".join(conf) + "\n", encoding="utf-8")
+
+    def vhdx(path: Path, parent: bool, size: int = 3 << 20) -> None:
+        b = bytearray(size)
+        b[:8] = b"vhdxfile"
+        r = 192 * 1024
+        b[r:r + 4] = b"regi"
+        struct.pack_into("<I", b, r + 8, 1)
+        b[r + 16:r + 32] = uuid.UUID("8B7CA206-4790-4B9A-B8FE-575F050F886E").bytes_le
+        struct.pack_into("<QII", b, r + 32, 1 << 20, 1 << 16, 1)
+        m = 1 << 20
+        b[m:m + 8] = b"metadata"
+        struct.pack_into("<H", b, m + 10, 2)
+        b[m + 32:m + 48] = uuid.UUID("CAA16737-FA36-4D43-B3B6-33F0AA44E76B").bytes_le
+        struct.pack_into("<III", b, m + 48, 0x10000, 8, 0)
+        b[m + 64:m + 80] = uuid.UUID("2FA54224-CD1B-4876-B211-5DBED83BF4B8").bytes_le
+        struct.pack_into("<III", b, m + 80, 0x10008, 8, 0)
+        struct.pack_into("<II", b, m + 0x10000, 1 << 20, 2 if parent else 0)
+        struct.pack_into("<Q", b, m + 0x10008, 137438953472)
+        path.write_bytes(bytes(b))
+    for name, parent in (("Pie64_5", False), ("Rvc64", True), ("Nougat64_2", False), ("Tiramisu64_1", False)):
+        (root / "Engine" / name).mkdir()
+        vhdx(root / "Engine" / name / "Data.vhdx", parent)
+    try:
+        lst = bsimport.list_instances(root, have={"Pie64"})
+        by = {b.name: b for b in lst}
+        ok = lambda c, w: None if c else bad.append(w)       # noqa: E731
+        ok(sorted(by) == ["Nougat64_2", "Pie64_5", "Rvc64", "Tiramisu64_1"], f"listed {sorted(by)}")
+        p = by["Pie64_5"]
+        ok((p.display_name, p.image, p.android, p.cpus, p.ram_mb, p.resolution, p.dpi)
+           == ("Five", "Pie64", "9", 2, 3072, "1280x720", 320), f"Pie64_5 parsed {p}")
+        ok(by["Rvc64"].has_parent and not by["Rvc64"].importable, "differencing disk detected")
+        ok(not p.has_parent and p.importable and p.image_ready and not by["Rvc64"].image_ready, "flags")
+        ok((by["Nougat64_2"].image, by["Nougat64_2"].android) == ("Nougat64", "7"), "Nougat64 clone -> 7")
+        ok((by["Tiramisu64_1"].image, by["Tiramisu64_1"].android) == ("Tiramisu64", "13"), "Tiramisu64 -> 13")
+        ok(bsimport.vhdx_info(p.data).virtual_size == 137438953472, "virtual size read")
+        # the account line was never kept
+        ok("someone@example.com" not in repr(lst), "no personal keys read")
+        # copy + cancel + done
+        st = Store(root / "os.conf")
+        st.check_host_ports = False
+        st.global_settings.instances_dir = str(root / "inst")
+        old_inst = images.installed_images
+        images.installed_images = lambda *a, **k: ["Pie64"]
+        try:
+            hit = {"n": 0}
+
+            def cancel_now():
+                hit["n"] += 1
+                return hit["n"] > 1
+            try:
+                bsimport.import_instance(st, p, cancel=cancel_now, check_running=False)
+                bad.append("cancel did not cancel")
+            except images.Cancelled:
+                pass
+            left = list((root / "inst").rglob("*")) if (root / "inst").exists() else []
+            ok(not left, f"cancelled copy left {left}")
+            ok(not st.names(), "cancelled import created an instance")
+            real_free = bsimport.free_space
+            bsimport.free_space = lambda _p: 1 << 20
+            try:
+                bsimport.import_instance(st, p, check_running=False)
+                bad.append("low space not refused")
+            except bsimport.ImportError_ as e:
+                ok("Not enough free space" in str(e), str(e))
+            finally:
+                bsimport.free_space = real_free
+            try:
+                bsimport.import_instance(st, by["Rvc64"], check_running=False)
+                bad.append("differencing disk imported")
+            except bsimport.ImportError_:
+                pass
+            prog = []
+            inst = bsimport.import_instance(st, p, progress=lambda d, t: prog.append((d, t)),
+                                            check_running=False)
+            dst = root / "inst" / inst.name / "Data.vhdx"
+            ok(dst.read_bytes() == p.data.read_bytes(), "copy differs from the source")
+            ok(prog and prog[-1][0] == prog[-1][1], "progress reached 100%")
+            ok((inst.cpus, inst.ram_mb, inst.resolution, inst.dpi, inst.image)
+               == (2, 3072, "1280x720", 320, "Pie64"), f"settings {inst}")
+            ok(inst.name == "Five", f"name {inst.name}")
+            ok(not list((root / "inst" / inst.name).glob("*.part")), "a .part file is left")
+        finally:
+            images.installed_images = old_inst
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"{type(e).__name__}: {e} {traceback.format_exc()[-400:]}")
+    import shutil
+    shutil.rmtree(root, ignore_errors=True)
+    _record(FAIL if bad else PASS, "BlueStacks import (list, versions, differencing, space, cancel, copy)",
+            "; ".join(bad) if bad else "4 instances listed, clone->base image, cancel leaves nothing, copy identical")
+
+
+def check_image_from_file() -> None:
+    """The offline image sources: a downloaded installer is identified by size + md5 against the
+    catalog (a wrong file, a truncated one and the wrong image are refused), and a whole install
+    from such a file (7z with a real boot disk) patches offline and records what it skipped."""
+    import hashlib
+    import os
+    import shutil
+    from . import images, netpolicy, paths, hotfix
+    bad: list[str] = []
+    ok = lambda c, w: None if c else bad.append(w)       # noqa: E731
+    tmp = Path(tempfile.mkdtemp(prefix="ost_file_"))
+    fake = tmp / "Fake.exe"
+    fake.write_bytes(b"not really an installer" * 100)
+    md5 = hashlib.md5(fake.read_bytes()).hexdigest()
+    images.CLIENT_BUILDS["0.0.0.1"] = {"oem": "nxt", "key": "k", "images": {
+        "Pie64": ("9", fake.stat().st_size, md5), "Rvc64": ("11", 5, "0" * 32)}}
+    old_cache, old_deps = images.CACHE_DIR, paths.DEPS_DIR
+    try:
+        info = images.identify_installer(fake)
+        ok((info.name, info.build) == ("Pie64", "0.0.0.1"), f"identified {info}")
+        ok(images.identify_installer(fake, want="Pie64").md5 == md5, "want matches")
+        for what, fn in (("wrong image", lambda: images.identify_installer(fake, want="Rvc64")),
+                         ("not a file", lambda: images.identify_installer(tmp / "nope.exe"))):
+            try:
+                fn()
+                bad.append(f"{what} accepted")
+            except ValueError:
+                pass
+        dmg = tmp / "Damaged.exe"
+        dmg.write_bytes(b"x" * fake.stat().st_size)
+        try:
+            images.identify_installer(dmg)
+            bad.append("damaged file accepted")
+        except ValueError as e:
+            ok("checksum" in str(e), str(e))
+        small = tmp / "Small.exe"
+        small.write_bytes(b"abc")
+        try:
+            images.identify_installer(small)
+            bad.append("unknown size accepted")
+        except ValueError as e:
+            ok("not a BlueStacks image installer" in str(e), str(e))
+        # a whole install from a "downloaded" file, offline
+        seven, engine = images.find_7z(), images.bluestacks_engine_dir()
+        fastboot = None
+        for cand in [paths.ASSETS_DIR / "Pie64"]:
+            pass
+        if engine and (engine / "Pie64" / "fastboot.vdi").exists() and seven:
+            fastboot = engine / "Pie64" / "fastboot.vdi"
+        if fastboot is not None:
+            src = tmp / "pkg"
+            src.mkdir()
+            shutil.copy2(fastboot, src / "fastboot.vdi")
+            (src / "Root.vhd").write_bytes(b"root" * 1000)
+            (src / "Data.vhdx").write_bytes(b"data" * 1000)
+            arch = tmp / "Pie64.exe"
+            subprocess.run([seven, "a", "-t7z", str(arch), str(src / "*")], capture_output=True,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            md5b = hashlib.md5(arch.read_bytes()).hexdigest()
+            images.CLIENT_BUILDS["0.0.0.2"] = {"oem": "nxt", "key": "k", "images": {
+                "Pie64": ("9", arch.stat().st_size, md5b)}}
+            images.CACHE_DIR = tmp / "cache"
+            paths.DEPS_DIR = tmp / "deps"
+            os.environ["OST_DEPS_DIR"] = str(paths.DEPS_DIR)
+            hotfix.configure(GlobalSettings(offline=True, setup_done=True))
+            seen: list[str] = []
+            out = images.install_from_file(arch, want="Pie64", out_root=tmp / "assets",
+                                           progress=lambda st, d, t: seen.append(st))
+            man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            ok(arch.exists(), "the user's file was deleted")
+            ok(man["source"]["from"] == "file" and man["source"]["md5"] == md5b, f"manifest source {man['source']}")
+            ok(all((out / n).exists() for n in ("kernel.bin", "initramfs.bin", "Root.vhd")), "assets missing")
+            ok(any(n.startswith("launcher swap skipped") for n in man["source"].get("notes", [])),
+               f"notes {man['source'].get('notes')}")
+            ok("verify" in seen and "unpack" in seen, f"stages {sorted(set(seen))}")
+    except Exception as e:      # noqa: BLE001
+        import traceback
+        bad.append(f"{type(e).__name__}: {e} {traceback.format_exc()[-500:]}")
+    finally:
+        images.CLIENT_BUILDS.pop("0.0.0.1", None)
+        images.CLIENT_BUILDS.pop("0.0.0.2", None)
+        images.CACHE_DIR, paths.DEPS_DIR = old_cache, old_deps
+        hotfix.configure(GlobalSettings())
+        shutil.rmtree(tmp, ignore_errors=True)
+    _record(FAIL if bad else PASS, "image from a downloaded installer file (identify, refuse, offline install)",
+            "; ".join(bad) if bad else "size+md5 checked against the catalog; offline install patched with notes")
+
+
 def main() -> int:
     if "--port-dialog" in sys.argv:
         return _port_dialog_checks()
+    if "--first-launch" in sys.argv:           # just the NOTES 10aq checks
+        for fn in (check_instance_dialog, check_offline_policy, check_offline_source_scan,
+                   check_guest_net_restrict, check_setup_flow, check_bluestacks_import,
+                   check_image_from_file):
+            fn()
+        return 1 if any(r[0] == FAIL for r in _RESULTS) else 0
     print(f"openstacks selftest @ {time.strftime('%F %T')} "
           f"(python {sys.version.split()[0]}, cwd={Path.cwd()})")
     check_conf_parse()
@@ -4407,6 +4918,12 @@ def main() -> int:
     check_adb_timeouts()
     check_tailbuffer()
     check_backlog_d_fixes()
+    check_offline_policy()
+    check_offline_source_scan()
+    check_guest_net_restrict()
+    check_setup_flow()
+    check_bluestacks_import()
+    check_image_from_file()
     fails = [r for r in _RESULTS if r[0] == FAIL]
     print(f"\nsummary: {sum(1 for r in _RESULTS if r[0] == PASS)} passed, "
           f"{sum(1 for r in _RESULTS if r[0] == SKIP)} skipped, "

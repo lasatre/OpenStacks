@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _lib import Ramdisk, deps_dir, fetch  # noqa: E402
+import _net  # noqa: E402
 
 CACHE = deps_dir("lawnchair")
 
@@ -59,6 +60,9 @@ STRIP = [
     "admob_user_agent.xml",
 ]
 
+# stays when Lawnchair cannot be fetched (offline): something has to be the launcher
+KEEP_WITHOUT_LAUNCHER = ("com.uncube.launcher3", "com.bluestacks.bsxlauncher", "com.bluestacks.home")
+
 BOOT_SCRIPT = r'''#!/boot/bin/sh
 # OpenStacks image patch (patches/all/10_debloat_lawnchair.py) - runs every boot from
 # stage2.sh before Android's init: strip BlueStacks extras, keep Lawnchair installed.
@@ -95,7 +99,17 @@ def apply(image_dir: Path, image: str) -> None:
         raise FileNotFoundError(f"{rd_path} (patch needs the boot ramdisk)")
     kind = os.environ.get("OST_LAWNCHAIR") or VARIANT.get(image, "modern")
     pkg, url, sha = LAWNCHAIR[kind]
-    apk = fetch(url, CACHE / Path(url).name, sha)
+    strip = STRIP
+    try:
+        apk = fetch(url, CACHE / Path(url).name, sha)     # the deps cache first, then the network
+    except _net.OfflineError as e:
+        # no Lawnchair and no way to get it: the image must still have a launcher, so BlueStacks'
+        # own launchers stay (the rest of the clean-up runs). A later re-patch with downloads
+        # allowed does the swap (images.pending_online_fixes tells the front-end).
+        _net.note(f"launcher swap skipped: {e}")
+        print(f"10_debloat_lawnchair: launcher swap skipped ({e}); BlueStacks' launcher stays")
+        apk = None
+        strip = [p for p in STRIP if p not in KEEP_WITHOUT_LAUNCHER]
 
     rd = Ramdisk.load(rd_path)
     stage2 = rd.read("boot/stage2.sh").decode()
@@ -104,7 +118,8 @@ def apply(image_dir: Path, image: str) -> None:
             raise ValueError(f"{image}: stage2.sh has no '{ANCHOR}' line to hook")
         stage2 = stage2.replace(ANCHOR, HOOK + ANCHOR, 1)
         rd.write("boot/stage2.sh", stage2.encode(), mode=0o755)
-    script = BOOT_SCRIPT.replace("@STRIP@", " ".join(STRIP)).replace("@LPKG@", pkg)
+    script = BOOT_SCRIPT.replace("@STRIP@", " ".join(strip)).replace("@LPKG@", pkg)
     rd.write("boot/ost/ost_boot.sh", script.encode(), mode=0o755)
-    rd.write("boot/ost/launcher.apk", apk.read_bytes(), mode=0o644)
+    if apk is not None:
+        rd.write("boot/ost/launcher.apk", apk.read_bytes(), mode=0o644)
     rd.save(rd_path)

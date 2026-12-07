@@ -114,8 +114,16 @@ class InstanceEditDialog(QDialog):
         from . import images
         self.cb_image = QComboBox()
         have = set(images.installed_images())
+        from . import netpolicy
         for info in images.catalog():
-            state = "ready" if info.name in have else f"download {info.size / 2**20:,.0f} MB"
+            if info.name in have:
+                state = "ready"
+            elif netpolicy.allowed("images"):
+                state = f"download {info.size / 2**20:,.0f} MB"
+            elif info.name in images.bluestacks_images():
+                state = "from the installed BlueStacks"
+            else:
+                state = "needs an image file"
             self.cb_image.addItem(f"Android {info.android} - {info.name} ({state})", info.name)
         k = self.cb_image.findData(i.image)
         self.cb_image.setCurrentIndex(k if k >= 0 else self.cb_image.findData("Pie64"))
@@ -124,6 +132,16 @@ class InstanceEditDialog(QDialog):
             self.cb_image.setToolTip("The Android version is fixed when an instance is created.")
         self.cb_image.currentIndexChanged.connect(lambda _i: self._update_title())
         form.addRow("Android version", self.cb_image)
+
+        # where the image comes from when it is not on this PC yet (NOTES 10aq): the download, the
+        # BlueStacks installed here, or an installer file the user fetched elsewhere
+        self.cb_source = QComboBox()
+        self._source_path = ""
+        self._form = form
+        form.addRow("Image source", self.cb_source)
+        self.cb_image.currentIndexChanged.connect(lambda _i: self._refresh_source())
+        self.cb_source.activated.connect(self._source_picked)
+        self._refresh_source(have)
 
         # exact values (in Advanced): the presets below read and write these
         self.sp_cpus = QSpinBox()
@@ -245,6 +263,48 @@ class InstanceEditDialog(QDialog):
         self._update_title()
         self.set_advanced(False)
         self.ed_name.setFocus()
+
+    # -- image source --------------------------------------------------------------------------
+    def _refresh_source(self, have: set | None = None) -> None:
+        from . import images, imageflow
+        have = set(images.installed_images()) if have is None else have
+        image = self.cb_image.currentData()
+        need = self._inst is None and image not in have
+        self._form.setRowVisible(self.cb_source, need)
+        self.cb_source.clear()
+        if not need:
+            return
+        info = images.image_info(image)
+        ok, why = imageflow.source_available("download", image)
+        self.cb_source.addItem(f"Download from BlueStacks ({info.size / 2**20:,.0f} MB)", "download")
+        if not ok:
+            self.cb_source.model().item(0).setEnabled(False)
+            self.cb_source.setToolTip(why)
+        if imageflow.source_available("bluestacks", image)[0]:
+            self.cb_source.addItem("From the BlueStacks installed on this PC", "bluestacks")
+        self.cb_source.addItem("From a file I downloaded..." if not self._source_path else
+                               f"From file: {os.path.basename(self._source_path)}", "file")
+        self.cb_source.setCurrentIndex(max(0, self.cb_source.findData(imageflow.default_source(image))))
+
+    def _source_picked(self, idx: int) -> None:
+        if self.cb_source.itemData(idx) != "file":
+            return
+        from . import imageflow
+        p = imageflow.pick_installer(self, self.cb_image.currentData())
+        if p:
+            self._source_path = p
+        elif not self._source_path:
+            self._refresh_source()
+            return
+        self._refresh_source()
+        self.cb_source.setCurrentIndex(self.cb_source.findData("file"))
+
+    def image_source(self) -> tuple[str, str]:
+        """(source, file path) chosen for an image that is not installed yet; ("", "") when none is needed."""
+        if self._inst is not None or not self._form.isRowVisible(self.cb_source):
+            return "", ""
+        src = self.cb_source.currentData() or ""
+        return src, self._source_path if src == "file" else ""
 
     # -- advanced area -------------------------------------------------------------------------
     def _section(self, title: str) -> QFormLayout:
@@ -424,6 +484,13 @@ class InstanceEditDialog(QDialog):
         f.addRow("ADB host port", self._with_help(
             self.ed_adbport, "Where adb connects (127.0.0.1:port). 1024-65535, not used by "
                              "another instance; its other ports follow it."))
+
+        self.ck_block_net = QCheckBox("Block internet inside Android for this instance")
+        self.ck_block_net.setChecked(bool(getattr(i, "block_net", False)))
+        self.ck_block_net.setToolTip(
+            "Android apps get no network (QEMU restrict=on); adb and the host features keep working. "
+            "Settings > Internet can block it for every instance. Takes effect at the next start.")
+        f.addRow("Network", self.ck_block_net)
 
         # System (expert)
         f = self._section("System (expert)")
@@ -632,6 +699,7 @@ class InstanceEditDialog(QDialog):
         inst.cpu_model = self.cb_cpu.currentData()
         inst.bst_version = self.cb_bstver.currentData() or ""
         inst.notifications = self.ck_notes.isChecked()
+        inst.block_net = self.ck_block_net.isChecked()
         inst.microphone = self.ck_mic.isChecked()
         cam = self.cb_camera.currentData()
         inst.camera = cam is not None

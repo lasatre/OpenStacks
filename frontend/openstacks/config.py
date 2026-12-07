@@ -113,6 +113,12 @@ class GlobalSettings:
     follow_lib_updates: bool = False   # ship a libhpp version that is not on the known list (10aj.6)
     update_check: bool = True          # look for a newer OpenStacks release on GitHub (10aj.3)
     player_layout: str = "simple"      # simple (one window per instance) | complex (tabs); NOTES 10ap.5
+    # first-launch setup and the network policy (NOTES 10aq; netpolicy.py)
+    setup_done: bool = False           # the first-launch setup was finished (or skipped for an existing user)
+    offline: bool = False              # OpenStacks never contacts the internet (overrides the switches below)
+    images_download: bool = True       # download Android images from BlueStacks' CDN
+    third_party_downloads: bool = True # Lawnchair, Magisk, adb platform-tools (GitHub, Google)
+    block_guest_net: bool = False      # Android itself gets no internet (QEMU user net restrict=on)
 
     def resolved_qemu_path(self, block: bool = True) -> str:
         """block=False: for the GUI thread, never wait for the AppImage's QEMU copy (10ai.4)."""
@@ -186,6 +192,7 @@ class Instance:
     cpu_model: str = "compatible"      # guest CPU: compatible (qemu64 + a fixed feature set) | host (-cpu host; 10aj.4)
     bst_version: str = ""              # bst.version the guest sees: "" = the installed/default 5.21.550.1031 (10aj.5)
     magisk: bool = False               # rooted with Magisk (player Root button; magisk.py)
+    block_net: bool = False            # this instance gets no internet (also set for all by block_guest_net; 10aq)
     is_default: bool = False
     created: float = 0.0               # when the instance was made (epoch s; 0 = unknown, set by repair_ports); the oldest keeps its ports (10ao.9)
 
@@ -432,6 +439,19 @@ class Store:
             cp.write(fh, space_around_delimiters=False)
 
     # -- queries -------------------------------------------------------------
+    def needs_setup(self) -> bool:
+        """True on a first launch: no `setup_done` and no instances. A user who already has
+        instances is never sent through the setup: it is marked done now with their current
+        settings (every online feature on = what they had), and saved (NOTES 10aq)."""
+        g = self.global_settings
+        if g.setup_done:
+            return False
+        if self._instances:
+            g.setup_done = True
+            self.save()
+            return False
+        return True
+
     def instances(self) -> list[Instance]:
         return list(self._instances.values())
 

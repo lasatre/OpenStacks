@@ -54,6 +54,10 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _net  # noqa: E402
+
 CLOUD = "https://cloud.bluestacks.com"
 CONFIG_INFO = CLOUD + "/get_config_file_info"
 LIB_API = CLOUD + "/app_player/get_patch_so_file"
@@ -84,8 +88,13 @@ def deps() -> Path:
     return Path(base) / "hpp"
 
 
+def refresh_allowed() -> bool:
+    return not offline()
+
+
 def offline() -> bool:
-    return os.environ.get("OST_HPP_OFFLINE") == "1"
+    """No refresh at all: the switch, or the network policy (Offline / app-fix refresh off)."""
+    return os.environ.get("OST_HPP_OFFLINE") == "1" or not _net.allowed("hotfix")
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -183,11 +192,12 @@ def _get(url: str, dl: Deadline, follow: bool = True, limit: int = MAX_DB):
     bodies over `limit` (an error, not a silent cut)."""
     if not host_ok(url):
         raise IOError(f"refusing {url!r}")
+    _net.check("hotfix")
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
     opener = urllib.request.build_opener(SafeRedirect() if follow else _NoRedirect())
     try:
         _resolve(url, dl)
-        with opener.open(req, timeout=dl.timeout()) as r:
+        with _net.urlopen("hotfix", req, timeout=dl.timeout(), opener=opener) as r:
             buf = bytearray()
             while True:
                 _arm(r, dl)

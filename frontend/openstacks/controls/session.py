@@ -252,6 +252,7 @@ class ControlsSession(QObject):
             self.status.emit(self.describe() + " (BlueStacks' file is up to date)")
         elif not self.engine.scheme:
             self.status.emit(self.describe() + {
+                "offline": " (downloads are turned off in Settings)",
                 "none": " (BlueStacks has none either)",
                 "error": " (could not reach BlueStacks; will retry later)"}.get(result, ""))
 

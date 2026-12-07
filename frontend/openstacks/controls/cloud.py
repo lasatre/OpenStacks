@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from .. import paths
+from .. import netpolicy, paths
 from .bscfg import PARSER_VERSION
 
 INFO_URL = "https://cloud.bluestacks.com/get_cfg_info"
@@ -94,7 +94,7 @@ def due(pkg: str, now: Optional[float] = None) -> bool:
 
 def _get(url: str) -> bytes:
     req = urllib.request.Request(url, headers=_UA)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+    with netpolicy.urlopen("controls", req, timeout=TIMEOUT) as r:
         data = r.read(MAX_SIZE + 1)
     if len(data) > MAX_SIZE:
         raise ValueError("response too large")
@@ -125,6 +125,8 @@ def fetch(pkg: str) -> str:
     (BlueStacks has none) or 'error'. Blocking: run it off the GUI thread."""
     if not valid_package(pkg):
         return "error"
+    if not netpolicy.allowed("controls"):
+        return "offline"          # off in Settings / Offline: no request, nothing recorded
     result = "error"
     try:
         data = _get(_file_url(pkg))

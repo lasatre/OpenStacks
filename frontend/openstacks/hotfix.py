@@ -11,13 +11,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import images, paths
+from . import images, netpolicy, paths
 
 
 def configure(g) -> None:
     """Apply the global settings to images.apply_patches (env switches for the patch). Called
     when the manager / player opens, after the Settings dialog is saved, and at each start."""
-    images.ONLINE_REFRESH = bool(getattr(g, "online_refresh", True))
+    netpolicy.configure(g)                 # the network policy: Offline and the per-feature switches (10aq)
+    images.ONLINE_REFRESH = (bool(getattr(g, "online_refresh", True))
+                             and not getattr(g, "offline", False))
     images.FOLLOW_LIB_UPDATES = bool(getattr(g, "follow_lib_updates", False))
 
 

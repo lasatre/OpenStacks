@@ -36,7 +36,7 @@ TOKENS = {
         accent="#3b82f6", accent_hover="#5a96f8", on_accent="#ffffff",
         danger="#f0626b", ok="#3ddc97", warn="#f5a524", field="#15162d",
         icon="#c9cbe8", icon_hover="#ffffff", tile_hover="#44488a",
-        dlg="#252750", dlg_title="#2f3262",
+        dlg="#252750", dlg_title="#2f3262", display_bg="#13142b",
     ),
     "light": dict(
         bg="#f1f2fa", panel="#e6e8f6", row="#ffffff", row_alt="#f5f6fd", row_hover="#e4e8fb",
@@ -44,7 +44,7 @@ TOKENS = {
         accent="#2563eb", accent_hover="#3b78f0", on_accent="#ffffff",
         danger="#d93f4a", ok="#1a9f64", warn="#c77f0a", field="#ffffff",
         icon="#4a4e73", icon_hover="#111224", tile_hover="#cdd3f3",
-        dlg="#f8f9fe", dlg_title="#e3e6f6",
+        dlg="#f8f9fe", dlg_title="#e3e6f6", display_bg="#dadeef",
     ),
 }
 

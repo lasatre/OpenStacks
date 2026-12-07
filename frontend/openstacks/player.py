@@ -442,6 +442,16 @@ class PlayerPane(QWidget):
             self.notes.received.connect(self._on_notification)
 
     # -- wiring ------------------------------------------------------------------
+    def apply_display_bg(self) -> None:
+        """The theme's display colour behind / around the Android picture: the Qt widget and,
+        for the native display, QEMU's own screen window (controls-channel line "bg")."""
+        from . import theme
+        hexcol = theme.tokens()["display_bg"]
+        from PySide6.QtGui import QColor
+        self.display.set_bg(QColor(hexcol))
+        if self.controls is not None:
+            self.controls.engine.set_bg(hexcol)
+
     def start(self) -> None:
         """(Re)start VNC streaming + adb poll for this instance."""
         if self.native:
@@ -1678,6 +1688,8 @@ class PlayerWindow(ChromeMixin, QMainWindow):
                 self._show_mic()
                 self._show_cam()
         self.chrome_recolor()
+        for pane in self._panes():
+            pane.apply_display_bg()
         self.update()
 
     def _apply_layout_mode(self) -> None:
@@ -2350,6 +2362,7 @@ class PlayerWindow(ChromeMixin, QMainWindow):
                                    f"vnc {inst.vnc_port}, {inst.resolution}@{inst.dpi}dpi")
         self.tabs.setCurrentIndex(i)
         self._apply_layout_mode()
+        pane.apply_display_bg()
         pane.start()
         pane.refresh_adb()
         # after the layout settles: the instance's saved size (and position, for the window's

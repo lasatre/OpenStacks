@@ -3790,3 +3790,20 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   tool buttons (down to 24 px / 16 px glyphs) to fit; only below that does the group scroll (wheel; no scroll bar; small up / down arrows
   show what is out of view). Settings and Android Back / Home / Recents stay pinned at full size.
 - Title bar: Simple shows the Android version only ("Pie 64-bit"), Complex just "OpenStacks Player"; the version stays in About.
+
+### 10ap.7 Display background follows the theme
+- The bars around the Android picture (letterbox / pillarbox, the window before the first frame, while it turns or resizes, full screen) were
+  fixed grey / black in three places: the Qt widgets (`NativeDisplay.paintEvent` used the palette window colour, `VncDisplay` `#101014`) and
+  QEMU's own screen window (`gr_render.c` `WM_ERASEBKGND` painted `BLACK_BRUSH`; the X11 window was created with `BlackPixel`). The gfxstream /
+  BlueStacks child window sits exactly on the picture and has no bars of its own; the renderer (`ost_renderer.cpp`) clears nothing.
+- One colour, `display_bg` in `theme.TOKENS` (dark `#13142b`, light `#dadeef`: a little darker than the window background, next to the side
+  panel). Qt: `NativeDisplay.set_bg` / `VncDisplay.set_bg` through `PlayerPane.apply_display_bg`, called when a pane opens and on every theme
+  change (`PlayerWindow.apply_theme`). QEMU: `GR_BG=rrggbb` in the environment at launch (`qemu_engine.display_bg`, set from the theme by the
+  manager) and, live, the controls-channel line **`bg <rrggbb>`**: exactly six hex digits, anything else ignored (`bst_vmsg.c`, then
+  `gr_render_set_bg`, thread-safe). Windows: the host window is invalidated (`WM_APP + 3`) and `WM_ERASEBKGND` fills with the colour (the
+  BlueStacks-DLL path now fills the bars too); X11: `XSetWindowBackground` + `XClearWindow` on the display thread (compiled with the rest on
+  Windows only; the Linux side is unbuilt here). `Engine.set_bg` sends it again when a new QEMU connects. No colour given (an old front-end) =
+  black, as before.
+- Live check (`work/evidence/ui-manager/live_bg.py`: Pie64, pixel samples of the real window): bar beside the picture and QEMU's own
+  letterbox (the aspect is forced off to expose it) in landscape and portrait, full screen, after a live theme switch, in both player layouts,
+  the bar never black while rotating.

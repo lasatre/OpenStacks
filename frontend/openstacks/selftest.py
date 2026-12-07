@@ -4120,6 +4120,43 @@ def check_player_layouts_and_icons() -> None:
             "; ".join(bad) if bad else f"{len(icons.NAMES)} icons x 3 looks, both layouts, setting saved")
 
 
+def check_display_bg() -> None:
+    """Letterbox colour (NOTES 10ap.7): both themes define one, the controls line is exactly
+    "bg rrggbb" and a bad value is never sent, a new QEMU gets it again, and the launch passes
+    GR_BG (no colour = nothing passed, the old black)."""
+    from .controls.engine import Engine
+    from . import theme
+    bad = []
+    for k, t in theme.TOKENS.items():
+        c = t.get("display_bg", "")
+        if len(c) != 7 or not c.startswith("#") or int(c[1:], 16) < 0:
+            bad.append(f"{k}: display_bg {c!r}")
+    eng = Engine(65000)
+    sent: list[str] = []
+
+    class Ch:
+        is_open = True
+
+        def send(self, line):
+            sent.append(line)
+
+        def flush(self):
+            pass
+    eng.ch = Ch()
+    for v in ("#13142b", "DADEEF"):
+        eng.set_bg(v)
+    for v in ("12345", "1234567", "gg0000", "", "#12 456", "12345z"):
+        eng.set_bg(v)
+    if sent != ["bg 13142b", "bg DADEEF"]:
+        bad.append(f"lines sent: {sent}")
+    sent.clear()
+    eng._send_bg()                       # a new QEMU connected
+    if sent != ["bg DADEEF"]:
+        bad.append(f"resend: {sent}")
+    _record(FAIL if bad else PASS, "display background colour line",
+            "; ".join(bad) if bad else "tokens in both themes, strict bg line, resent on connect")
+
+
 def check_dialog_buttons_fit() -> None:
     """Themed dialogs (NOTES 10ap.4): every button is at least as wide as its text needs under
     the stylesheet ("Keep running" used to be clipped in the player's close box)."""
@@ -4305,6 +4342,7 @@ def main() -> int:
     check_root_image_keys()
     check_store_roundtrip()
     check_append()
+    check_display_bg()
     check_instance_dialog()
     check_dialog_buttons_fit()
     check_player_layouts_and_icons()

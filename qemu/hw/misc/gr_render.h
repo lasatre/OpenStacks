@@ -61,6 +61,10 @@ void gr_render_kick(uint32_t cid);
  */
 void gr_render_set_orientation(int o);
 
+/* The colour (0xRRGGBB) of the bars around the picture; the front-end's "bg rrggbb" line.
+ * Thread-safe. Black until set (GR_BG=rrggbb at launch also sets it). */
+void gr_render_set_bg(uint32_t rgb);
+
 /*
  * Phase-67 live display: latest composited frame from the renderer
  * (RGBA, *w x *h, tightly packed) and a sequence number that changes

@@ -1576,6 +1576,16 @@ static void ost_input_line(BstVmsgState *s, char *l)
         }
         return;
     }
+    if (!strncmp(l, "bg ", 3)) {                         /* bg <rrggbb>: the colour of the letterbox bars */
+        unsigned i, rgb = 0;
+        for (i = 0; i < 6 && g_ascii_isxdigit(l[3 + i]); i++) {
+            rgb = rgb << 4 | (unsigned)g_ascii_xdigit_value(l[3 + i]);
+        }
+        if (i == 6 && (l[9] == 0 || l[9] == '\r' || l[9] == '\n')) {   /* exactly six hex digits */
+            gr_render_set_bg(rgb);
+        }
+        return;
+    }
     if (!strncmp(l, "hot ", 4) || !strcmp(l, "hot")) {   /* hot <mods<<10|evdev...>: player shortcuts */
         char *p = l + 3, *end;
         s->nhot = 0;

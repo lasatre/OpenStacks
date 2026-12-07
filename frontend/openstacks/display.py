@@ -239,6 +239,11 @@ class VncDisplay(QLabel):
         self.update()         # repaint in the GUI thread (signal hop upstream)
 
     # -- rotation (the console follows the guest's, NOTES 10ag.5) -------------------
+    def set_bg(self, color: QColor) -> None:
+        """Colour of the bars around the picture (the theme's display colour)."""
+        self._bg = QColor(color)
+        self.update()
+
     def set_panel(self, w: int, h: int) -> None:
         """The instance's unrotated resolution."""
         self._panel = (w, h)
@@ -265,7 +270,7 @@ class VncDisplay(QLabel):
 
     def paintEvent(self, ev) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#101014"))
+        p.fillRect(self.rect(), self._bg if getattr(self, "_bg", None) is not None else QColor("#101014"))
         if self._img is not None:
             p.setRenderHint(QPainter.SmoothPixmapTransform, True)
             p.drawImage(self._target_rect(), self._img, self._img.rect())

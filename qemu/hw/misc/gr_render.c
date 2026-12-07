@@ -3133,6 +3133,20 @@ static void gr_input_post(GrInputEv ev)
 }
 
 static int g_orient;                 /* Phase-77: Surface.ROTATION_0..3 */
+/* the colour of the letterbox / pillarbox bars around the picture (0xRRGGBB). The front-end
+ * gives its theme's display colour: GR_BG=rrggbb at launch and a "bg rrggbb" controls line
+ * when the theme changes. 0 = black, what it always was (a front-end that sends none).      */
+static uint32_t g_bg_rgb;
+
+static void gr_bg_init(void)
+{
+    char b[16];
+    if (gr_getenv("GR_BG", b, sizeof(b)) == 6) {
+        char *e;
+        unsigned long v = strtoul(b, &e, 16);
+        if (!*e) qatomic_set(&g_bg_rgb, (uint32_t)v);
+    }
+}
 
 int gr_render_orientation(void)
 {
@@ -3216,6 +3230,7 @@ const uint8_t *gr_render_frame(unsigned *seq, int *w, int *h)
 static bool grd_start(void);         /* UI thread + window; true = ready */
 static void grd_kick_layout(void);   /* (re)run gx_show_in on the UI thread */
 static void grd_orientation(int o);  /* rotation changed: title + relayout */
+static void grd_bg(void);            /* the letterbox colour changed: repaint the bars */
 static void gx_show_in(void *native, int W, int H);
 static void gx_set_rotation(int o);
 static bool g_recreate;              /* UI thread: our window died, build a new one */
@@ -3615,13 +3630,18 @@ static LRESULT CALLBACK gr_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (!g_child) gr_layout(h);
         else KillTimer(h, 1);
         return 0;
-    case WM_ERASEBKGND:
-        if (gr_gfx()) {                /* letterbox bars around gfxstream's display */
-            RECT rc;
-            GetClientRect(h, &rc);
-            FillRect((HDC)w, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        }
+    case WM_APP + 3:                   /* the letterbox colour changed */
+        InvalidateRect(h, NULL, TRUE);
+        return 0;
+    case WM_ERASEBKGND: {              /* the bars around the picture */
+        RECT rc;
+        uint32_t c = qatomic_read(&g_bg_rgb);
+        HBRUSH br = CreateSolidBrush(RGB((c >> 16) & 255, (c >> 8) & 255, c & 255));
+        GetClientRect(h, &rc);
+        FillRect((HDC)w, &rc, br);
+        DeleteObject(br);
         return 1;
+    }
     case WM_DESTROY:
         if (h == g.hwnd) {
             HWND par = GetParent(h);
@@ -3653,6 +3673,11 @@ typedef void (*PgaSetRotation_t)(float, float, int);
 static void grd_orientation(int o)
 {
     if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 1, (WPARAM)o, 0);
+}
+
+static void grd_bg(void)
+{
+    if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 3, 0, 0);
 }
 
 static HWND gr_make_window(int w, int h)
@@ -3844,6 +3869,7 @@ static void readpix_spawn(void)
 
 static bool grd_start(void)
 {
+    gr_bg_init();
     g_uiReady = CreateEventW(NULL, TRUE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, gr_ui_thread, NULL, 0, NULL));
     WaitForSingleObject(g_uiReady, 10000);
@@ -3866,6 +3892,12 @@ static void grd_kick_layout(void)
  * grApiInit table slot +0x40, gfxstream through its display rotation; the
  * display layer retitles ("OpenStacks display r<o>": the front-end reads it)
  * and re-lays out.                                                        */
+void gr_render_set_bg(uint32_t rgb)
+{
+    qatomic_set(&g_bg_rgb, rgb & 0xffffff);
+    grd_bg();
+}
+
 void gr_render_set_orientation(int o)
 {
     if (o < 0 || o > 3) return;

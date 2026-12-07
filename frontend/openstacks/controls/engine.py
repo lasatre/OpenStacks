@@ -401,6 +401,21 @@ class Engine(QObject):
                 self._hot[c] = s
         self._send_hot()
 
+    def set_bg(self, rgb: str) -> None:
+        """The colour of the bars around the picture in QEMU's screen window ("bg rrggbb";
+        QEMU accepts exactly six hex digits). Sent again when a new QEMU connects."""
+        rgb = rgb.lstrip("#")
+        if len(rgb) != 6 or any(c not in "0123456789abcdefABCDEF" for c in rgb):
+            return
+        self._bg = rgb
+        self._send_bg()
+
+    def _send_bg(self) -> None:
+        bg = getattr(self, "_bg", "")
+        if bg and self.ch.is_open:
+            self.ch.send("bg " + bg)
+            self.ch.flush()
+
     def _send_hot(self) -> None:
         if self.ch.is_open:
             self.ch.send("hot " + " ".join(str(c) for c in self._hot))
@@ -408,6 +423,7 @@ class Engine(QObject):
 
     def _on_connected(self) -> None:
         self._send_hot()                 # a new QEMU knows none
+        self._send_bg()
         self._caps = None
         self._native_mouse = None
         self.qemu_focus = False          # a (re)started QEMU says F 1 itself when it has focus

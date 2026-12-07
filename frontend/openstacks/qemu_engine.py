@@ -458,6 +458,7 @@ class QemuEngine:
         self.logs_dir = Path(logs_dir) if logs_dir else LOGS_DIR
         self.instances: dict[str, "QemuInstance"] = {}
         self.adb_path: str | None = None  # for the shutdown sync; None = adb.find_adb()
+        self.display_bg: str = ""         # rrggbb of the display's letterbox bars (the theme; "" = black)
         self.stopping: set[str] = set()   # names being shut down (manager: STOPPING)
         self.status = None   # optional callable(str): progress text for the front-end's status bar
 
@@ -806,6 +807,8 @@ class QemuEngine:
             # Phase-75: native = the player embeds the renderer window (GPU
             # present); the 30 fps pixel readback only feeds the VNC console.
             env["GR_READBACK"] = "0" if inst.display == "native" else "1"
+            if len(self.display_bg) == 6:
+                env["GR_BG"] = self.display_bg
             # Phase-77: the renderer framebuffer = the instance resolution
             fbw, fbh = inst.res_wh()
             env["GR_FB_W"], env["GR_FB_H"] = str(fbw), str(fbh)

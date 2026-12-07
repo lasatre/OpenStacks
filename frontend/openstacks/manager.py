@@ -349,6 +349,7 @@ class ManagerWindow(QMainWindow):
         root = root or self.centralWidget()
         from . import theme
         self._tokens = theme.tokens()
+        qemu_engine.display_bg = self._tokens["display_bg"].lstrip("#")      # instances started from now on
         theme.refresh()                      # the app-wide stylesheet, in the current colours
         self.title_bar.retint(self._tokens["icon"])
         if getattr(self, "_dwm_done", False):

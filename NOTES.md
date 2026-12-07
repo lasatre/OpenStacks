@@ -3710,3 +3710,19 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
 - Escape hatches: `OST_NATIVE_FRAME=1`, and `_go_native()` when `startSystemMove()` returns False.
 - A row's Android label comes from `Instance.image` (`config.py`, default `Pie64` when the conf has no `image=` key). Rvc64_2 in
   `frontend/instances.conf` has no `image=` line, so it is a Pie64 instance as far as the app is concerned (it boots the Pie64 assets).
+
+### 10ap.2 Windows title bar done the native way; combo arrow
+- `FramelessWindowHint` drops WS_CAPTION/WS_THICKFRAME, which killed edge resize, Aero Snap and the min/max animations. On Windows the
+  manager now keeps the normal styles and hides the frame in `nativeEvent` (`winframe.py`): `WM_NCCALCSIZE` (wParam TRUE) returns 0 so the
+  client area is the whole window, and when maximized the rect is set to the monitor's work area (-1 px at the bottom for an auto-hide
+  taskbar); `WM_NCHITTEST` gives resize borders (SM_CXSIZEFRAME + SM_CXPADDEDBORDER at the window's DPI), HTCAPTION for the title bar
+  outside its buttons (drag, Snap, double-click maximize, system menu) and HTCLIENT elsewhere. DWM supplies shadow, border (theme
+  colour, attribute 34), Windows 11 round corners (33) and dark title colours (20) via `apply_dwm`. The window is asked for its size again
+  after the first `WM_NCCALCSIZE` (it is created for client + frame, so it came out 16x39 px too large). Linux keeps the frameless +
+  startSystemMove/startSystemResize path; `OST_NATIVE_FRAME=1` still restores the normal frame. No HTMAXBUTTON (snap-layout flyout).
+- Live check, `work/evidence/ui-manager/live_test.py` (real mouse input through `SetCursorPos`/`mouse_event`, dark and light, 19 checks):
+  styles CAPTION|THICKFRAME|MIN|MAX present; corner and left-edge resize; drag to the left screen edge snaps to half the work area and
+  dragging away restores the size; double-click title maximizes and restores; maximized client == work area; 3 max/restore cycles and a
+  minimize/restore leave the size unchanged; clicks on our maximize/minimize buttons work; captures are not black. Animations not asserted.
+- Sort combo: own `::drop-down` (26 px, no border) and `::down-arrow` (our chevron rendered to a PNG in the temp dir, theme colours, hover /
+  open / disabled variants) plus a styled popup list in both themes; the old native arrow is gone.

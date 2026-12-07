@@ -35,6 +35,21 @@ TOKENS = {
 }
 
 
+def arrow_url(color: str) -> str:
+    """Path of a PNG of our chevron in `color` (QSS images need a file); cached in the temp
+    dir, rendered from icons.py so the dropdown arrow matches the other icons."""
+    import tempfile
+    from pathlib import Path
+    d = Path(tempfile.gettempdir()) / "openstacks-ui"
+    f = d / f"chevron-{color.lstrip('#')}.png"
+    if not f.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        pm = icons.icon("chevron_down", color).pixmap(QSize(24, 24))
+        if not pm.save(str(f), "PNG"):
+            return ""
+    return f.as_posix()
+
+
 def stylesheet(t: dict) -> str:
     """The manager's whole stylesheet from one token set."""
     return f"""
@@ -97,9 +112,20 @@ QLineEdit#search {{ background: {t['field']}; color: {t['text']}; border: 1px so
     border-radius: 3px; padding: 4px 6px; min-width: 150px; }}
 QLineEdit#search:focus {{ border-color: {t['accent']}; }}
 QComboBox#sortBox {{ background: {t['field']}; color: {t['text']}; border: 1px solid {t['border']};
-    border-radius: 3px; padding: 4px 8px; min-width: 120px; }}
+    border-radius: 3px; padding: 4px 30px 4px 8px; min-width: 120px; }}
+QComboBox#sortBox:hover {{ border-color: {t['muted']}; }}
+QComboBox#sortBox:on, QComboBox#sortBox:focus {{ border-color: {t['accent']}; }}
+QComboBox#sortBox:disabled {{ color: {t['muted']}; border-color: {t['border']}; }}
+QComboBox#sortBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right;
+    width: 26px; border: none; background: transparent; }}
+QComboBox#sortBox::down-arrow {{ image: url({arrow_url(t['icon'])}); width: 16px; height: 16px; }}
+QComboBox#sortBox::down-arrow:on, QComboBox#sortBox::down-arrow:hover {{
+    image: url({arrow_url(t['icon_hover'])}); }}
+QComboBox#sortBox::down-arrow:disabled {{ image: url({arrow_url(t['muted'])}); }}
 QComboBox#sortBox QAbstractItemView {{ background: {t['field']}; color: {t['text']};
-    selection-background-color: {t['accent']}; border: 1px solid {t['border']}; }}
+    selection-background-color: {t['accent']}; selection-color: {t['on_accent']};
+    border: 1px solid {t['border']}; outline: 0; padding: 2px; }}
+QComboBox#sortBox QAbstractItemView::item {{ min-height: 24px; padding: 2px 6px; }}
 
 QScrollArea {{ border: none; background: {t['bg']}; }}
 QScrollBar:vertical {{ background: {t['bg']}; width: 10px; margin: 0; }}
@@ -447,14 +473,16 @@ class TitleBar(QWidget):
         for b in self.btns.values():
             retint(b, color)
 
+    system_caption = False              # Windows: HTCAPTION already moves / maximizes
+
     def mousePressEvent(self, ev) -> None:
-        if ev.button() == Qt.LeftButton:
+        if ev.button() == Qt.LeftButton and not self.system_caption:
             wh = self.window().windowHandle()
             if wh is None or not wh.startSystemMove():
                 self.moveFailed.emit()
         super().mousePressEvent(ev)
 
     def mouseDoubleClickEvent(self, ev) -> None:
-        if ev.button() == Qt.LeftButton:
+        if ev.button() == Qt.LeftButton and not self.system_caption:
             self.maximizeClicked.emit()
         super().mouseDoubleClickEvent(ev)

@@ -35,6 +35,11 @@ from .config import Instance, KNOWN_DEVICES, Store
 from .qemu_engine import ENGINE as qemu_engine
 
 
+def brand_is_dark() -> bool:
+    from . import brand
+    return brand.is_dark()
+
+
 def run_app() -> QApplication:
     """QApplication with the shared QEMU-engine + Store singletons ready."""
     if QApplication.instance() is None:
@@ -435,9 +440,14 @@ class ManagerWindow(QMainWindow):
         # own themed title bar unless OST_NATIVE_FRAME=1 (or the platform can't move a
         # frameless window: TitleBar.moveFailed -> _go_native)
         self._frameless = os.environ.get("OST_NATIVE_FRAME", "") != "1"
-        if self._frameless:
+        # Windows: keep the real window styles (resize, Aero Snap, animations) and hide the
+        # frame in nativeEvent (winframe.py); elsewhere: a frameless window moved/resized by
+        # the window system (startSystemMove / startSystemResize)
+        self._winframe = self._frameless and sys.platform == "win32"
+        if self._frameless and not self._winframe:
             self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.resize(780, 600)
+        self._want_size = QSize(780, 600)
         self.setMinimumSize(430, 340)
 
         self._rows: dict[str, InstanceRow] = {}
@@ -523,6 +533,7 @@ class ManagerWindow(QMainWindow):
         self.title_bar.maximizeClicked.connect(self._toggle_maximize)
         self.title_bar.closeClicked.connect(self.close)
         self.title_bar.moveFailed.connect(self._go_native)
+        self.title_bar.system_caption = self._winframe     # Windows moves it by HTCAPTION
         lay.addWidget(self.title_bar)
         self._update_bar = self._build_update_bar(root)
         lay.addWidget(self._update_bar)
@@ -610,6 +621,8 @@ class ManagerWindow(QMainWindow):
         self._tokens = TOKENS["dark" if dark else "light"]
         root.setStyleSheet(stylesheet(self._tokens))
         self.title_bar.retint(self._tokens["icon"])
+        if getattr(self, "_dwm_done", False):
+            self._win_dwm()
         self.title_bar.set_maximized(self.isMaximized(), self._tokens["icon"])
         self.statusBar().setStyleSheet(statusbar_stylesheet(self._tokens))
         self.update()
@@ -655,7 +668,7 @@ class ManagerWindow(QMainWindow):
     def _apply_frame(self) -> None:
         fl = self._frameless
         self.title_bar.setVisible(fl)
-        m = 1 if fl and not (self.isMaximized() or self.isFullScreen()) else 0
+        m = 1 if fl and not self._winframe and not (self.isMaximized() or self.isFullScreen()) else 0
         self.setContentsMargins(m, m, m, m)          # room for the 1 px outline (paintEvent)
         if hasattr(self, "_tokens"):
             self.title_bar.set_maximized(self.isMaximized(), self._tokens["icon"])
@@ -663,7 +676,8 @@ class ManagerWindow(QMainWindow):
 
     def paintEvent(self, ev) -> None:
         super().paintEvent(ev)
-        if self._frameless and not (self.isMaximized() or self.isFullScreen()):
+        if self._frameless and not self._winframe \
+                and not (self.isMaximized() or self.isFullScreen()):
             p = QPainter(self)
             p.setPen(QColor(self._tokens["border"]))
             p.drawRect(self.rect().adjusted(0, 0, -1, -1))
@@ -696,7 +710,7 @@ class ManagerWindow(QMainWindow):
         """Edge / corner resize of the frameless window (system resize: snapping, Wayland
         and X11 handled by the window system). No margins while maximized."""
         t = ev.type()
-        if (not self._frameless or t not in (QEvent.MouseMove, QEvent.MouseButtonPress)
+        if (not self._frameless or self._winframe or t not in (QEvent.MouseMove, QEvent.MouseButtonPress)
                 or not isinstance(obj, QWidget) or obj.window() is not self
                 or self.isMaximized() or self.isFullScreen()):
             if self._edge_cursor and not (self._frameless and t == QEvent.MouseMove):
@@ -719,6 +733,31 @@ class ManagerWindow(QMainWindow):
             if wh is not None and wh.startSystemResize(edges):
                 return True
         return False
+
+    def nativeEvent(self, event_type, message):
+        if self._winframe and bytes(event_type) == b"windows_generic_MSG":
+            from . import winframe
+            res = winframe.handle(self, int(message))
+            if res is not None:
+                return res
+        return super().nativeEvent(event_type, message)
+
+    def _win_dwm(self) -> None:
+        if not self._winframe:
+            return
+        from . import winframe
+        c = QColor(self._tokens["border"])
+        winframe.apply_dwm(int(self.winId()), brand_is_dark(), (c.red(), c.green(), c.blue()))
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        if self._winframe and not getattr(self, "_dwm_done", False):
+            self._dwm_done = True
+            from . import winframe
+            winframe.refresh_frame(int(self.winId()))      # first WM_NCCALCSIZE with our hook
+            self._win_dwm()
+            # the window was created for client + frame; with the frame gone, ask for the size again
+            QTimer.singleShot(0, lambda: None if self.isMaximized() else self.resize(self._want_size))
 
     def _app_settings(self) -> None:
         from .settings import SettingsDialog

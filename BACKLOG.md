@@ -32,6 +32,9 @@ brackets). Move an item to NOTES when it lands.
 - **Player resize on the laptop by hand** [10an] - the picture-lag fix was tested with scripted
   XResizeWindow bursts on our own window (XTest is dead there); have the owner drag the corner once
   with an animating game (portrait and landscape) to confirm.
+- **Player: vertical snap breaks the aspect** [10ap.10] - dragging the top or bottom edge into the screen edge makes Windows 11
+  stretch the window to the work-area height at the old width (no WM_SIZING), so the picture gets bars until the next resize.
+  Re-fit the width on that WM_SIZE, or leave it as the user's choice.
 - **Linux (laptop) re-test list for 10ak** - player window y over 3 restarts [10ak.5]; zero-gap
   doubled keys over X11 injection [10ak.6]; Stop app and the hostile-folder export on Android 11
   [10ak.2, 10ak.3]. (The VNC display after Rotate [10ak.4] is fixed and verified on the laptop,

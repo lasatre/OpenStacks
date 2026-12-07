@@ -327,6 +327,7 @@ class NativeDisplay(QWidget):
         self._aspect = aspect
         self._rotation = 0
         self._lost = False             # our embedded window died while QEMU kept running
+        self._bg: Optional[QColor] = None   # letterbox colour (the theme's display colour)
         self._pid_since = 0.0
         self._pid = 0
         self._hwnd = 0                 # HWND (Windows) / XID (X11)
@@ -350,6 +351,12 @@ class NativeDisplay(QWidget):
             return ("Waiting for the screen...\nIf this instance was running when the player "
                     "closed unexpectedly, stop and start it.\n\n" + describe_display(self._pid))
         return "native: waiting for renderer" if self._pid else "native: QEMU not running"
+
+    def set_bg(self, color: QColor) -> None:
+        """The colour around the picture while no frame / in the bars (the renderer's own
+        window gets the same colour from QEMU: Engine.set_bg)."""
+        self._bg = QColor(color)
+        self.update()
 
     def set_aspect(self, w: int, h: int) -> None:
         self._aspect = (max(1, w), max(1, h))
@@ -449,7 +456,7 @@ class NativeDisplay(QWidget):
     def paintEvent(self, ev) -> None:
         p = QPainter(self)
         # letterbox strips (window not at the guest's aspect) blend with the window
-        p.fillRect(self.rect(), self.palette().window())
+        p.fillRect(self.rect(), self._bg if self._bg is not None else self.palette().window())
         if self._container is None:
             p.setPen(QColor("#7d8590"))
             p.drawText(self.rect(), Qt.AlignCenter, self.state())

@@ -56,6 +56,15 @@ class SettingsDialog(QDialog):
         self.cb_theme.setCurrentIndex(max(0, self.cb_theme.findData(g.theme)))
         self.cb_theme.currentIndexChanged.connect(self._preview_theme)
         form.addRow("Theme", self.cb_theme)
+        self.cb_layout = QComboBox(box)
+        self.cb_layout.addItem("Simple: one window per instance", "simple")
+        self.cb_layout.addItem("Complex: tabs in one window", "complex")
+        self.cb_layout.setCurrentIndex(max(0, self.cb_layout.findData(g.player_layout)))
+        self.cb_layout.setToolTip("Simple: each instance opens in its own phone-like window. "
+                                  "Complex: one player window with a tab per instance and the "
+                                  "log views. Also in the player's menu. Applies to windows "
+                                  "opened from now on.")
+        form.addRow("Player layout", self.cb_layout)
         outer.addWidget(box)
 
         # -- game controls
@@ -143,6 +152,7 @@ class SettingsDialog(QDialog):
     def accept(self) -> None:
         g = self.store.global_settings
         g.theme = self.cb_theme.currentData()
+        g.player_layout = self.cb_layout.currentData() or "simple"
         g.controls_download = self.ck_download.isChecked()
         g.online_refresh = self.ck_refresh.isChecked()
         g.update_check = self.ck_update.isChecked()

@@ -40,11 +40,12 @@ from typing import Optional
 from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence
 from PySide6.QtWidgets import (QFileDialog, QInputDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
-                               QMessageBox, QSlider,
+                               QMenu, QMessageBox, QSlider,
                                QPushButton, QScrollArea, QTabWidget, QToolButton,
                                QToolBar, QVBoxLayout, QWidget)
 
 from .adb import Adb, AdbError, BootState
+from .chrome import ChromeMixin, PlayerTitleBar
 from .config import Instance, REPO_ROOT, Store
 from .console import ConsolePane
 from .notify import NotificationWatch, describe, notifier
@@ -441,6 +442,16 @@ class PlayerPane(QWidget):
             self.notes.received.connect(self._on_notification)
 
     # -- wiring ------------------------------------------------------------------
+    def apply_display_bg(self) -> None:
+        """The theme's display colour behind / around the Android picture: the Qt widget and,
+        for the native display, QEMU's own screen window (controls-channel line "bg")."""
+        from . import theme
+        hexcol = theme.tokens()["display_bg"]
+        from PySide6.QtGui import QColor
+        self.display.set_bg(QColor(hexcol))
+        if self.controls is not None:
+            self.controls.engine.set_bg(hexcol)
+
     def start(self) -> None:
         """(Re)start VNC streaming + adb poll for this instance."""
         if self.native:
@@ -1360,11 +1371,60 @@ class _CallThread(QThread):
             self.failed.emit(str(e))
 
 
-class PlayerWindow(QMainWindow):
-    """Window shell: closable instance tabs + shared sidebar + status bar."""
+RAIL_W, BTN, ICON = 40, 34, 20          # side panel: width, button size, icon size (px)
+BTN_MIN, ICON_MIN, GAP = 24, 16, 3      # the tools shrink to this when the window is short
 
-    def __init__(self, store: Store, parent=None):
+
+class RailScroll(QScrollArea):
+    """The tool group of the side panel: no scroll bars; it tells the window when its height
+    changes (the buttons shrink to fit) and shows small arrows when it still overflows."""
+
+    def __init__(self, parent, on_resize):
         super().__init__(parent)
+        self._on_resize = on_resize
+        from .icons import icon
+        self.up = QLabel(self)
+        self.down = QLabel(self)
+        for lb, nm in ((self.up, "chevron_up"), (self.down, "chevron_down")):
+            lb.setPixmap(icon(nm, px=12).pixmap(12, 12))
+            lb.setFixedSize(self.width() or 30, 12)
+            lb.setAlignment(Qt.AlignCenter)
+            lb.setAttribute(Qt.WA_TransparentForMouseEvents)
+            lb.hide()
+        self.verticalScrollBar().valueChanged.connect(lambda _v: self.arrows())
+        self.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self.arrows())
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self.up.setGeometry(0, 0, self.width(), 12)
+        self.down.setGeometry(0, self.height() - 12, self.width(), 12)
+        self._on_resize()
+        self.arrows()
+
+    def arrows(self) -> None:
+        sb = self.verticalScrollBar()
+        self.up.setVisible(sb.value() > 0)
+        self.down.setVisible(sb.value() < sb.maximum())
+        self.up.raise_()
+        self.down.raise_()
+
+
+class PlayerWindow(ChromeMixin, QMainWindow):
+    """Window shell: instance tabs + shared side panel + status bar, with the themed title bar.
+
+    Two layouts of the same window (Settings > Player layout, or the menu): "complex" = the tab
+    bar, one tab per instance (and the Screen / Console / Diagnostics / Activity views of each);
+    "simple" = one instance per window like a phone: no tab bars, the Android screen fills the
+    window, the logs come from the menu. Side panel, actions and shortcuts are the same."""
+
+    settingsRequested = Signal(str)       # the side panel's gear: open this instance's settings
+    layoutChanged = Signal(str)           # simple | complex (the menu switched it)
+
+    def __init__(self, store: Store, parent=None, layout: str = ""):
+        super().__init__(parent)
+        self.setObjectName("playerWin")
+        mode = layout or getattr(store.global_settings, "player_layout", "simple")
+        self.layout_mode = mode if mode in ("simple", "complex") else "simple"
         self.store = store
         self._acting_pane = None            # set while a shortcut from a screen runs (10ao.8.3)
         from . import hotfix
@@ -1379,6 +1439,19 @@ class PlayerWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._on_current_tab)
         self._bg_threads: list[_CallThread] = []
         self._build_sidebar()
+        bar = PlayerTitleBar(self)
+        self.setMenuWidget(bar)
+        self.chrome_setup(bar)
+        bar.backClicked.connect(self._title_back)
+        bar.menuClicked.connect(self._show_menu)
+        bar.collapseClicked.connect(self.toggle_side_panel)
+        from PySide6.QtGui import QShortcut
+        QShortcut(QKeySequence("Esc"), self, activated=self._leave_fullscreen)
+        self._was_max = False
+        self._rail_user_hidden = False
+        self.statusBar().setSizeGripEnabled(False)
+        from . import theme
+        theme.register_window(self)
         self.setAcceptDrops(True)       # files dropped anywhere on the player -> the VM
         # Android helpers without rail buttons (the rail's height is already at its limit,
         # NOTES 10ag.3): right-click a tab, or the shortcuts (NOTES 10ah.3)
@@ -1402,6 +1475,8 @@ class PlayerWindow(QMainWindow):
         self._geo_pane = None
         notifier().clicked.connect(self._bring_to_front)     # an Android notification
         self.statusBar().showMessage("OpenStacks player ready - launch an instance from the manager.")
+        self.apply_theme()
+        self._apply_layout_mode()
 
     def _bring_to_front(self) -> None:
         if self.isMinimized():
@@ -1442,8 +1517,8 @@ class PlayerWindow(QMainWindow):
             pane.open_url_in_guest(url)           # the user dropped it themselves: no prompt
 
     # -- sidebar ---------------------------------------------------------------------
-    # tools (top of the rail) and Android navigation (anchored to the bottom),
-    # laid out like BlueStacks' right-hand bar: icon only, tooltip names them
+    # One registry for both layouts: tools (top of the panel), then volume / microphone /
+    # camera, then settings, and Android navigation anchored to the bottom
     _TOOLS = (
         # (method, icon, tooltip, shortcut)
         ("rotate", "rotate", "Rotate screen", "Ctrl+Shift+R"),
@@ -1465,33 +1540,70 @@ class PlayerWindow(QMainWindow):
         ("nav_recents", "recents", "Recent apps", ""),
     )
 
-    def _build_sidebar(self) -> None:
+    def _ricon(self, name: str):
+        """A side panel icon at the panel's current icon size (one size for every state)."""
         from .icons import icon
+        return icon(name, px=getattr(self, "_icon_px", ICON))
+
+    def _rescale_rail(self) -> None:
+        """Fit the tool buttons to the height they have: shrink (down to BTN_MIN) before the
+        group has to scroll. Android Back / Home / Recents and settings stay full size."""
+        if not hasattr(self, "_rail_scroll"):
+            return
+        tools = [b for k, b in self._rail_buttons.items()
+                 if b.parent() is not self.sidebar and not b.isHidden()]
+        n = len(tools)
+        if not n:
+            return
+        h = self._rail_scroll.viewport().height()
+        size = (h - (n - 1) * GAP) // n if h > 0 else BTN
+        size = max(BTN_MIN, min(BTN, size))
+        px = max(ICON_MIN, min(ICON, size - 14))
+        redraw = px != self._icon_px
+        self._icon_px = px
+        for b in tools:
+            b.setFixedSize(size, size)
+            b.setIconSize(QSize(px, px))
+        if redraw:
+            self._refresh_icons()
+        self._rail_scroll.arrows()
+
+    def _refresh_icons(self) -> None:
+        """Every panel icon at one size: the tools at the current (shrunk) size, the pinned
+        buttons (settings, Back / Home / Recents) at the full size."""
+        from .icons import icon
+        for b in self._rail_buttons.values():
+            act = b.defaultAction()
+            name = act.property("ostIcon") if act is not None else None
+            if name:
+                pinned = b.parent() is self.sidebar
+                act.setIcon(icon(name, px=ICON if pinned else self._icon_px))
+
+    def _build_sidebar(self) -> None:
+        self._icon_px = ICON
 
         rail = QWidget(self)
         rail.setObjectName("sideRail")
-        rail.setFixedWidth(46)
-        # native look: the window background + the style's flat tool buttons
+        rail.setFixedWidth(RAIL_W)
         outer = QVBoxLayout(rail)
-        outer.setContentsMargins(4, 8, 4, 8)
-        outer.setSpacing(4)
-        # The tools sit in a scroll area: the 13 of them stacked (38 px each) used to be the
-        # window's minimum height (~960 px at 1.45x on a laptop), so a window narrower than
-        # ~1560 px could not keep the guest's aspect. Now the window can be as short as the
-        # Android buttons plus a few tools; the tools scroll with the wheel (NOTES 10ak.5).
+        outer.setContentsMargins(3, 6, 3, 6)
+        outer.setSpacing(GAP)
+        # The tools sit in a scroll area: stacked they used to be the window's minimum height,
+        # so a short window could not keep the guest's aspect. Now the window can be as short
+        # as the Android buttons plus a few tools; the tools scroll with the wheel (10ak.5).
         tools = QWidget(rail)
         col = QVBoxLayout(tools)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(4)
-        scroll = QScrollArea(rail)
+        col.setSpacing(GAP)
+        scroll = RailScroll(rail, self._rescale_rail)
         scroll.setObjectName("sideRailScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMinimumHeight(3 * 38 + 2 * 4)
+        scroll.setMinimumHeight(2 * BTN_MIN + GAP)
         scroll.setWidget(tools)
-        scroll.viewport().setAutoFillBackground(False)      # native look: the window's own background
+        scroll.viewport().setAutoFillBackground(False)
         tools.setAutoFillBackground(False)
         outer.addWidget(scroll, 1)
         self._rail_scroll = scroll
@@ -1499,7 +1611,7 @@ class PlayerWindow(QMainWindow):
 
         def button(method: str, icon_name: str, tip: str, key: str,
                    slot=None, into=None) -> QToolButton:
-            act = QAction(icon(icon_name), tip, self)
+            act = QAction(self._ricon(icon_name), tip, self)
             act.setProperty("ostIcon", icon_name)   # redrawn on a theme change
             if key:
                 act.setShortcut(QKeySequence(key))
@@ -1509,14 +1621,24 @@ class PlayerWindow(QMainWindow):
             self.addAction(act)                 # shortcuts work even without focus
             b = QToolButton(rail if into is not None else tools)
             b.setDefaultAction(act)
-            b.setIconSize(QSize(22, 22))
-            b.setFixedSize(38, 38)
+            b.setIconSize(QSize(ICON, ICON))
+            b.setFixedSize(BTN, BTN)
             b.setToolButtonStyle(Qt.ToolButtonIconOnly)
             b.setAutoRaise(True)
+            b.setFocusPolicy(Qt.NoFocus)        # clicks never take the keyboard from the screen
             (into if into is not None else col).addWidget(b, 0, Qt.AlignHCenter)
             self._rail_buttons[method] = b
             return b
 
+        # Alt+Enter works from the Android screen too (QEMU only knows combinations with a
+        # modifier, see Engine.hot_code); F11 and Esc act when the window itself has focus
+        button("fullscreen", "fullscreen", "Full screen (F11 or Alt+Enter; Esc leaves)",
+               "Alt+Enter", lambda _=False: self.toggle_fullscreen())
+        for extra in ("F11", "Alt+Return"):          # Qt's "Enter" is the keypad key only
+            ex = QAction("Full screen", self)
+            ex.setShortcut(QKeySequence(extra))
+            ex.triggered.connect(lambda _=False: self.toggle_fullscreen())
+            self.addAction(ex)
         for method, ic, tip, key in self._TOOLS:
             button(method, ic, tip, key)
         self._vol_btn = button("volume", "volume", "Volume / mute", "",
@@ -1530,6 +1652,12 @@ class PlayerWindow(QMainWindow):
                    lambda _=False: self._toggle_input_mode())
         self.act_input_mode = b.defaultAction()
         col.addStretch(1)
+        sep = QFrame(rail)
+        sep.setObjectName("railSep")
+        sep.setFixedHeight(1)
+        outer.addWidget(sep)
+        button("settings", "gear", "Instance settings", "", lambda _=False: self._instance_settings(),
+               into=outer)
         for method, ic, tip, key in self._NAV:      # Android navigation: always visible
             button(method, ic, tip, key, into=outer)
 
@@ -1544,6 +1672,157 @@ class PlayerWindow(QMainWindow):
         self.sidebar = rail
         self._side_row = row
 
+    # -- chrome: theme, layout mode, title bar, menu, full screen -----------------------------
+    def apply_theme(self) -> None:
+        """Palette for everything the stylesheet does not name (consoles, menus), the icons in
+        the theme's colours, and the border colour of the window."""
+        from . import theme
+        from .icons import icon
+        self.setPalette(theme.palette(theme.tokens()))
+        self._refresh_icons()
+        if hasattr(self, "_vol_btn"):
+            pane = self.current_pane()
+            if pane is not None:
+                self._vol_btn.defaultAction().setIcon(
+                    self._ricon("volume_muted" if pane.inst.muted else "volume"))
+                self._show_mic()
+                self._show_cam()
+        self.chrome_recolor()
+        for pane in self._panes():
+            pane.apply_display_bg()
+        self.update()
+
+    def _apply_layout_mode(self) -> None:
+        simple = self.layout_mode == "simple"
+        self.tabs.setTabsClosable(not simple)
+        self.tabs.tabBar().setVisible(not simple or self.tabs.count() > 1)
+        for pane in self._panes():
+            pane.tabs.tabBar().setVisible(not simple)
+        self._update_titles()
+
+    def set_layout_mode(self, mode: str) -> None:
+        """Menu: switch this window between the two layouts and remember it as the setting."""
+        if mode not in ("simple", "complex") or mode == self.layout_mode:
+            return
+        self.layout_mode = mode
+        self.store.global_settings.player_layout = mode
+        try:
+            self.store.save()
+        except OSError:
+            pass
+        self._apply_layout_mode()
+        self.layoutChanged.emit(mode)
+        pane = self.current_pane()
+        if pane is not None:
+            QTimer.singleShot(0, lambda: self.fit_to_screen(pane))
+
+    def _update_titles(self) -> None:
+        from .manager_ui import android_label
+        pane = self.current_pane()
+        if self.layout_mode == "simple" and pane is not None:
+            self.chrome_bar.set_titles(pane.inst.name,
+                                       android_label(getattr(pane.inst, "image", "")))
+            self.setWindowTitle(f"{pane.inst.name} - OpenStacks")
+        else:
+            self.chrome_bar.set_titles("OpenStacks Player", "")
+            self.setWindowTitle("OpenStacks Player")
+
+    def _title_back(self) -> None:
+        """Back button of the title bar: from a log view to the screen, else Android back."""
+        pane = self.current_pane()
+        if pane is not None and pane.tabs.currentIndex() != 0:
+            pane.tabs.setCurrentIndex(0)
+            return
+        self._with_pane("nav_back")
+
+    def _instance_settings(self) -> None:
+        pane = self.current_pane()
+        if pane is None:
+            self.statusBar().showMessage("No instance tab focused.", 3000)
+            return
+        self.settingsRequested.emit(pane.inst.name)
+
+    def _show_menu(self) -> None:
+        """The menu button: everything that has no button of its own."""
+        m = QMenu(self)
+        m.setObjectName("mgrMenu")
+        pane = self.current_pane()
+        simple = self.layout_mode == "simple"
+        for text, method in (("Open web address in Android...\tCtrl+L", "open_url_in_guest"),
+                             ("Launch app by package name...\tCtrl+Shift+L", "launch_app"),
+                             ("Force-stop app by package name...", "stop_app")):
+            m.addAction(text, lambda meth=method: self._with_pane(meth)).setEnabled(pane is not None)
+        m.addSeparator()
+        if pane is not None:
+            views = m.addMenu("Logs and views")
+            for i, text in enumerate(("Screen", "Console (boot log)", "Diagnostics (QEMU log)",
+                                      "Activity log")):
+                views.addAction(text, lambda i=i, p=pane: p.tabs.setCurrentIndex(i))
+            if not pane.native:
+                m.addAction(f"Input: {'ADB' if pane.input_bridge is pane.vnc_input else 'VNC'} instead",
+                            self._toggle_input_mode)
+        m.addAction("Full screen\tF11", self.toggle_fullscreen)
+        m.addAction("Hide side panel" if self.sidebar.isVisible() else "Show side panel",
+                    self.toggle_side_panel)
+        m.addSeparator()
+        lay = m.addMenu("Player layout")
+        for mode, text in (("simple", "Simple: one window per instance"),
+                           ("complex", "Complex: tabs in one window")):
+            a = lay.addAction(text, lambda md=mode: self.set_layout_mode(md))
+            a.setCheckable(True)
+            a.setChecked(self.layout_mode == mode)
+        m.addAction("Instance settings...", self._instance_settings).setEnabled(pane is not None)
+        m.addAction("OpenStacks settings...", self._app_settings)
+        m.aboutToHide.connect(m.deleteLater)
+        b = self.chrome_bar.btns["menu"]
+        m.popup(b.mapToGlobal(b.rect().bottomLeft()))
+
+    def _app_settings(self) -> None:
+        from .settings import SettingsDialog
+        SettingsDialog(self.store, self).exec()
+        self.layout_mode = getattr(self.store.global_settings, "player_layout", self.layout_mode)
+        self._apply_layout_mode()
+
+    def toggle_side_panel(self) -> None:
+        pane = self.current_pane()
+        show = not self.sidebar.isVisible()
+        self.sidebar.setVisible(show)
+        self._rail_user_hidden = not show
+        self.chrome_bar.set_collapsed(not show)
+        if pane is not None:                  # keep the Android screen at the guest's aspect
+            QTimer.singleShot(0, lambda: self.fit_to_screen(pane))
+
+    def toggle_fullscreen(self) -> None:
+        """No title bar, side panel or status bar; Esc / F11 / the menu come back."""
+        if self.isFullScreen():
+            self._leave_fullscreen()
+            return
+        self._was_max = self.isMaximized()
+        self._fs_rail = self.sidebar.isVisible()
+        self.sidebar.hide()
+        self.statusBar().hide()
+        self.showFullScreen()
+
+    def _leave_fullscreen(self) -> None:
+        if not self.isFullScreen():
+            return
+        self.sidebar.setVisible(self._fs_rail)
+        self.statusBar().show()
+        self.showMaximized() if self._was_max else self.showNormal()
+
+    def setVisible(self, visible: bool) -> None:
+        if visible and hasattr(self, "chrome_bar"):
+            self.chrome_before_show()
+        super().setVisible(visible)
+
+    def paintEvent(self, ev) -> None:
+        super().paintEvent(ev)
+        self.chrome_paint()
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        self.chrome_shown()
+
     def attach_side_panel(self, panel: QWidget) -> None:
         """Dock a panel (the controls editor) at the window's right edge, BlueStacks-style."""
         self._side_row.addWidget(panel)
@@ -1554,16 +1833,14 @@ class PlayerWindow(QMainWindow):
         """Light/dark switch (system or Settings > Theme): redraw the rail icons, which are
         painted in the palette's text colour."""
         from PySide6.QtCore import QEvent
+        if ev.type() == QEvent.WindowStateChange and hasattr(self, "chrome_bar"):
+            self.chrome_apply()
         if ev.type() == QEvent.PaletteChange and hasattr(self, "_rail_buttons"):
-            from .icons import icon
-            for act in self.actions():
-                name = act.property("ostIcon")
-                if name:
-                    act.setIcon(icon(name))
+            self._refresh_icons()
             pane = self.current_pane()
             if pane is not None:
                 self._vol_btn.defaultAction().setIcon(
-                    icon("volume_muted" if pane.inst.muted else "volume"))
+                    self._ricon("volume_muted" if pane.inst.muted else "volume"))
         super().changeEvent(ev)
 
     # -- pane helpers -----------------------------------------------------------------
@@ -1642,10 +1919,10 @@ class PlayerWindow(QMainWindow):
         mute.setIconSize(QSize(20, 20))
 
         def show_mute():
-            mute.setIcon(icon("volume_muted" if inst.muted else "volume"))
+            mute.setIcon(icon("volume_muted" if inst.muted else "volume", px=20))
             mute.setToolTip("Unmute" if inst.muted else "Mute")
             self._vol_btn.defaultAction().setIcon(
-                icon("volume_muted" if inst.muted else "volume"))
+                self._ricon("volume_muted" if inst.muted else "volume"))
 
         def save():
             self.store.update(inst)
@@ -1716,7 +1993,7 @@ class PlayerWindow(QMainWindow):
         name = "cam_live" if live else "cam" if on else "cam_off"
         act = self._cam_btn.defaultAction()
         act.setProperty("ostIcon", name)
-        act.setIcon(icon(name))
+        act.setIcon(self._ricon(name))
         dev = pane.inst.camera_device or "system default"
         act.setToolTip(f"Camera: in use by an app ({dev}; click to turn off)" if live else
                        f"Camera: on, idle ({dev}; click to turn off)" if on else
@@ -1742,7 +2019,7 @@ class PlayerWindow(QMainWindow):
         name = "mic_live" if live else "mic" if on else "mic_off"
         act = self._mic_btn.defaultAction()
         act.setProperty("ostIcon", name)
-        act.setIcon(icon(name))
+        act.setIcon(self._ricon(name))
         act.setToolTip("Microphone: in use by an app (click to turn off)" if live else
                        "Microphone: on, idle (click to turn off)" if on else
                        "Microphone: off (click to let apps use the host microphone)")
@@ -1766,6 +2043,7 @@ class PlayerWindow(QMainWindow):
             self._save_geometry(self._geo_pane)
         self._with_pane("refresh_adb")
         pane = self.current_pane()
+        self._update_titles()
         if pane is not None and pane._status:
             self.statusBar().showMessage(pane._status)       # this tab's text, at once
         self._show_mic()
@@ -1778,8 +2056,9 @@ class PlayerWindow(QMainWindow):
         if pane is not None:
             from .icons import icon
             self._rail_buttons["input_mode"].setVisible(not pane.native)
+            self._rescale_rail()
             self._vol_btn.defaultAction().setIcon(
-                icon("volume_muted" if pane.inst.muted else "volume"))
+                self._ricon("volume_muted" if pane.inst.muted else "volume"))
             QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=False)
                               or self.fit_to_screen(pane))
 
@@ -1812,6 +2091,10 @@ class PlayerWindow(QMainWindow):
         self.tabs.removeTab(idx)
 
     def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and getattr(self, "_chrome_win", False):
+            res = self.chrome_native(int(message))        # frame hidden, caption / borders
+            if res is not None:
+                return res
         msg = _win_msg(message)
         paths = _dropped_paths(msg) if msg is not None and msg.message == _WM_COPYDATA else None
         if paths:                     # dropped on a native screen: its pane, else the current
@@ -1842,8 +2125,8 @@ class PlayerWindow(QMainWindow):
                 or self.isFullScreen() or self.isMinimized():
             return None
         area = pane.tabs.currentWidget()
-        if area is None or area.width() < 10 or area.height() < 10:
-            return None
+        if area is None or area.width() < 10 or area.height() < 10 or area is not pane.display:
+            return None           # a log view is showing: the window does not follow the aspect
         return area
 
     def _aspect_chrome(self):
@@ -1956,9 +2239,11 @@ class PlayerWindow(QMainWindow):
             if QGuiApplication.primaryScreen() in screens else 0
         if not move:                      # a tab switch: size only, from where it is now
             entry = dict(entry, x=fg.x(), y=fg.y())
-        x, y, sw, sh = winstate.place(entry, gw, gh,
-                                      (cw + fg.width() - g.width(), ch + fg.height() - g.height()),
-                                      avail, prim)
+        # the frame: with the frame hidden (Windows custom chrome) Qt's frameGeometry is not
+        # the window's real outline, so it adds nothing
+        fdw, fdh = ((0, 0) if getattr(self, "_chrome_win", False) and self._chrome_on
+                    else (fg.width() - g.width(), fg.height() - g.height()))
+        x, y, sw, sh = winstate.place(entry, gw, gh, (cw + fdw, ch + fdh), avail, prim)
         self._resize_area(area, sw, sh)
         self._snap_size = (sw, sh)
         if move or (x, y) != (fg.x(), fg.y()):
@@ -2068,10 +2353,13 @@ class PlayerWindow(QMainWindow):
             eng.hotkey.connect(lambda seq, p=pane: self._on_hotkey(p, seq))
         pane.camChanged.connect(lambda p=pane: self._on_mic_changed(p))
         pane.gamepadChanged.connect(lambda p=pane: self._show_gamepad() if p is self.current_pane() else None)
+        pane.tabs.tabBar().setVisible(self.layout_mode != "simple")
         i = self.tabs.addTab(pane, QIcon(), inst.name)
         self.tabs.setTabToolTip(i, f"{inst.name}: adb {inst.adb_port}, "
                                    f"vnc {inst.vnc_port}, {inst.resolution}@{inst.dpi}dpi")
         self.tabs.setCurrentIndex(i)
+        self._apply_layout_mode()
+        pane.apply_display_bg()
         pane.start()
         pane.refresh_adb()
         # after the layout settles: the instance's saved size (and position, for the window's

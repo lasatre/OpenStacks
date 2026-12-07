@@ -31,7 +31,7 @@ static void gx_repaint(void);
     f(XInitThreads) f(XOpenDisplay) f(XCreateWindow) f(XSelectInput) f(XStoreName) \
     f(XSetClassHint) f(XChangeProperty) f(XInternAtom) f(XMapWindow) f(XPending) \
     f(XNextEvent) f(XFlush) f(XSetErrorHandler) f(XSetInputFocus) f(XResizeWindow) \
-    f(XGetErrorText) f(XSetWMProtocols) f(XUnmapWindow) f(XQueryTree) f(XFree)     f(XGrabPointer) f(XUngrabPointer) f(XWarpPointer) f(XCreateBitmapFromData)     f(XCreatePixmapCursor) f(XFreePixmap) f(XEventsQueued) f(XPeekEvent)
+    f(XGetErrorText) f(XSetWMProtocols) f(XUnmapWindow) f(XQueryTree) f(XFree)     f(XGrabPointer) f(XUngrabPointer) f(XWarpPointer) f(XCreateBitmapFromData)     f(XCreatePixmapCursor) f(XFreePixmap) f(XEventsQueued) f(XPeekEvent) f(XSetWindowBackground) f(XClearWindow)
 
 /* optional: held keys repeat as presses only (no synthetic KeyRelease); see KeyRelease */
 typedef Bool (*grx_XkbSetDetectableAutoRepeat_t)(Display *, Bool, Bool *);
@@ -50,6 +50,7 @@ static Display *g_xdpy;
 static int g_xpipe[2] = { -1, -1 };  /* wakes the UI thread for requests */
 static int g_xw, g_xh;               /* our window's size */
 static int g_xReqLayout, g_xReqOrient = -1;
+static int g_xReqBg;                       /* the letterbox colour changed */
 static int g_xReqLock = -1;          /* game controls pointer lock request (0/1) */
 static bool g_xLockOn;
 static Cursor g_xBlank;
@@ -100,7 +101,7 @@ static Window grx_make_window(void)
 {
     int scr = DefaultScreen(g_xdpy);
     XSetWindowAttributes wa = {
-        .background_pixel = BlackPixel(g_xdpy, scr),       /* the letterbox bars */
+        .background_pixel = qatomic_read(&g_bg_rgb),       /* the letterbox bars (24-bit TrueColor) */
         .event_mask = StructureNotifyMask | SubstructureNotifyMask | ExposureMask |
                       ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
                       KeyPressMask | KeyReleaseMask | FocusChangeMask,
@@ -408,6 +409,11 @@ static void *grx_thread(void *arg)
             grx_layout();                    /* the content aspect flipped */
         }
         if (qatomic_xchg(&g_xReqLayout, 0)) grx_layout();
+        if (qatomic_xchg(&g_xReqBg, 0) && g.hwnd) {
+            x11.XSetWindowBackground(g_xdpy, (Window)g.hwnd, qatomic_read(&g_bg_rgb));
+            x11.XClearWindow(g_xdpy, (Window)g.hwnd);
+            if (gr_gfx()) gx_repaint();
+        }
         o = qatomic_xchg(&g_xReqLock, -1);
         if (o >= 0) grx_lock_apply(o != 0);
         x11.XFlush(g_xdpy);
@@ -429,6 +435,7 @@ static bool grd_start(void)
 {
     char b[4] = {0};
     g.hwnd = 0;
+    gr_bg_init();
     g_xShow = gr_getenv("GR_SHOW", b, sizeof(b)) > 0 && b[0] == '1';
     if (!grx_load() || !x11.XInitThreads() || !(g_xdpy = x11.XOpenDisplay(NULL))) {
         g_readback = true;               /* the only way to see the screen */
@@ -472,5 +479,11 @@ static void grd_kick_layout(void)
 static void grd_orientation(int o)
 {
     qatomic_set(&g_xReqOrient, o);
+    grx_wake();
+}
+
+static void grd_bg(void)
+{
+    qatomic_set(&g_xReqBg, 1);
     grx_wake();
 }

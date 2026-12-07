@@ -3688,3 +3688,262 @@ no `xsave` line in that instance's QEMU log over the boot, both games and a norm
 - **L-c** a reset-level register write (`level >= WHPX_LEVEL_RESET_STATE`) clears `bst_xsave_unread` (hunk `bst-patch: xsave reset`),
   verified on a fresh tree with the ucrt64 Python (all four whpx hunks, idempotent; `fresh_tree_apply_review2.txt`) and built.
   **L-g** the Kconfig/meson appends and the top `meson.build` write keep LF (`newline="\n"`); the fresh tree's files are plain LF.
+
+## 10ap. Instance manager layout refresh (`ui-manager`)
+
+The manager's `QListWidget` + button row became a multi-instance-manager layout: toolbar (Select all, Sort by, Search), a scrolling list of
+`InstanceRow` widgets (checkbox, thumbnail, name, Android label, Start/Stop, settings, clone, delete, expand chevron), and a bottom bar
+(+ Instance, batch Start/Stop/Delete of the ticked rows, version, app Settings, About). View only: every action still calls the same
+`_launch/_stop/_clone/_delete/_edit_settings/_set_default/_open_player/_new` code; those now take an optional instance name so rows and
+batch actions need no "current item". `manager_ui.py` holds the colour tokens (dark and light), the single stylesheet (set on the central
+widget only, so dialogs keep the app look) and the row. New line icons (`gear clone trash chevron_* search info plus monitor`) in `icons.py`.
+Below 640 px the Android label moves under the name, below 560 px the small thumbnail goes (the details panel keeps the big one).
+
+### 10ap.1 Frameless manager, themed status bar (live feedback)
+- The status bar is styled from the same tokens as the bottom bar (`statusbar_stylesheet`), grip off; the window draws a 1 px outline in
+  `border` (paintEvent) and the title bar, rows, bottom bar and status bar are the only things on screen, so no un-themed strip remains.
+- The manager is frameless with its own `TitleBar` (icon + OpenStacks, help = About, menu = Settings/About, minimize, maximize/restore,
+  close). Move = `QWindow.startSystemMove()`, edge/corner resize = `startSystemResize()` from an application event filter (5 px zone,
+  resize cursors, none while maximized), double-click title = maximize. Window title is still set (taskbar, Alt+Tab); Qt keeps
+  WS_SYSMENU/WS_MINIMIZEBOX on the frameless window (checked with GetWindowLong), so taskbar minimize and Alt+F4 work.
+  Not done: WS_THICKFRAME / DWM shadow and rounded corners (needs WM_NCCALCSIZE handling; nice-to-have).
+- Escape hatches: `OST_NATIVE_FRAME=1`, and `_go_native()` when `startSystemMove()` returns False.
+- A row's Android label comes from `Instance.image` (`config.py`, default `Pie64` when the conf has no `image=` key). Rvc64_2 in
+  `frontend/instances.conf` has no `image=` line, so it is a Pie64 instance as far as the app is concerned (it boots the Pie64 assets).
+
+### 10ap.2 Windows title bar done the native way; combo arrow
+- `FramelessWindowHint` drops WS_CAPTION/WS_THICKFRAME, which killed edge resize, Aero Snap and the min/max animations. On Windows the
+  manager now keeps the normal styles and hides the frame in `nativeEvent` (`winframe.py`): `WM_NCCALCSIZE` (wParam TRUE) returns 0 so the
+  client area is the whole window, and when maximized the rect is set to the monitor's work area (-1 px at the bottom for an auto-hide
+  taskbar); `WM_NCHITTEST` gives resize borders (SM_CXSIZEFRAME + SM_CXPADDEDBORDER at the window's DPI), HTCAPTION for the title bar
+  outside its buttons (drag, Snap, double-click maximize, system menu) and HTCLIENT elsewhere. DWM supplies shadow, border (theme
+  colour, attribute 34), Windows 11 round corners (33) and dark title colours (20) via `apply_dwm`. The window is asked for its size again
+  after the first `WM_NCCALCSIZE` (it is created for client + frame, so it came out 16x39 px too large). Linux keeps the frameless +
+  startSystemMove/startSystemResize path; `OST_NATIVE_FRAME=1` still restores the normal frame. No HTMAXBUTTON (snap-layout flyout).
+- Live check, `work/evidence/ui-manager/live_test.py` (real mouse input through `SetCursorPos`/`mouse_event`, dark and light, 19 checks):
+  styles CAPTION|THICKFRAME|MIN|MAX present; corner and left-edge resize; drag to the left screen edge snaps to half the work area and
+  dragging away restores the size; double-click title maximizes and restores; maximized client == work area; 3 max/restore cycles and a
+  minimize/restore leave the size unchanged; clicks on our maximize/minimize buttons work; captures are not black. Animations not asserted.
+- Sort combo: own `::drop-down` (26 px, no border) and `::down-arrow` (our chevron rendered to a PNG in the temp dir, theme colours, hover /
+  open / disabled variants) plus a styled popup list in both themes; the old native arrow is gone.
+
+### 10ap.3 New/Edit instance dialog, one theme for all dialogs
+- `instance_dialog.py` (moved out of `manager.py`, same widget names and `apply_to`): a short default view (Name, Android version for new
+  instances, CPU cores and Memory presets capped at the host's cores/RAM, Resolution as orientation + size presets, DPI 160/240/320, Instance
+  count for new) and an "Advanced settings" scroll area with sections: Performance (vCPUs, RAM, CPU model), Display (resolution, DPI exact),
+  Graphics (GPU renderer; shown disabled with the reason where only gfxstream exists), Peripherals (microphone, camera, gamepad), Desktop
+  integration (clipboard, links from Android, notifications), Files (shared folder, read-only), Network and ports (ADB port), System (reported
+  version, PCI devices, extra -append). "Custom" in a preset combo opens the matching exact field. Port validation and saving are unchanged;
+  an old-vs-new run of the same choices (git master's dialog) gave identical Instances; selftest `instance dialog` covers the round trip.
+  The dialog stays under 680 px high (advanced area scrolls). New instances now also store the options `Store.create()` has no argument for
+  (renderer, notifications, microphone, camera, gamepad, clipboard, links, shared folder): the old New dialog showed them but dropped them.
+  "Instance count" creates name, name_2, ... with the next free ADB port each (the store picks VNC/monitor ports).
+- `theme.py` is the single place for colours (TOKENS), the application stylesheet (manager rules scoped by object name, dialog rules by
+  `QDialog`), the dialog palette, and the `Framer`: an application event filter that gives every top-level `QDialog` (ours, QMessageBox,
+  QInputDialog, the player's and the controls editor's) a themed title bar (title + close), and `ProgressDialog` (replaces QProgressDialog,
+  which lays its children out by hand). Windows: real window styles + `winframe.DialogNativeFilter` (NCCALCSIZE/NCHITTEST, DWM shadow,
+  round corners); elsewhere frameless + `startSystemMove` + a painted outline. `OST_NATIVE_FRAME=1`: normal frame, still themed inside.
+  QFileDialog stays native (the platform's own picker). The player window is not a QDialog and matches no rule (grab with and without the
+  stylesheet is pixel-identical, `work/evidence/ui-manager/player_check.py`).
+- Selftest gotcha: a check that needs a widget `QApplication` must run before the camera checks (they create a GUI-less one; creating widgets
+  on it aborts the process with 0xC0000409), so `check_instance_dialog` runs early.
+
+### 10ap.4 Dialog fixes
+- QDialogButtonBox (QMessageBox) sized its buttons before our padding and the bold default applied, so "Keep running" was clipped in the
+  player's close box. `Framer.fit_buttons` gives every dialog button at least its own `sizeHint` width after polish (and the dialog the room);
+  the selftest `dialog buttons fit their text` and `work/evidence/ui-manager/clip_sweep.py` (every dialog, both themes) cover it. Advanced
+  fields of the instance dialog share one width and label column; the expanded New dialog is centred and then kept inside the screen.
+
+### 10ap.5 Player: themed title bar, two layouts, new icon set
+- **Layouts** (`GlobalSettings.player_layout`, Settings > Appearance > Player layout, and the player's menu > Player layout; default
+  `simple`): *Simple* = one window per instance (the manager opens a second window for a second instance), no tab bars, the Android screen
+  fills the window, logs come from the menu (Logs and views); *Complex* = the previous player (tab per instance, Screen / Console /
+  Diagnostics / Activity), restyled. Both are the same `PlayerWindow` class with `layout_mode`, so the side panel, its actions, the
+  shortcuts, the close dialog and the aspect logic are shared, not copied.
+- **Chrome** (`chrome.py`): `PlayerTitleBar` (logo, name + "Android version . OpenStacks version", back, menu, minimize, maximize, close, collapse
+  side panel) and `ChromeMixin`. Windows: the real window styles stay and `winframe.handle` hides the frame (NCCALCSIZE / NCHITTEST). The
+  Android screen is a native child window, so the window keeps a 5 px margin of its own as the resize border (`chrome_border`; a child
+  would swallow the hit test at the edge). The window is created for client + frame, so the size the caller asked for is remembered in
+  `setVisible` and applied again after the first NCCALCSIZE. Qt then reports a frameGeometry smaller than geometry; `_restore_geometry`
+  counts no frame while the custom chrome is on. Elsewhere: FramelessWindowHint + startSystemMove / startSystemResize (5 px zone, event
+  filter). `OST_NATIVE_FRAME=1` keeps the normal frame. Not run on Linux yet.
+- **Full screen is new** (the player had none): rail button, F11 / Alt+Enter, Esc. Keys typed into the Android screen never reach Qt, and
+  QEMU's hotkey route only knows combinations with a modifier (`Engine.hot_code`), so the registered shortcut is Alt+Enter; F11 and Esc work
+  when the window itself has focus. No title bar, side panel or status bar in full screen.
+- **Side panel**: 50 px, 24 px icons, collapse toggle in the title bar (keeps the aspect), settings button (instance settings, through
+  `PlayerWindow.settingsRequested` to the manager's dialog), Android Back / Home / Recents at the bottom, tools scroll when short.
+- **Icons** (`icons.py`, rewritten): one 24 px grid with a 2 px margin, 1.5 px stroke, round caps and joins, outline metaphors, Normal /
+  hover / disabled looks, the "on" states (microphone, camera) in the accent colour, a red dot for "in use". `python -m openstacks.icons
+  sheet.png` writes a contact sheet (both themes, 1x, 2x and the 18 px size the UI uses).
+- **Live check** (`work/evidence/ui-manager/live_player.py`: a copy of instances.conf, Pie64 and Android13 started, real mouse and keys,
+  57 checks in dark, a subset in light): display renders and takes clicks and keys (getevent in the guest), rotation both ways reshapes the
+  window, collapse, full screen in and out (button, Alt+Enter from the screen, F11, Esc), double-click title / buttons maximize and
+  restore, Aero Snap, drag away, corner resize keeps the guest aspect, minimize / restore, window styles, two instances = two windows,
+  Complex layout (tabs, logs, display, clicks), menu switch between layouts, close dialog, Shut down.
+
+### 10ap.6 Side panel: smaller, always fits
+- Panel 40 px wide, buttons 34 px, glyphs 20 px (was 50 / 42 / 24). `icons.icon(name, color, px)` draws the 24-grid artwork at the shown size with
+  the stroke widened by 24/px, so the line stays 1.5 px at 1x and 2x (no resampled, blurry lines); the panel icons all come from one helper
+  (`PlayerWindow._ricon` / `_refresh_icons`), so every state (mic on / off / live, camera, volume muted) has the same size.
+- The "tiny mic above the gear" was not a size bug: the tool group sat in a scroll area with a fixed minimum height, so on a short window the
+  mic, camera and input buttons were cut off at the viewport edge. Now `RailScroll` tells the window its height and `_rescale_rail` shrinks the
+  tool buttons (down to 24 px / 16 px glyphs) to fit; only below that does the group scroll (wheel; no scroll bar; small up / down arrows
+  show what is out of view). Settings and Android Back / Home / Recents stay pinned at full size.
+- Title bar: Simple shows the Android version only ("Pie 64-bit"), Complex just "OpenStacks Player"; the version stays in About.
+
+### 10ap.7 Display background follows the theme
+- The bars around the Android picture (letterbox / pillarbox, the window before the first frame, while it turns or resizes, full screen) were
+  fixed grey / black in three places: the Qt widgets (`NativeDisplay.paintEvent` used the palette window colour, `VncDisplay` `#101014`) and
+  QEMU's own screen window (`gr_render.c` `WM_ERASEBKGND` painted `BLACK_BRUSH`; the X11 window was created with `BlackPixel`). The gfxstream /
+  BlueStacks child window sits exactly on the picture and has no bars of its own; the renderer (`ost_renderer.cpp`) clears nothing.
+- One colour, `display_bg` in `theme.TOKENS` (dark `#13142b`, light `#dadeef`: a little darker than the window background, next to the side
+  panel). Qt: `NativeDisplay.set_bg` / `VncDisplay.set_bg` through `PlayerPane.apply_display_bg`, called when a pane opens and on every theme
+  change (`PlayerWindow.apply_theme`). QEMU: `GR_BG=rrggbb` in the environment at launch (`qemu_engine.display_bg`, set from the theme by the
+  manager) and, live, the controls-channel line **`bg <rrggbb>`**: exactly six hex digits, anything else ignored (`bst_vmsg.c`, then
+  `gr_render_set_bg`, thread-safe). Windows: the host window is invalidated (`WM_APP + 3`) and `WM_ERASEBKGND` fills with the colour (the
+  BlueStacks-DLL path now fills the bars too); X11: `XSetWindowBackground` + `XClearWindow` on the display thread (compiled with the rest on
+  Windows only; the Linux side is unbuilt here). `Engine.set_bg` sends it again when a new QEMU connects. No colour given (an old front-end) =
+  black, as before.
+- Live check (`work/evidence/ui-manager/live_bg.py`: Pie64, pixel samples of the real window): bar beside the picture and QEMU's own
+  letterbox (the aspect is forced off to expose it) in landscape and portrait, full screen, after a live theme switch, in both player layouts,
+  the bar never black while rotating.
+
+### 10ap.8 Frameless resize zone, compact title text
+- User test on Fedora: the 5 px resize edge of the frameless windows could hardly be grabbed. One helper, `chrome.EdgeResize` (manager and player share
+  it; the duplicated filter code in `ManagerWindow` and `ChromeMixin` is gone): 10 logical px along a side (scales with the screen DPI), 16 px along
+  each side of a corner. An application-wide filter takes the press over any child widget; a 40 ms timer follows the pointer for the cursor (mouse
+  move events only reach widgets that track the mouse). The player's Android screen is a native child that takes its own events, so the player keeps a
+  reserved margin of `CHROME_BORDER` = 8 px (panel colour, 1 px outline off Windows) around it; the Windows hit-test border of the manager is
+  SM_CXSIZEFRAME + SM_CXPADDEDBORDER (8 px at 100 %) and the player's is now the same 8 px. Dialogs are fixed-size and have no resize zone.
+- `OST_FORCE_FRAMELESS=1` runs the non-Windows path on Windows. `work/evidence/ui-manager/edge_test.py` drives it with real mouse input: grabs at 3, 6
+  and 9 px from every edge and corner of the manager and the player, checking the size change and the cursor shape.
+- Title text: the player title's name and subtitle are one compact block (zero spacing and margins, fixed fonts, label height = the font's line
+  height, centred in the bar).
+
+### 10ap.9 Player resize on Windows: no calls into QEMU during the size loop
+- **Superseded by 10ap.10** (the user's re-test: still broken, and the title bar no longer dragged the window). The diagnosis below was
+  half right; the fix (`WA_NativeWindow` on the display) caused the title-bar regression and did not stop the see-through chrome.
+- Report: dragging an edge of the player on Windows lagged, the window stopped repainting (the title bar and rail were not drawn while the frame
+  followed the cursor), the edge ended far from the cursor. The screen recording shows the new frame outline but the old content.
+- Cause: every resize step re-laid the embedded renderer window out (`NativeDisplay._layout` -> `container.setGeometry`), and moving or resizing a window
+  of another process is a synchronous call that waits for that process's display thread, which is busy rendering / presenting. Windows' modal
+  size loop (WM_ENTERSIZEMOVE .. WM_EXITSIZEMOVE) runs on the UI thread, so one slow QEMU frame per mouse step stalled it. (`_poll` also asked the
+  foreign window for its title, i.e. WM_GETTEXT, every 250 ms.) The WM_SIZING aspect handling itself was fine: no programmatic resizing happens in
+  the loop.
+- Fix: `PlayerWindow.nativeEvent` tells every `NativeDisplay` when the loop starts / ends (`hold_layout`); while held it does not touch the
+  renderer window (it keeps its last rect; `NativeDisplay` has an HWND of its own on Windows, so Windows clips it to the widget and it cannot cover the
+  side panel) and skips the title poll; one layout when the loop ends. `OST_NO_HOLD=1` restores the old behaviour for tests.
+- Test (`work/evidence/ui-manager/drag_live.py`): Pie64 running, slow continuous drags (60 steps, 25 ms) with real mouse input on every edge and
+  corner, both layouts, both orientations; every step samples the cursor and GetWindowRect: the dragged edge stays within 14 px of the cursor,
+  the size is monotonic. To reproduce the stall a helper thread suspends QEMU's display thread for 120 ms every 500 ms during the drag
+  (`SuspendThread`), with and without the fix.
+- Result: with the fix, slow continuous drags with real mouse input (Pie64 running, QEMU's display thread suspended for 120 ms every 500 ms during the drag)
+  kept the dragged edge within 6-10 px of the cursor with no oscillation, and the player repainted its title bar, side panel and status bar all the way
+  (`v9/drag-right-edge-fixed.gif`); without the fix and a heavier stall (250 ms of every 500 ms) the player stopped responding altogether. Normal drags:
+  simple and complex layout, landscape and portrait, right edge, bottom edge and corner: edge within 3 px of the cursor. A drag that makes the window
+  taller than the desktop cannot follow (the aspect lock caps the height at the work area); that is by design, not tracked as an error.
+  The manager (Windows native path): 15 of 16 drags clean; the bottom-edge drag up to the work-area limit shows 1-2 px jitter at the limit.
+
+### 10ap.10 Player resize on Windows, done right; title-bar drag back
+- **The size-loop workaround below (screenshot stand-in, QEMU's window hidden during the drag) is superseded by 10ap.11** and removed: the real
+  cause was the window having no non-client area at all. The title-bar part (no `WA_NativeWindow`) stands.
+- **Reports.** (1) Dragging an edge of the player was "very broken": the screen recording (c910d5f, Android11) shows the frame outline at the cursor
+  but the title bar, side panel and status bar see-through (the windows behind show), only the Android picture drawn, and the size jumping between
+  states. (2) After 2c6c96a (10ap.9) resizing was still bad and the title bar no longer moved the window at all.
+- **Title bar (2c6c96a's regression).** 10ap.9 set `WA_NativeWindow` on `NativeDisplay`. Qt then makes every ancestor *and their siblings*
+  native: the title bar became a child HWND of its own (EnumChildWindows: 16 Qt child windows, `WindowFromPoint` over the title = that
+  child, its `WM_NCHITTEST` = HTCLIENT). Windows sends the hit test to the child under the cursor, so the top-level's HTCAPTION never
+  happened: no drag, no double-click maximize, no snap. Without the attribute the only child HWND is QEMU's `gr_renderHostWnd` (Qt's window
+  container parents a foreign window to the top-level, not to the container), and the title hit test is HTCAPTION again. Reverted.
+- **Resize, measured** (`work/evidence/ui-manager/v10/`, Pie64, real mouse input through `SendInput`, a fast bottom-right drag of 300 events
+  ~2-8 ms apart, the window rect and the screen sampled during the drag):
+  | variant | edge behind cursor | chrome on screen |
+  |---|---|---|
+  | c910d5f as shipped | up to 124-202 px, catching up after the mouse stops | see-through most frames (= the user's GIF) |
+  | aspect handling off (`_aspect_chrome` -> None) | 135 px | see-through |
+  | QEMU window not laid out during the drag | 5-6 px | **still see-through** |
+  | same + `SWP_ASYNCWINDOWPOS` instead of Qt's `setGeometry` | 184 px | see-through |
+  | QEMU window released from the player | 9 px | painted every frame |
+  | QEMU window hidden (`ShowWindowAsync`) during the drag | 5 px | painted every frame |
+  | the manager (no foreign child) | 4 px | painted |
+  Two causes, both from QEMU's window being a child window of another process: (a) each layout step resizes it, and its `WM_SIZE`
+  (gr_render.c `gr_layout` -> `gx_show_in` -> gfxstream re-creates its subwindow surface) runs on QEMU's thread while our UI thread waits
+  (the two threads' input queues are attached by the cross-process parent/child link, so `SWP_ASYNCWINDOWPOS` does not help); and (b) while that
+  child is shown, the top-level's own repaints do not reach the screen during the size loop, even with the child left alone (Qt painted
+  every step: 140 resize / 141 paint events of the window in one drag), so the frame grew around a see-through window. The WM_SIZING aspect
+  code was not involved (same result with it off), and nothing resizes the window programmatically inside the loop on Windows.
+- **Fix** (`NativeDisplay.size_loop`, called from `PlayerWindow.nativeEvent` and the pop-out `ScreenWindow`): when Windows' size loop
+  starts from a border (`WM_ENTERSIZEMOVE` with the window's own hit test at the cursor = HTLEFT..HTBOTTOMRIGHT; the first `WM_SIZING`
+  for keyboard sizing) the display takes a screenshot of the picture (GDI `BitBlt` from the screen, ~10-20 ms: the renderer presents through
+  DXGI, so the window's own DC is empty), hides QEMU's window with `ShowWindowAsync` (posted, never waits) and draws the screenshot scaled
+  into its target rect while the edge moves; no layout and no `GetWindowText` poll into QEMU's window meanwhile. `WM_EXITSIZEMOVE`: one
+  layout, `ShowWindowAsync(SW_SHOWNA)`, the screenshot dropped 400 ms later (QEMU's window covers it by then; gfxstream re-presents the last
+  frame when its window is shown, `gx_repaint`). A move by the title bar never hides anything (DWM moves the surface). Safety net: if the
+  loop's end were missed, the display's 250 ms poll ends the hold once our thread no longer has the mouse capture. `OST_SIZE_LIVE=1`
+  keeps the old live layout (comparison). Linux is untouched (no size loop there).
+- **Live check** (`work/evidence/ui-manager/v10/`: `h.py` = the app with an exec socket, `verify.py` + `rec.py` + `final_misc.py` +
+  `final_mgr.py`, run by `final_all.py`, log `final_all.log`): Pie64, Simple and Complex layouts, landscape and portrait. Per combination: title
+  drag 1:1; 12 border drags (four edges out and in, four corners), 60 steps of 22 ms: the dragged edge within 3 px of the cursor, sizes monotonic,
+  the area at the guest's aspect (<1 %), afterwards the picture fills the area (<= 1 px bar) and QEMU's window sits on it, shown. Screen recordings
+  (`rec_<layout>_<orientation>_<what>.gif` + frames): slow corner, fast corner, left edge, top edge, title drag: title bar, side panel / border
+  and status bar painted in every frame (pixel probes at the window's current rect, 9 px inside the moving edges: the compositor shows the
+  window one frame, 2-5 px, behind GetWindowRect). Also: Aero Snap by dragging to the left edge of the left monitor and away again (size
+  restored), double-click maximize / restore, minimize button / restore, side-panel Home (Settings -> launcher in the guest), a click on the
+  screen arrives as touch (getevent), the manager's title drag and edge resizes unchanged (<= 3 px).
+  Result: 202 of 203 checks pass; the one miss is a portrait recording whose window ran past the bottom of the screen (probes off-screen; the
+  frames show the chrome painted). Android13 (`a13run.py`): title drag, corner and left-edge drags, slow / fast / title recordings, 10 of 10.
+  The picture is a still for the length of a drag (the guest keeps running; it comes back live on release). Not re-run: `OST_NATIVE_FRAME=1`
+  (same messages, so the same path) and the Linux build (untouched code path).
+- Not changed: dragging a top or bottom edge into the screen edge triggers Windows 11's vertical snap (full work-area height at the old
+  width), which bypasses WM_SIZING, so the picture gets bars until the next resize. Pre-existing.
+
+### 10ap.11 Player resize on Windows: the real cause (client area = whole window)
+- **Root cause.** `winframe.handle` answered `WM_NCCALCSIZE` with "client = the whole window rect", so the window had **no non-client
+  area at all**. Windows' modal size loop then stops jumping to the latest mouse position: it works through the queued mouse moves one by
+  one (a fast drag of 300 input events gave ~200 size steps instead of ~100, and the rect proposed in `WM_SIZING` trailed the live cursor
+  more with every step). As long as a step is cheap nobody notices; any per-step work on the UI thread (re-layout of the window and of
+  QEMU's display window, paint, Python handlers; much more on a slower machine or with the in-process screen recorder of 10ap.9/10) makes
+  the edge fall behind and keep catching up long after the mouse stops, and the window's own repaints did not get on screen in time
+  (the see-through title bar / side panel). QEMU's child window is **not** needed for it: with QEMU's window hidden the same lag appears;
+  hiding it (10ap.10) only helped because it made each step cheaper. Master's player has the native frame (non-client area), which is
+  why the same QEMU binary and the same per-step `setGeometry` were fine there.
+- **Fix.** Keep the standard left / right / bottom frame as non-client: `WM_NCCALCSIZE` calls `DefWindowProc` and only puts the top back
+  (the caption goes), as Windows Terminal does. On Windows 10/11 that frame is the invisible resize border outside the 1 px DWM outline
+  (`DWMWA_EXTENDED_FRAME_BOUNDS` is 7 px inside `GetWindowRect` on those sides), so the window looks the same (cropped frames compared).
+  Maximized: unchanged (work area). Dialogs (not resizable) keep client = whole window (no size loop). `_hit`: left / right / bottom =
+  outside the client rect, plus the player's own `chrome_border` margin inside it; top = inside (margin or the standard width).
+  `NativeDisplay.size_loop`, the screenshot stand-in, `_sizing_by_mouse` and `OST_SIZE_LIVE` are removed (native.py / player.py back to
+  c910d5f): the picture is live during the drag again, QEMU's window is laid out on every step like on master.
+- **Variables, one at a time** (Pie64, Simple layout, fast bottom-right / right drags, magenta backdrop; `work/evidence/ui-manager/v12/`).
+  In-process recorder (the v10/v11 harness, where the capture thread makes every step slow):
+  | WM_NCCALCSIZE / DWM variant | edge lag max / mean px | after the mouse stops | see-through frames |
+  |---|---|---|---|
+  | client = whole window (c910d5f..5719a53 with `OST_SIZE_LIVE=1`) | 132-153 / 71-78 | 125-146 | 27-35 of ~125 |
+  | same, `DwmExtendFrameIntoClientArea` margins 0 instead of top 1 | 141-151 / 75 | 139-148 | 18-23 |
+  | `DefWindowProc` frame computed, then client set back to the whole window | 150 / 75-77 | 145-148 | 23-26 |
+  | not handled (native frame visible) | 13-14 / 3 | 0 | 0 |
+  | `DefWindowProc` frame, top restored (**the fix**) | 13-15 / 3 | 0-4 | 0 |
+  | client inset 8,0,8,8 by hand (no DefWindowProc) | 15-17 / 3 | 1-4 | 0 |
+  | client inset 1 px at the bottom only | 14-16 / 3 | 0-4 | 0 (but the 1 px strip draws dark at the corner) |
+  So the variable is "is there any non-client area", not DWM margins, not DefWindowProc, not QEMU. Out-of-process recorder
+  (`ext_drag.py`: input + capture in a separate process) with an artificial per-step cost (busy loop in the player's resize event):
+  | per-step cost | old frame: lag max / mean, after stop, size steps | fix: lag max / mean, after stop, size steps |
+  |---|---|---|
+  | 0 ms | 3-4 / 1.8, 0-1, 205-211 | 2-5 / 1.9, 0-1, 110 |
+  | 15 ms | 36-45 / 19-20, 31-36, 195-201 | 6 / 3, 0-1, 103 |
+  | 30 ms | 139-140 / 69-71, 135, 189-190 | 5 / 1.3, 1-2, 89-93 |
+  | 30 ms, QEMU's window hidden | 147 / 74, 141, 196 | 5 / 2.2, 2, 74 |
+- **Live check** (`v12/suite.py` in `h.py`, log `full.log`, table `table_full.json`; Pie64, real mouse input, Simple and Complex, landscape and
+  portrait): 12 slow edge / corner drags per combination (edge within 8 px, monotonic, aspect, afterwards the picture fills the area and
+  QEMU's window sits on it); fast drags of all four edges and corners plus slow BR / L / T and a title drag with the out-of-process
+  recorder and the magenta backdrop: the driving edge within 1-6 px of the cursor (mean <= 2), 0 see-through frames in all 48 recordings.
+  The ten "failures" in the log are portrait corner drags where the scripted cursor path is not at the guest's aspect: the window height
+  follows the width (aspect lock), so the cursor's y is off by design; x (the driving side) is within 1-2 px. During a border drag
+  QEMU's window stays shown and is resized ~40 times (live picture); title drag 1:1; Aero Snap to the left monitor and back (size
+  restored); double-click maximize / restore; minimize / restore; side-panel Home; taps reach the guest (getevent); manager title drag
+  and edge drags <= 3 px. `OST_NATIVE_FRAME=1` (`native.log`): landscape, both layouts, the same slow and fast drags, 120 of 120, plus
+  double-click maximize / restore and a tap. Not re-run: full screen (F11 / Alt+Enter; the window loses WS_THICKFRAME there, so
+  `DefWindowProc` gives no border), Android 11/13 instances, other DPIs and Windows 10, the Linux build (untouched path).
+- Harness lesson: the v10/v11 recorders grabbed the screen from a thread inside the app, which holds the GIL ~40 ms per grab and slows
+  every size step; that magnified the bug (and is why the 10ap.10 numbers were so large). `ext_drag.py` records from its own process.
+

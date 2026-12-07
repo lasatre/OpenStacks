@@ -3981,6 +3981,222 @@ while True:
                 f"returned {r} in {took:.2f}s")
 
 
+def check_instance_dialog() -> None:
+    """New/Edit instance dialog (NOTES 10ap.3): the redesigned form saves what the old one did
+    (an untouched dialog changes nothing), the simple-view presets drive the exact values, and
+    the result survives a trip through instances.conf."""
+    import dataclasses
+    import os
+    import tempfile
+    from pathlib import Path
+    try:
+        from PySide6.QtWidgets import QApplication
+        from .config import Store
+        from .instance_dialog import InstanceEditDialog
+    except ImportError as e:
+        _record(SKIP, "instance dialog", f"no Qt: {e}")
+        return
+    bad: list[str] = []
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication
+    cur = QCoreApplication.instance()
+    if cur is None:
+        QApplication([])
+    elif not isinstance(cur, QApplication):       # an earlier check made a GUI-less application
+        _record(SKIP, "instance dialog", "a non-widget QApplication already exists")
+        return
+    st = Store(Path(tempfile.mkdtemp()) / "d.conf")
+    st.check_host_ports = False
+    st.create("A", cpus=3, ram_mb=3000, dpi=280, resolution="1000x1700", adb_port=5601,
+              microphone=True, clipboard="to_host", guest_links="never", gamepad="android",
+              notifications=False, cpu_model="host", shared_folder_ro=False)
+    inst = st.get_instance("A")
+    dlg = InstanceEditDialog(inst, None, store=st)
+    out = dataclasses.replace(inst)
+    dlg.apply_to(out)
+    if dataclasses.asdict(out) != dataclasses.asdict(inst):
+        diff = {k: (v, dataclasses.asdict(out)[k]) for k, v in dataclasses.asdict(inst).items()
+                if dataclasses.asdict(out)[k] != v}
+        bad.append(f"untouched dialog changed {diff}")
+    # presets drive the exact values
+    d = InstanceEditDialog(st.get_instance("A"), None, store=st)
+    k = d.cb_cpus.findData(2)
+    d.cb_cpus.setCurrentIndex(k)
+    d._cpu_picked(k)
+    k = d.cb_mem.findData(2048)
+    d.cb_mem.setCurrentIndex(k)
+    d._mem_picked(k)
+    d._dpi_radios[320].setChecked(True)
+    d.ed_res.setText("1600x900")
+    d.cb_orient.setCurrentIndex(1)
+    d._res_picked()
+    o2 = dataclasses.replace(inst)
+    d.apply_to(o2)
+    if (o2.cpus, o2.ram_mb, o2.dpi, o2.resolution) != (2, 2048, 320, "900x1600"):
+        bad.append(f"presets: {(o2.cpus, o2.ram_mb, o2.dpi, o2.resolution)}")
+    # exact values show as Custom, and the combos follow the exact fields
+    d.sp_cpus.setValue(3)
+    d.sp_ram.setValue(3000)
+    d.sp_dpi.setValue(200)
+    if "Custom (3 cores)" not in d.cb_cpus.currentText() or "3000" not in d.cb_mem.currentText()             or any(r.isChecked() for r in d._dpi_radios.values()):
+        bad.append("custom values not reflected in the presets")
+    # saved to the conf and read back
+    st.update(o2)
+    st2 = Store(st.path) if hasattr(st, "path") else None
+    if st2 is not None and dataclasses.asdict(st2.get_instance("A")) != dataclasses.asdict(o2):
+        bad.append("instances.conf round trip differs")
+    # new dialog: count, title, button, ADB port suggestion
+    dn = InstanceEditDialog(None, None, suggested_adb_port=5700, store=st)
+    dn.sp_count.setValue(3)
+    if dn.count() != 3 or dn.ed_adbport.text() != "5700" or dn.btn_ok.text() != "Create"             or not dn.windowTitle().startswith("New instance"):
+        bad.append(f"new dialog: count {dn.count()} port {dn.ed_adbport.text()} {dn.windowTitle()!r}")
+    if InstanceEditDialog(inst, None, store=st).count() != 1:
+        bad.append("edit dialog count")
+    # every option of the old dialog still has its widget
+    for name in ("ed_name", "cb_image", "sp_cpus", "sp_ram", "ed_res", "sp_dpi", "ed_adbport",
+                 "ed_devices", "cb_renderer", "cb_cpu", "cb_bstver", "ck_notes", "ck_mic",
+                 "cb_camera", "cb_gamepad", "cb_clip", "cb_links", "ed_share", "ck_share_ro",
+                 "ed_append"):
+        if not hasattr(dn, name):
+            bad.append(f"missing {name}")
+    _record(FAIL if bad else PASS, "instance dialog: same saved values, presets, conf round trip",
+            "; ".join(bad) if bad else "untouched dialog is a no-op, presets, Custom, conf, count")
+
+
+def check_player_layouts_and_icons() -> None:
+    """Player layouts and icon set (NOTES 10ap.5): every icon draws something in both themes and
+    all its looks; the player builds in both layouts (tab bars only in Complex) and the layout
+    setting round-trips through the conf."""
+    import os
+    import tempfile
+    from pathlib import Path
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QApplication
+        from .config import Store
+    except ImportError as e:
+        _record(SKIP, "player layouts and icons", f"no Qt: {e}")
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    cur = QCoreApplication.instance()
+    if cur is None:
+        cur = QApplication([])
+    elif not isinstance(cur, QApplication):
+        _record(SKIP, "player layouts and icons", "a non-widget QApplication already exists")
+        return
+    from . import icons, theme
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QIcon
+    theme.install(cur)
+    bad = []
+    for name in icons.NAMES:
+        ic = icons.icon(name)
+        for mode in (QIcon.Normal, QIcon.Active, QIcon.Disabled):
+            img = ic.pixmap(QSize(24, 24), mode).toImage()
+            n = sum(1 for x in range(0, 24) for y in range(0, 24) if img.pixelColor(x, y).alpha() > 40)
+            if n < 8:
+                bad.append(f"icon {name} {mode} blank")
+    st = Store(Path(tempfile.mkdtemp()) / "p.conf")
+    st.check_host_ports = False
+    if st.global_settings.player_layout != "simple":
+        bad.append("default layout is not simple")
+    from .player import PlayerWindow
+    for mode in ("simple", "complex"):
+        w = PlayerWindow(st, layout=mode)
+        shown = w.tabs.tabBar().isVisibleTo(w)
+        if shown != (mode == "complex"):
+            bad.append(f"{mode}: tab bar visible={shown}")
+        if len(w._rail_buttons) < 17 or "fullscreen" not in w._rail_buttons or "settings" not in w._rail_buttons:
+            bad.append(f"{mode}: side panel has {len(w._rail_buttons)} buttons")
+        w.set_layout_mode("complex" if mode == "simple" else "simple")
+        if w.tabs.tabBar().isVisibleTo(w) != (mode == "simple"):
+            bad.append(f"{mode}: switching layout did not change the tab bar")
+        w.deleteLater()
+    st.global_settings.player_layout = "complex"
+    st.save()
+    if Store(st.path).global_settings.player_layout != "complex":
+        bad.append("player_layout not saved")
+    _record(FAIL if bad else PASS, "player layouts and icon set",
+            "; ".join(bad) if bad else f"{len(icons.NAMES)} icons x 3 looks, both layouts, setting saved")
+
+
+def check_display_bg() -> None:
+    """Letterbox colour (NOTES 10ap.7): both themes define one, the controls line is exactly
+    "bg rrggbb" and a bad value is never sent, a new QEMU gets it again, and the launch passes
+    GR_BG (no colour = nothing passed, the old black)."""
+    from .controls.engine import Engine
+    from . import theme
+    bad = []
+    for k, t in theme.TOKENS.items():
+        c = t.get("display_bg", "")
+        if len(c) != 7 or not c.startswith("#") or int(c[1:], 16) < 0:
+            bad.append(f"{k}: display_bg {c!r}")
+    eng = Engine(65000)
+    sent: list[str] = []
+
+    class Ch:
+        is_open = True
+
+        def send(self, line):
+            sent.append(line)
+
+        def flush(self):
+            pass
+    eng.ch = Ch()
+    for v in ("#13142b", "DADEEF"):
+        eng.set_bg(v)
+    for v in ("12345", "1234567", "gg0000", "", "#12 456", "12345z"):
+        eng.set_bg(v)
+    if sent != ["bg 13142b", "bg DADEEF"]:
+        bad.append(f"lines sent: {sent}")
+    sent.clear()
+    eng._send_bg()                       # a new QEMU connected
+    if sent != ["bg DADEEF"]:
+        bad.append(f"resend: {sent}")
+    _record(FAIL if bad else PASS, "display background colour line",
+            "; ".join(bad) if bad else "tokens in both themes, strict bg line, resent on connect")
+
+
+def check_dialog_buttons_fit() -> None:
+    """Themed dialogs (NOTES 10ap.4): every button is at least as wide as its text needs under
+    the stylesheet ("Keep running" used to be clipped in the player's close box)."""
+    import os
+    import time
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+        from . import theme
+    except ImportError as e:
+        _record(SKIP, "dialog buttons fit their text", f"no Qt: {e}")
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    cur = QCoreApplication.instance()
+    if cur is None:
+        cur = QApplication([])
+    elif not isinstance(cur, QApplication):
+        _record(SKIP, "dialog buttons fit their text", "a non-widget QApplication already exists")
+        return
+    theme.install(cur)
+    bad = []
+    for labels in (["Shut down", "Keep running", "Cancel"],
+                   ["Keep running", "Shut down all running instances", "Cancel"]):
+        box = QMessageBox(QMessageBox.Question, "Close player", "Shut down Android13?",
+                          QMessageBox.NoButton)
+        for t in labels:
+            box.addButton(t, QMessageBox.AcceptRole)
+        box.show()
+        end = time.time() + 0.6
+        while time.time() < end:
+            cur.processEvents()
+            time.sleep(0.01)
+        for b in box.findChildren(QPushButton):
+            if b.text() and b.width() < b.sizeHint().width() - 1:
+                bad.append(f"{b.text()!r} {b.width()}<{b.sizeHint().width()}")
+        box.close()
+    _record(FAIL if bad else PASS, "dialog buttons fit their text under the stylesheet",
+            "; ".join(bad) if bad else "long and short labels not clipped")
+
+
 def check_manager_thumbs() -> None:
     """Manager thumbnails (NOTES 10af.2) from a raw screencap: RGBA/RGBX/BGRA decoded with
     the right channel order and scaled into the 256x144 box; an all-dark frame (boot screen)
@@ -4126,6 +4342,10 @@ def main() -> int:
     check_root_image_keys()
     check_store_roundtrip()
     check_append()
+    check_display_bg()
+    check_instance_dialog()
+    check_dialog_buttons_fit()
+    check_player_layouts_and_icons()
     check_argv_shape()
     check_irq_slots()
     check_microphone_argv()

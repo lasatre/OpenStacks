@@ -3780,3 +3780,13 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   window, collapse, full screen in and out (button, Alt+Enter from the screen, F11, Esc), double-click title / buttons maximize and
   restore, Aero Snap, drag away, corner resize keeps the guest aspect, minimize / restore, window styles, two instances = two windows,
   Complex layout (tabs, logs, display, clicks), menu switch between layouts, close dialog, Shut down.
+
+### 10ap.6 Side panel: smaller, always fits
+- Panel 40 px wide, buttons 34 px, glyphs 20 px (was 50 / 42 / 24). `icons.icon(name, color, px)` draws the 24-grid artwork at the shown size with
+  the stroke widened by 24/px, so the line stays 1.5 px at 1x and 2x (no resampled, blurry lines); the panel icons all come from one helper
+  (`PlayerWindow._ricon` / `_refresh_icons`), so every state (mic on / off / live, camera, volume muted) has the same size.
+- The "tiny mic above the gear" was not a size bug: the tool group sat in a scroll area with a fixed minimum height, so on a short window the
+  mic, camera and input buttons were cut off at the viewport edge. Now `RailScroll` tells the window its height and `_rescale_rail` shrinks the
+  tool buttons (down to 24 px / 16 px glyphs) to fit; only below that does the group scroll (wheel; no scroll bar; small up / down arrows
+  show what is out of view). Settings and Android Back / Home / Recents stay pinned at full size.
+- Title bar: Simple shows the Android version only ("Pie 64-bit"), Complex just "OpenStacks Player"; the version stays in About.

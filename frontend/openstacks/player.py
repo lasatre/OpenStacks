@@ -1361,7 +1361,42 @@ class _CallThread(QThread):
             self.failed.emit(str(e))
 
 
-RAIL_W, BTN, ICON = 50, 42, 24          # side panel: width, button size, icon size (px)
+RAIL_W, BTN, ICON = 40, 34, 20          # side panel: width, button size, icon size (px)
+BTN_MIN, ICON_MIN, GAP = 24, 16, 3      # the tools shrink to this when the window is short
+
+
+class RailScroll(QScrollArea):
+    """The tool group of the side panel: no scroll bars; it tells the window when its height
+    changes (the buttons shrink to fit) and shows small arrows when it still overflows."""
+
+    def __init__(self, parent, on_resize):
+        super().__init__(parent)
+        self._on_resize = on_resize
+        from .icons import icon
+        self.up = QLabel(self)
+        self.down = QLabel(self)
+        for lb, nm in ((self.up, "chevron_up"), (self.down, "chevron_down")):
+            lb.setPixmap(icon(nm, px=12).pixmap(12, 12))
+            lb.setFixedSize(self.width() or 30, 12)
+            lb.setAlignment(Qt.AlignCenter)
+            lb.setAttribute(Qt.WA_TransparentForMouseEvents)
+            lb.hide()
+        self.verticalScrollBar().valueChanged.connect(lambda _v: self.arrows())
+        self.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self.arrows())
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self.up.setGeometry(0, 0, self.width(), 12)
+        self.down.setGeometry(0, self.height() - 12, self.width(), 12)
+        self._on_resize()
+        self.arrows()
+
+    def arrows(self) -> None:
+        sb = self.verticalScrollBar()
+        self.up.setVisible(sb.value() > 0)
+        self.down.setVisible(sb.value() < sb.maximum())
+        self.up.raise_()
+        self.down.raise_()
 
 
 class PlayerWindow(ChromeMixin, QMainWindow):
@@ -1495,29 +1530,68 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         ("nav_recents", "recents", "Recent apps", ""),
     )
 
-    def _build_sidebar(self) -> None:
+    def _ricon(self, name: str):
+        """A side panel icon at the panel's current icon size (one size for every state)."""
         from .icons import icon
+        return icon(name, px=getattr(self, "_icon_px", ICON))
+
+    def _rescale_rail(self) -> None:
+        """Fit the tool buttons to the height they have: shrink (down to BTN_MIN) before the
+        group has to scroll. Android Back / Home / Recents and settings stay full size."""
+        if not hasattr(self, "_rail_scroll"):
+            return
+        tools = [b for k, b in self._rail_buttons.items()
+                 if b.parent() is not self.sidebar and not b.isHidden()]
+        n = len(tools)
+        if not n:
+            return
+        h = self._rail_scroll.viewport().height()
+        size = (h - (n - 1) * GAP) // n if h > 0 else BTN
+        size = max(BTN_MIN, min(BTN, size))
+        px = max(ICON_MIN, min(ICON, size - 14))
+        redraw = px != self._icon_px
+        self._icon_px = px
+        for b in tools:
+            b.setFixedSize(size, size)
+            b.setIconSize(QSize(px, px))
+        if redraw:
+            self._refresh_icons()
+        self._rail_scroll.arrows()
+
+    def _refresh_icons(self) -> None:
+        """Every panel icon at one size: the tools at the current (shrunk) size, the pinned
+        buttons (settings, Back / Home / Recents) at the full size."""
+        from .icons import icon
+        for b in self._rail_buttons.values():
+            act = b.defaultAction()
+            name = act.property("ostIcon") if act is not None else None
+            if name:
+                pinned = b.parent() is self.sidebar
+                act.setIcon(icon(name, px=ICON if pinned else self._icon_px))
+
+    def _build_sidebar(self) -> None:
+        self._icon_px = ICON
 
         rail = QWidget(self)
         rail.setObjectName("sideRail")
         rail.setFixedWidth(RAIL_W)
         outer = QVBoxLayout(rail)
-        outer.setContentsMargins(4, 8, 4, 8)
-        outer.setSpacing(4)
+        outer.setContentsMargins(3, 6, 3, 6)
+        outer.setSpacing(GAP)
         # The tools sit in a scroll area: stacked they used to be the window's minimum height,
         # so a short window could not keep the guest's aspect. Now the window can be as short
         # as the Android buttons plus a few tools; the tools scroll with the wheel (10ak.5).
         tools = QWidget(rail)
         col = QVBoxLayout(tools)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(4)
-        scroll = QScrollArea(rail)
+        col.setSpacing(GAP)
+        scroll = RailScroll(rail, self._rescale_rail)
         scroll.setObjectName("sideRailScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setMinimumHeight(3 * BTN + 2 * 4)
+        scroll.setMinimumHeight(2 * BTN_MIN + GAP)
         scroll.setWidget(tools)
         scroll.viewport().setAutoFillBackground(False)
         tools.setAutoFillBackground(False)
@@ -1527,7 +1601,7 @@ class PlayerWindow(ChromeMixin, QMainWindow):
 
         def button(method: str, icon_name: str, tip: str, key: str,
                    slot=None, into=None) -> QToolButton:
-            act = QAction(icon(icon_name), tip, self)
+            act = QAction(self._ricon(icon_name), tip, self)
             act.setProperty("ostIcon", icon_name)   # redrawn on a theme change
             if key:
                 act.setShortcut(QKeySequence(key))
@@ -1595,15 +1669,12 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         from . import theme
         from .icons import icon
         self.setPalette(theme.palette(theme.tokens()))
-        for act in self.actions():
-            name = act.property("ostIcon")
-            if name:
-                act.setIcon(icon(name))
+        self._refresh_icons()
         if hasattr(self, "_vol_btn"):
             pane = self.current_pane()
             if pane is not None:
                 self._vol_btn.defaultAction().setIcon(
-                    icon("volume_muted" if pane.inst.muted else "volume"))
+                    self._ricon("volume_muted" if pane.inst.muted else "volume"))
                 self._show_mic()
                 self._show_cam()
         self.chrome_recolor()
@@ -1634,16 +1705,14 @@ class PlayerWindow(ChromeMixin, QMainWindow):
             QTimer.singleShot(0, lambda: self.fit_to_screen(pane))
 
     def _update_titles(self) -> None:
-        from . import __version__
         from .manager_ui import android_label
         pane = self.current_pane()
         if self.layout_mode == "simple" and pane is not None:
-            self.chrome_bar.set_titles(
-                pane.inst.name,
-                f"{android_label(getattr(pane.inst, 'image', ''))} \u00b7 OpenStacks v{__version__}")
+            self.chrome_bar.set_titles(pane.inst.name,
+                                       android_label(getattr(pane.inst, "image", "")))
             self.setWindowTitle(f"{pane.inst.name} - OpenStacks")
         else:
-            self.chrome_bar.set_titles("OpenStacks Player", f"v{__version__}")
+            self.chrome_bar.set_titles("OpenStacks Player", "")
             self.setWindowTitle("OpenStacks Player")
 
     def _title_back(self) -> None:
@@ -1758,15 +1827,11 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         if ev.type() == QEvent.WindowStateChange and hasattr(self, "chrome_bar"):
             self.chrome_apply()
         if ev.type() == QEvent.PaletteChange and hasattr(self, "_rail_buttons"):
-            from .icons import icon
-            for act in self.actions():
-                name = act.property("ostIcon")
-                if name:
-                    act.setIcon(icon(name))
+            self._refresh_icons()
             pane = self.current_pane()
             if pane is not None:
                 self._vol_btn.defaultAction().setIcon(
-                    icon("volume_muted" if pane.inst.muted else "volume"))
+                    self._ricon("volume_muted" if pane.inst.muted else "volume"))
         super().changeEvent(ev)
 
     # -- pane helpers -----------------------------------------------------------------
@@ -1845,10 +1910,10 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         mute.setIconSize(QSize(20, 20))
 
         def show_mute():
-            mute.setIcon(icon("volume_muted" if inst.muted else "volume"))
+            mute.setIcon(icon("volume_muted" if inst.muted else "volume", px=20))
             mute.setToolTip("Unmute" if inst.muted else "Mute")
             self._vol_btn.defaultAction().setIcon(
-                icon("volume_muted" if inst.muted else "volume"))
+                self._ricon("volume_muted" if inst.muted else "volume"))
 
         def save():
             self.store.update(inst)
@@ -1919,7 +1984,7 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         name = "cam_live" if live else "cam" if on else "cam_off"
         act = self._cam_btn.defaultAction()
         act.setProperty("ostIcon", name)
-        act.setIcon(icon(name))
+        act.setIcon(self._ricon(name))
         dev = pane.inst.camera_device or "system default"
         act.setToolTip(f"Camera: in use by an app ({dev}; click to turn off)" if live else
                        f"Camera: on, idle ({dev}; click to turn off)" if on else
@@ -1945,7 +2010,7 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         name = "mic_live" if live else "mic" if on else "mic_off"
         act = self._mic_btn.defaultAction()
         act.setProperty("ostIcon", name)
-        act.setIcon(icon(name))
+        act.setIcon(self._ricon(name))
         act.setToolTip("Microphone: in use by an app (click to turn off)" if live else
                        "Microphone: on, idle (click to turn off)" if on else
                        "Microphone: off (click to let apps use the host microphone)")
@@ -1982,8 +2047,9 @@ class PlayerWindow(ChromeMixin, QMainWindow):
         if pane is not None:
             from .icons import icon
             self._rail_buttons["input_mode"].setVisible(not pane.native)
+            self._rescale_rail()
             self._vol_btn.defaultAction().setIcon(
-                icon("volume_muted" if pane.inst.muted else "volume"))
+                self._ricon("volume_muted" if pane.inst.muted else "volume"))
             QTimer.singleShot(0, lambda: self._restore_geometry(pane, move=False)
                               or self.fit_to_screen(pane))
 

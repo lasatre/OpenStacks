@@ -289,20 +289,23 @@ def _colors(name: str, color):
     return n, h, d
 
 
-def icon(name: str, color: str | QColor | None = None) -> QIcon:
+def icon(name: str, color: str | QColor | None = None, px: int = 24) -> QIcon:
     """Theme-coloured icon with Normal / Active (hover) / Disabled looks. `color` forces one
-    colour (e.g. white on a filled button)."""
+    colour (e.g. white on a filled button). `px`: the size it is shown at; the artwork is drawn
+    on the 24 grid and scaled, with the stroke widened so it stays 1.5 px at that size."""
     n, h, d = _colors(name, color)
     ic = QIcon()
+    k = px / 24.0
     for mode, col in ((QIcon.Normal, n), (QIcon.Active, h), (QIcon.Disabled, d),
                       (QIcon.Selected, h)):
         for scale in (1, 2, 3):
-            pm = QPixmap(24 * scale, 24 * scale)
+            pm = QPixmap(round(px * scale), round(px * scale))
             pm.setDevicePixelRatio(scale)
             pm.fill(Qt.transparent)
             p = QPainter(pm)
             p.setRenderHint(QPainter.Antialiasing, True)
-            pen = QPen(col, STROKE)
+            p.scale(k, k)
+            pen = QPen(col, STROKE / k)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(pen)
@@ -327,18 +330,18 @@ def contact_sheet(path: str) -> None:
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setPen(QColor(t["muted"]))
-        p.drawText(10, 20, f"{key}   (top: 1x 24 px, below: 2x 48 px, small: as used 18 px)")
+        p.drawText(10, 20, f"{key}   (top: 20 px as in the side panel, below: the same at 2x, small: 16 px)")
         for i, name in enumerate(NAMES):
             x, y = 10 + (i % cols) * cell, 34 + (i // cols) * (cell + 62)
             n, hv, d = _colors(name, t["icon"] if name not in ACCENT else t["accent_hover"])
-            for k, (px, off) in enumerate(((24, 0), (48, 30))):
+            for k, (px, off) in enumerate(((20, 0), (40, 28))):
                 ic = QPixmap(px, px)
                 ic.setDevicePixelRatio(1)
                 ic.fill(Qt.transparent)
                 q = QPainter(ic)
                 q.setRenderHint(QPainter.Antialiasing, True)
                 q.scale(px / 24, px / 24)
-                pen = QPen(n, STROKE)
+                pen = QPen(n, STROKE * 24 / 20)          # 1.5 px at the 20 px size of the panel
                 pen.setCapStyle(Qt.RoundCap)
                 pen.setJoinStyle(Qt.RoundJoin)
                 q.setPen(pen)

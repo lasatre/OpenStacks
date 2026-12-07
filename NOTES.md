@@ -3747,3 +3747,36 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   stylesheet is pixel-identical, `work/evidence/ui-manager/player_check.py`).
 - Selftest gotcha: a check that needs a widget `QApplication` must run before the camera checks (they create a GUI-less one; creating widgets
   on it aborts the process with 0xC0000409), so `check_instance_dialog` runs early.
+
+### 10ap.4 Dialog fixes
+- QDialogButtonBox (QMessageBox) sized its buttons before our padding and the bold default applied, so "Keep running" was clipped in the
+  player's close box. `Framer.fit_buttons` gives every dialog button at least its own `sizeHint` width after polish (and the dialog the room);
+  the selftest `dialog buttons fit their text` and `work/evidence/ui-manager/clip_sweep.py` (every dialog, both themes) cover it. Advanced
+  fields of the instance dialog share one width and label column; the expanded New dialog is centred and then kept inside the screen.
+
+### 10ap.5 Player: themed title bar, two layouts, new icon set
+- **Layouts** (`GlobalSettings.player_layout`, Settings > Appearance > Player layout, and the player's menu > Player layout; default
+  `simple`): *Simple* = one window per instance (the manager opens a second window for a second instance), no tab bars, the Android screen
+  fills the window, logs come from the menu (Logs and views); *Complex* = the previous player (tab per instance, Screen / Console /
+  Diagnostics / Activity), restyled. Both are the same `PlayerWindow` class with `layout_mode`, so the side panel, its actions, the
+  shortcuts, the close dialog and the aspect logic are shared, not copied.
+- **Chrome** (`chrome.py`): `PlayerTitleBar` (logo, name + "Android version . OpenStacks version", back, menu, minimize, maximize, close, collapse
+  side panel) and `ChromeMixin`. Windows: the real window styles stay and `winframe.handle` hides the frame (NCCALCSIZE / NCHITTEST). The
+  Android screen is a native child window, so the window keeps a 5 px margin of its own as the resize border (`chrome_border`; a child
+  would swallow the hit test at the edge). The window is created for client + frame, so the size the caller asked for is remembered in
+  `setVisible` and applied again after the first NCCALCSIZE. Qt then reports a frameGeometry smaller than geometry; `_restore_geometry`
+  counts no frame while the custom chrome is on. Elsewhere: FramelessWindowHint + startSystemMove / startSystemResize (5 px zone, event
+  filter). `OST_NATIVE_FRAME=1` keeps the normal frame. Not run on Linux yet.
+- **Full screen is new** (the player had none): rail button, F11 / Alt+Enter, Esc. Keys typed into the Android screen never reach Qt, and
+  QEMU's hotkey route only knows combinations with a modifier (`Engine.hot_code`), so the registered shortcut is Alt+Enter; F11 and Esc work
+  when the window itself has focus. No title bar, side panel or status bar in full screen.
+- **Side panel**: 50 px, 24 px icons, collapse toggle in the title bar (keeps the aspect), settings button (instance settings, through
+  `PlayerWindow.settingsRequested` to the manager's dialog), Android Back / Home / Recents at the bottom, tools scroll when short.
+- **Icons** (`icons.py`, rewritten): one 24 px grid with a 2 px margin, 1.5 px stroke, round caps and joins, outline metaphors, Normal /
+  hover / disabled looks, the "on" states (microphone, camera) in the accent colour, a red dot for "in use". `python -m openstacks.icons
+  sheet.png` writes a contact sheet (both themes, 1x, 2x and the 18 px size the UI uses).
+- **Live check** (`work/evidence/ui-manager/live_player.py`: a copy of instances.conf, Pie64 and Android13 started, real mouse and keys,
+  57 checks in dark, a subset in light): display renders and takes clicks and keys (getevent in the guest), rotation both ways reshapes the
+  window, collapse, full screen in and out (button, Alt+Enter from the screen, F11, Esc), double-click title / buttons maximize and
+  restore, Aero Snap, drag away, corner resize keeps the guest aspect, minimize / restore, window styles, two instances = two windows,
+  Complex layout (tabs, logs, display, clicks), menu switch between layouts, close dialog, Shut down.

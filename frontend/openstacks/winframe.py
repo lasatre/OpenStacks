@@ -98,7 +98,9 @@ def _hit(win, hwnd: int, lparam: int, tb, resizable: bool = True) -> int:
     u32.GetWindowRect(hwnd, ctypes.byref(rc))
     lx, ly, w, h = x - rc.left, y - rc.top, rc.right - rc.left, rc.bottom - rc.top
     if resizable and not u32.IsZoomed(hwnd):
-        b = border_px(hwnd)
+        # a window with a native child (the player's Android screen) says how wide its own
+        # margin is: the child would swallow the hit test over the standard border
+        b = int(round(getattr(win, "chrome_border", 0) * (win.devicePixelRatioF() or 1)))             or border_px(hwnd)
         left, right, top, bottom = lx < b, lx >= w - b, ly < b, ly >= h - b
         code = {(1, 0, 1, 0): HTTOPLEFT, (0, 1, 1, 0): HTTOPRIGHT, (1, 0, 0, 1): HTBOTTOMLEFT,
                 (0, 1, 0, 1): HTBOTTOMRIGHT, (1, 0, 0, 0): HTLEFT, (0, 1, 0, 0): HTRIGHT,

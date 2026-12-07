@@ -238,9 +238,42 @@ QFrame#dlgSep {{ background: {t['border']}; border: none; max-height: 1px; min-h
 """
 
 
+def player_sheet(t: dict) -> str:
+    """Rules for the player window (#playerWin) and its title bar / side panel. The Android
+    display is a native child window and a plain widget: nothing here matches it."""
+    close = arrow_url(t['icon'], 'close')
+    return f"""
+#playerWin {{ background: {t['bg']}; color: {t['text']}; }}
+#playerWin QStatusBar {{ background: {t['panel']}; color: {t['muted']}; border: none;
+    border-top: 1px solid {t['border']}; }}
+#playerWin QStatusBar::item {{ border: none; }}
+#playerWin QTabWidget::pane {{ border: none; background: {t['bg']}; }}
+#playerWin QTabBar {{ background: {t['panel']}; }}
+#playerWin QTabBar::tab {{ background: transparent; color: {t['muted']}; padding: 7px 16px;
+    border: none; border-bottom: 2px solid transparent; }}
+#playerWin QTabBar::tab:selected {{ color: {t['text']}; border-bottom: 2px solid {t['accent']}; }}
+#playerWin QTabBar::tab:hover {{ color: {t['text']}; }}
+#playerWin QTabBar::close-button {{ image: url({close}); subcontrol-position: right; margin: 2px; }}
+#playerWin QTabBar::close-button:hover {{ background: {t['danger']}; border-radius: 3px; }}
+#playerTitle {{ background: {t['panel']}; border: none; border-bottom: 1px solid {t['border']}; }}
+#playerTitle QLabel {{ background: transparent; color: {t['text']}; }}
+#playerTitleName {{ font-weight: bold; font-size: 13px; }}
+#playerTitleSub {{ color: {t['muted']}; font-size: 10px; }}
+#playerTitle QToolButton {{ background: transparent; border: none; border-radius: 0; padding: 0; }}
+#playerTitle QToolButton:hover {{ background: {t['tile_hover']}; }}
+#playerTitle QToolButton#winClose:hover {{ background: {t['danger']}; }}
+#sideRail {{ background: {t['panel']}; border-left: 1px solid {t['border']}; }}
+#sideRail QToolButton {{ background: transparent; border: none; border-radius: 8px; padding: 0; }}
+#sideRail QToolButton:hover {{ background: {t['tile_hover']}; }}
+#sideRail QToolButton:pressed {{ background: {t['row_current']}; }}
+#sideRailScroll, #sideRailScroll > QWidget > QWidget {{ background: transparent; border: none; }}
+#sideRail QFrame#railSep {{ background: {t['border']}; border: none; max-height: 1px; min-height: 1px; }}
+"""
+
+
 def stylesheet(t: dict) -> str:
-    """The application stylesheet: manager rules + dialog rules."""
-    return manager_sheet(t) + dialog_sheet(t)
+    """The application stylesheet: manager rules + dialog rules + player rules."""
+    return manager_sheet(t) + dialog_sheet(t) + player_sheet(t)
 
 
 def palette(t: dict) -> QPalette:
@@ -332,6 +365,8 @@ class Framer(QObject):
         self.native = os.environ.get("OST_NATIVE_FRAME", "") == "1"
         self.win = sys.platform == "win32" and not self.native
         self.hwnds: dict[int, QDialog] = {}
+        import weakref
+        self.windows = weakref.WeakSet()            # themed non-dialog windows (the player)
         self._nf = None
         if self.win:
             from . import winframe
@@ -429,6 +464,11 @@ class Framer(QObject):
 
     def refresh(self) -> None:
         """Theme (dark/light) changed: repaint the open dialogs in the new colours."""
+        for w in list(self.windows):
+            try:
+                w.apply_theme()
+            except RuntimeError:
+                self.windows.discard(w)
         pal = palette(tokens())
         for d in list(self.dialogs.values()):
             try:
@@ -452,6 +492,12 @@ def install(app: QApplication) -> None:
         app.installEventFilter(_framer)
     else:
         _framer.refresh()
+
+
+def register_window(w) -> None:
+    """A window with apply_theme(): called again whenever the theme changes."""
+    if _framer is not None:
+        _framer.windows.add(w)
 
 
 def refresh(app: QApplication | None = None) -> None:

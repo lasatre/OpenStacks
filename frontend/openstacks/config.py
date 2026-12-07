@@ -112,6 +112,7 @@ class GlobalSettings:
     online_refresh: bool = True        # refresh app-hotfix rules + lib from BlueStacks (NOTES 10aj.2)
     follow_lib_updates: bool = False   # ship a libhpp version that is not on the known list (10aj.6)
     update_check: bool = True          # look for a newer OpenStacks release on GitHub (10aj.3)
+    player_layout: str = "simple"      # simple (one window per instance) | complex (tabs); NOTES 10ap.5
 
     def resolved_qemu_path(self, block: bool = True) -> str:
         """block=False: for the GUI thread, never wait for the AppImage's QEMU copy (10ai.4)."""

@@ -190,7 +190,8 @@ class ManagerWindow(QMainWindow):
 
         self.statusBar().showMessage("Tip: double-click an instance to open its player; tick several to start, stop or delete them together.")
         self.micFailed.connect(lambda m: self.statusBar().showMessage(m, 8000))
-        self._player = None          # PlayerWindow, created lazily
+        self._player = None          # PlayerWindow of the Complex layout, created lazily
+        self._players: dict = {}     # Simple layout: one PlayerWindow per instance name
         self._thumbs: dict[str, QPixmap] = {}
         self._thumb_pending: set[str] = set()
         self._thumb_threads: list[_ThumbThread] = []
@@ -1082,12 +1083,12 @@ class ManagerWindow(QMainWindow):
             qemu_engine.set_camera(
                 inst, bool(inst.camera),
                 lambda ok, msg: None if ok else self.micFailed.emit(msg))
-        if self._player is not None:
-            self._player.apply_microphone(inst)
-            self._player.apply_camera(inst)
-            self._player.apply_gamepad(inst)
-            self._player.apply_clipboard(inst)
-            self._player._with_pane("refresh_adb")  # force status text refresh
+        for pw in self._all_players():
+            pw.apply_microphone(inst)
+            pw.apply_camera(inst)
+            pw.apply_gamepad(inst)
+            pw.apply_clipboard(inst)
+            pw._with_pane("refresh_adb")  # force status text refresh
         self.refresh()
 
     # -- player -----------------------------------------------------------------------------
@@ -1095,14 +1096,38 @@ class ManagerWindow(QMainWindow):
         name = name or self._selected_name()
         if not name:
             return
-        from .player import PlayerWindow            # late import avoids the cycle
-        if self._player is None:
-            self._player = PlayerWindow(self.store)
-        if self._player.isVisible():
-            self._player.raise_()
+        # Simple layout: one window per instance; Complex: one window with a tab per instance
+        if getattr(self.store.global_settings, "player_layout", "simple") == "simple":
+            win = self._players.get(name)
+            if win is None:
+                win = self._players[name] = self._make_player("simple")
         else:
-            self._player.show()
-        self._player.open_instance(self.store.get_instance(name))
+            if self._player is None:
+                self._player = self._make_player("complex")
+            win = self._player
+        if win.isMinimized():
+            win.showNormal()
+        if win.isVisible():
+            win.raise_()
+            win.activateWindow()
+        else:
+            win.show()
+        win.open_instance(self.store.get_instance(name))
+
+    def _make_player(self, layout: str):
+        from .player import PlayerWindow            # late import avoids the cycle
+        win = PlayerWindow(self.store, layout=layout)
+        win.settingsRequested.connect(self._edit_instance_by_name)
+        return win
+
+    def _all_players(self) -> list:
+        return ([self._player] if self._player is not None else []) + list(self._players.values())
+
+    def _edit_instance_by_name(self, name: str) -> None:
+        """The player's settings button: the same dialog as the manager's gear."""
+        if name in self._rows:
+            self._set_current(name)
+            self._edit_settings()
 
     # -- async plumbing -------------------------------------------------------------------------
     def _run_async(self, fn, on_done) -> None:
@@ -1114,8 +1139,8 @@ class ManagerWindow(QMainWindow):
 
     def closeEvent(self, ev) -> None:
         running = [i.name for i in self.store.instances() if self._is_running(i.name)]
-        if self._player is not None:
-            self._player.close_quietly()          # the manager decides: stop everything
+        for pw in self._all_players():
+            pw.close_quietly()                    # the manager decides: stop everything
         if running and not getattr(self, "_terminating", False):
             self.statusBar().showMessage(f"Shutting down {', '.join(running)}...")
             QApplication.processEvents()

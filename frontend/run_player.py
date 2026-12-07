@@ -36,6 +36,7 @@ def smoke(report: str = "") -> int:
     lines, ok = [], True
     for m in ("config", "paths", "brand", "checks", "images", "magisk", "adb", "files",
               "qemu_engine", "native", "notify", "manager", "player", "settings", "camera", "rotation", "winstate",
+              "theme", "instance_dialog", "manager_ui", "chrome", "icons",
               "controls.wheel"):
         try:
             importlib.import_module("openstacks." + m)

@@ -4063,6 +4063,63 @@ def check_instance_dialog() -> None:
             "; ".join(bad) if bad else "untouched dialog is a no-op, presets, Custom, conf, count")
 
 
+def check_player_layouts_and_icons() -> None:
+    """Player layouts and icon set (NOTES 10ap.5): every icon draws something in both themes and
+    all its looks; the player builds in both layouts (tab bars only in Complex) and the layout
+    setting round-trips through the conf."""
+    import os
+    import tempfile
+    from pathlib import Path
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QApplication
+        from .config import Store
+    except ImportError as e:
+        _record(SKIP, "player layouts and icons", f"no Qt: {e}")
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    cur = QCoreApplication.instance()
+    if cur is None:
+        cur = QApplication([])
+    elif not isinstance(cur, QApplication):
+        _record(SKIP, "player layouts and icons", "a non-widget QApplication already exists")
+        return
+    from . import icons, theme
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QIcon
+    theme.install(cur)
+    bad = []
+    for name in icons.NAMES:
+        ic = icons.icon(name)
+        for mode in (QIcon.Normal, QIcon.Active, QIcon.Disabled):
+            img = ic.pixmap(QSize(24, 24), mode).toImage()
+            n = sum(1 for x in range(0, 24) for y in range(0, 24) if img.pixelColor(x, y).alpha() > 40)
+            if n < 8:
+                bad.append(f"icon {name} {mode} blank")
+    st = Store(Path(tempfile.mkdtemp()) / "p.conf")
+    st.check_host_ports = False
+    if st.global_settings.player_layout != "simple":
+        bad.append("default layout is not simple")
+    from .player import PlayerWindow
+    for mode in ("simple", "complex"):
+        w = PlayerWindow(st, layout=mode)
+        shown = w.tabs.tabBar().isVisibleTo(w)
+        if shown != (mode == "complex"):
+            bad.append(f"{mode}: tab bar visible={shown}")
+        if len(w._rail_buttons) < 17 or "fullscreen" not in w._rail_buttons or "settings" not in w._rail_buttons:
+            bad.append(f"{mode}: side panel has {len(w._rail_buttons)} buttons")
+        w.set_layout_mode("complex" if mode == "simple" else "simple")
+        if w.tabs.tabBar().isVisibleTo(w) != (mode == "simple"):
+            bad.append(f"{mode}: switching layout did not change the tab bar")
+        w.deleteLater()
+    st.global_settings.player_layout = "complex"
+    st.save()
+    if Store(st.path).global_settings.player_layout != "complex":
+        bad.append("player_layout not saved")
+    _record(FAIL if bad else PASS, "player layouts and icon set",
+            "; ".join(bad) if bad else f"{len(icons.NAMES)} icons x 3 looks, both layouts, setting saved")
+
+
 def check_dialog_buttons_fit() -> None:
     """Themed dialogs (NOTES 10ap.4): every button is at least as wide as its text needs under
     the stylesheet ("Keep running" used to be clipped in the player's close box)."""
@@ -4250,6 +4307,7 @@ def main() -> int:
     check_append()
     check_instance_dialog()
     check_dialog_buttons_fit()
+    check_player_layouts_and_icons()
     check_argv_shape()
     check_irq_slots()
     check_microphone_argv()

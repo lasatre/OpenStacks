@@ -3819,3 +3819,25 @@ Below 640 px the Android label moves under the name, below 560 px the small thum
   and 9 px from every edge and corner of the manager and the player, checking the size change and the cursor shape.
 - Title text: the player title's name and subtitle are one compact block (zero spacing and margins, fixed fonts, label height = the font's line
   height, centred in the bar).
+
+### 10ap.9 Player resize on Windows: no calls into QEMU during the size loop
+- Report: dragging an edge of the player on Windows lagged, the window stopped repainting (the title bar and rail were not drawn while the frame
+  followed the cursor), the edge ended far from the cursor. The screen recording shows the new frame outline but the old content.
+- Cause: every resize step re-laid the embedded renderer window out (`NativeDisplay._layout` -> `container.setGeometry`), and moving or resizing a window
+  of another process is a synchronous call that waits for that process's display thread, which is busy rendering / presenting. Windows' modal
+  size loop (WM_ENTERSIZEMOVE .. WM_EXITSIZEMOVE) runs on the UI thread, so one slow QEMU frame per mouse step stalled it. (`_poll` also asked the
+  foreign window for its title, i.e. WM_GETTEXT, every 250 ms.) The WM_SIZING aspect handling itself was fine: no programmatic resizing happens in
+  the loop.
+- Fix: `PlayerWindow.nativeEvent` tells every `NativeDisplay` when the loop starts / ends (`hold_layout`); while held it does not touch the
+  renderer window (it keeps its last rect; `NativeDisplay` has an HWND of its own on Windows, so Windows clips it to the widget and it cannot cover the
+  side panel) and skips the title poll; one layout when the loop ends. `OST_NO_HOLD=1` restores the old behaviour for tests.
+- Test (`work/evidence/ui-manager/drag_live.py`): Pie64 running, slow continuous drags (60 steps, 25 ms) with real mouse input on every edge and
+  corner, both layouts, both orientations; every step samples the cursor and GetWindowRect: the dragged edge stays within 14 px of the cursor,
+  the size is monotonic. To reproduce the stall a helper thread suspends QEMU's display thread for 120 ms every 500 ms during the drag
+  (`SuspendThread`), with and without the fix.
+- Result: with the fix, slow continuous drags with real mouse input (Pie64 running, QEMU's display thread suspended for 120 ms every 500 ms during the drag)
+  kept the dragged edge within 6-10 px of the cursor with no oscillation, and the player repainted its title bar, side panel and status bar all the way
+  (`v9/drag-right-edge-fixed.gif`); without the fix and a heavier stall (250 ms of every 500 ms) the player stopped responding altogether. Normal drags:
+  simple and complex layout, landscape and portrait, right edge, bottom edge and corner: edge within 3 px of the cursor. A drag that makes the window
+  taller than the desktop cannot follow (the aspect lock caps the height at the work area); that is by design, not tracked as an error.
+  The manager (Windows native path): 15 of 16 drags clean; the bottom-edge drag up to the work-area limit shows 1-2 px jitter at the limit.

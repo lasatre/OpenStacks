@@ -328,6 +328,11 @@ class NativeDisplay(QWidget):
         self._rotation = 0
         self._lost = False             # our embedded window died while QEMU kept running
         self._bg: Optional[QColor] = None   # letterbox colour (the theme's display colour)
+        self._hold = False             # the window is being dragged to a new size: no calls into QEMU's window
+        if sys.platform == "win32":
+            # an HWND of its own: the embedded renderer window is then clipped to it by Windows
+            # itself, so a layout that waits (hold_layout) never lets it overlap the side panel
+            self.setAttribute(Qt.WA_NativeWindow, True)
         self._pid_since = 0.0
         self._pid = 0
         self._hwnd = 0                 # HWND (Windows) / XID (X11)
@@ -358,6 +363,18 @@ class NativeDisplay(QWidget):
         self._bg = QColor(color)
         self.update()
 
+    def hold_layout(self, on: bool) -> None:
+        """Windows' modal size loop (WM_ENTERSIZEMOVE .. WM_EXITSIZEMOVE): moving or resizing
+        QEMU's embedded window is a synchronous cross-process call (it waits for QEMU's display
+        thread, which may be rendering), and a resize drag made one per mouse step: the player
+        stopped repainting and the edge lagged behind the cursor. While held, the renderer window
+        is left alone (clipped to this widget); one layout when the drag ends."""
+        if os.environ.get("OST_NO_HOLD") == "1":      # test switch: the old behaviour
+            return
+        self._hold = on
+        if not on:
+            self._layout()
+
     def set_aspect(self, w: int, h: int) -> None:
         self._aspect = (max(1, w), max(1, h))
         self._layout()
@@ -383,7 +400,7 @@ class NativeDisplay(QWidget):
                 self._embed(hwnd)
             else:
                 self.update()              # keep the waiting text current
-        if self._hwnd:
+        if self._hwnd and not self._hold:         # GetWindowText of a foreign window waits for it too
             rot = display_rotation(self._hwnd)
             if rot != self._rotation:      # portrait <-> landscape: re-letterbox
                 self._rotation = rot
@@ -446,6 +463,8 @@ class NativeDisplay(QWidget):
         return QRect((w - tw) // 2, (h - th) // 2, tw, th)
 
     def _layout(self) -> None:
+        if self._hold:
+            return
         if self._container is not None:
             self._container.setGeometry(self._target_rect())
 

@@ -2096,6 +2096,11 @@ class PlayerWindow(ChromeMixin, QMainWindow):
             if res is not None:
                 return res
         msg = _win_msg(message)
+        if msg is not None and msg.message in (0x0231, 0x0232):   # WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE
+            for pane in getattr(self, "_panes", lambda: [])():
+                hold = getattr(pane.display, "hold_layout", None)
+                if hold is not None:
+                    hold(msg.message == 0x0231)
         paths = _dropped_paths(msg) if msg is not None and msg.message == _WM_COPYDATA else None
         if paths:                     # dropped on a native screen: its pane, else the current
             sender = int(msg.wParam or 0)

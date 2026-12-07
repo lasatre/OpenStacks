@@ -4063,6 +4063,46 @@ def check_instance_dialog() -> None:
             "; ".join(bad) if bad else "untouched dialog is a no-op, presets, Custom, conf, count")
 
 
+def check_dialog_buttons_fit() -> None:
+    """Themed dialogs (NOTES 10ap.4): every button is at least as wide as its text needs under
+    the stylesheet ("Keep running" used to be clipped in the player's close box)."""
+    import os
+    import time
+    try:
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+        from . import theme
+    except ImportError as e:
+        _record(SKIP, "dialog buttons fit their text", f"no Qt: {e}")
+        return
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    cur = QCoreApplication.instance()
+    if cur is None:
+        cur = QApplication([])
+    elif not isinstance(cur, QApplication):
+        _record(SKIP, "dialog buttons fit their text", "a non-widget QApplication already exists")
+        return
+    theme.install(cur)
+    bad = []
+    for labels in (["Shut down", "Keep running", "Cancel"],
+                   ["Keep running", "Shut down all running instances", "Cancel"]):
+        box = QMessageBox(QMessageBox.Question, "Close player", "Shut down Android13?",
+                          QMessageBox.NoButton)
+        for t in labels:
+            box.addButton(t, QMessageBox.AcceptRole)
+        box.show()
+        end = time.time() + 0.6
+        while time.time() < end:
+            cur.processEvents()
+            time.sleep(0.01)
+        for b in box.findChildren(QPushButton):
+            if b.text() and b.width() < b.sizeHint().width() - 1:
+                bad.append(f"{b.text()!r} {b.width()}<{b.sizeHint().width()}")
+        box.close()
+    _record(FAIL if bad else PASS, "dialog buttons fit their text under the stylesheet",
+            "; ".join(bad) if bad else "long and short labels not clipped")
+
+
 def check_manager_thumbs() -> None:
     """Manager thumbnails (NOTES 10af.2) from a raw screencap: RGBA/RGBX/BGRA decoded with
     the right channel order and scaled into the 256x144 box; an all-dark frame (boot screen)
@@ -4209,6 +4249,7 @@ def main() -> int:
     check_store_roundtrip()
     check_append()
     check_instance_dialog()
+    check_dialog_buttons_fit()
     check_argv_shape()
     check_irq_slots()
     check_microphone_argv()

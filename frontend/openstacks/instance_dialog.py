@@ -205,8 +205,6 @@ class InstanceEditDialog(QDialog):
         self._adv_lay.setSpacing(6)
         self.adv.setWidget(holder)
         root.addWidget(self.adv, 1)
-        for sp in (self.sp_cpus, self.sp_ram, self.sp_dpi):
-            sp.setMaximumWidth(150)
         self._build_advanced(i, inst, suggested_adb_port)
 
         # -- bottom row ------------------------------------------------------------------------
@@ -261,6 +259,7 @@ class InstanceEditDialog(QDialog):
         f.setHorizontalSpacing(18)
         f.setVerticalSpacing(8)
         self._adv_lay.addLayout(f)
+        self._forms.append(f)
         return f
 
     @staticmethod
@@ -274,6 +273,7 @@ class InstanceEditDialog(QDialog):
         return box
 
     def _build_advanced(self, i: Instance, inst, suggested_adb_port: int) -> None:
+        self._forms: list[QFormLayout] = []
         # Performance
         f = self._section("Performance")
         f.addRow("vCPUs", self._with_help(self.sp_cpus, "Exact core count; the CPU cores preset "
@@ -450,6 +450,11 @@ class InstanceEditDialog(QDialog):
         f.addRow("Extra -append", self._with_help(
             self.ed_append, "Extra kernel arguments or KEY=VALUE properties for the guest."))
         self._adv_lay.addStretch(1)
+        for f in self._forms:                 # one label column width: all fields line up
+            for r in range(f.rowCount()):
+                it = f.itemAt(r, QFormLayout.LabelRole)
+                if it is not None and it.widget() is not None:
+                    it.widget().setMinimumWidth(130)
 
     def advanced_shown(self) -> bool:
         return not self.adv.isHidden()
@@ -474,6 +479,7 @@ class InstanceEditDialog(QDialog):
         if self.adv.isHidden():
             self.layout().activate()
             self.setFixedHeight(self.layout().sizeHint().height() + self.contentsMargins().top())
+            self._recentre()
             return
         self.adv.setFixedHeight(0)
         self.layout().activate()
@@ -482,6 +488,13 @@ class InstanceEditDialog(QDialog):
         self.adv.setFixedHeight(want)
         self.layout().activate()
         self.setFixedHeight(base + want)
+        self._recentre()
+
+    def _recentre(self) -> None:
+        """The height changed: centre on the parent again and keep the dialog on the screen."""
+        if self.isVisible():
+            from . import theme
+            QTimer.singleShot(0, lambda: theme.center_on_parent(self))
 
     # -- presets <-> exact values ---------------------------------------------------------------
     @staticmethod

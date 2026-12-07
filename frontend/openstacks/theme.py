@@ -147,6 +147,7 @@ QComboBox#sortBox QAbstractItemView::item {{ min-height: 24px; padding: 2px 6px;
 #mgrRoot QScrollBar::handle:vertical {{ background: {t['border']}; border-radius: 4px; min-height: 30px; }}
 #mgrRoot QScrollBar::handle:vertical:hover {{ background: {t['muted']}; }}
 #mgrRoot QScrollBar::add-line:vertical, #mgrRoot QScrollBar::sub-line:vertical {{ height: 0; }}
+#mgrRoot QScrollBar::add-page:vertical, #mgrRoot QScrollBar::sub-page:vertical {{ background: none; }}
 """
 
 
@@ -225,6 +226,7 @@ QDialog QScrollBar:vertical {{ background: {t['field']}; width: 10px; margin: 0;
 QDialog QScrollBar::handle:vertical {{ background: {t['border']}; border-radius: 4px; min-height: 30px; }}
 QDialog QScrollBar::handle:vertical:hover {{ background: {t['muted']}; }}
 QDialog QScrollBar::add-line:vertical, QDialog QScrollBar::sub-line:vertical {{ height: 0; }}
+QDialog QScrollBar::add-page:vertical, QDialog QScrollBar::sub-page:vertical {{ background: none; }}
 QDialog QProgressBar {{ background: {t['field']}; border: 1px solid {t['border']}; border-radius: 3px;
     text-align: center; color: {t['text']}; min-height: 16px; }}
 QDialog QProgressBar::chunk {{ background: {t['accent']}; border-radius: 2px; }}
@@ -267,6 +269,27 @@ def tokens() -> dict:
 
 TITLE_H = 36
 _SKIP = (QFileDialog,)          # the platform's own pickers stay native
+
+
+def keep_on_screen(d: QWidget) -> None:
+    """Move a window so it lies inside the available geometry of its screen."""
+    scr = d.screen()
+    if scr is None:
+        return
+    a = scr.availableGeometry()
+    g = d.frameGeometry()
+    x = min(max(g.x(), a.left()), max(a.left(), a.right() - g.width() + 1))
+    y = min(max(g.y(), a.top()), max(a.top(), a.bottom() - g.height() + 1))
+    if (x, y) != (g.x(), g.y()):
+        d.move(x, y)
+
+
+def center_on_parent(d: QWidget) -> None:
+    """Centre on the parent window (when it is shown), then keep it on the screen."""
+    p = d.parentWidget()
+    if p is not None and p.isVisible():
+        d.move(p.frameGeometry().center() - QPoint(d.width() // 2, d.height() // 2))
+    keep_on_screen(d)
 
 
 class DialogTitleBar(QWidget):
@@ -356,7 +379,30 @@ class Framer(QObject):
         tb.setGeometry(0, 0, d.width(), TITLE_H)
         tb.raise_()
 
+    @staticmethod
+    def fit_buttons(d: QDialog) -> None:
+        """QDialogButtonBox (QMessageBox) sizes its buttons before our padding / bold default
+        apply, which clipped labels such as "Keep running": give every button at least the
+        width its own text needs under the stylesheet, and the dialog room for them."""
+        grew = False
+        for b in d.findChildren(QPushButton):
+            if b.isHidden():
+                continue
+            need = b.sizeHint().width()
+            if b.minimumWidth() < need:
+                b.setMinimumWidth(need)
+                grew = True
+        lay = d.layout()
+        if grew and lay is not None:
+            lay.invalidate()
+            lay.activate()
+            need_w = d.minimumSizeHint().width()
+            if d.width() < need_w and d.minimumWidth() < need_w:
+                d.resize(need_w, d.height())
+
     def on_show(self, d: QDialog) -> None:
+        self.fit_buttons(d)
+        QTimer.singleShot(0, lambda: self.fit_buttons(d))
         tb = getattr(d, "_title_bar", None)
         if tb is not None:
             tb.setGeometry(0, 0, d.width(), TITLE_H)
@@ -378,10 +424,7 @@ class Framer(QObject):
                 if lay is not None and lay.hasHeightForWidth():     # wrapped text needs height
                     h = max(h, lay.totalHeightForWidth(want.width()) + d.contentsMargins().top())
                 d.resize(want.width(), h)
-                p = d.parentWidget()
-                if p is not None and p.isVisible():
-                    g = p.frameGeometry()
-                    d.move(g.center() - QPoint(d.width() // 2, d.height() // 2))
+                center_on_parent(d)
             QTimer.singleShot(0, fix)
 
     def refresh(self) -> None:

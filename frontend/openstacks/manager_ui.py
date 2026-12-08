@@ -58,7 +58,6 @@ class InstanceRow(QFrame):
     settings = Signal(str)
     cloneReq = Signal(str)
     deleteReq = Signal(str)
-    setDefault = Signal(str)
 
     THUMB = QSize(80, 45)
     BIG_THUMB = QSize(208, 117)
@@ -173,13 +172,10 @@ class InstanceRow(QFrame):
         self.btn_open = QPushButton("Open player", self.detail)
         self.btn_open.setObjectName("secondary")
         self.btn_open.clicked.connect(lambda: self.activated.emit(self.name))
-        self.btn_default = QPushButton("Set default", self.detail)
-        self.btn_default.setObjectName("secondary")
-        self.btn_default.clicked.connect(lambda: self.setDefault.emit(self.name))
         self.btn_edit = QPushButton("Edit...", self.detail)
         self.btn_edit.setObjectName("secondary")
         self.btn_edit.clicked.connect(lambda: self.settings.emit(self.name))
-        for b in (self.btn_open, self.btn_default, self.btn_edit):
+        for b in (self.btn_open, self.btn_edit):
             b.setCursor(Qt.PointingHandCursor)
             btns.addWidget(b)
         btns.addStretch(1)
@@ -190,14 +186,14 @@ class InstanceRow(QFrame):
         outer.addWidget(self.detail)
 
     # -- state from the manager -------------------------------------------------------------
-    def update_row(self, *, state: str, android: str, is_default: bool, err: str,
+    def update_row(self, *, state: str, android: str, err: str,
                    pixmap: QPixmap, big_pixmap: QPixmap, facts: dict[str, str],
                    tooltip: str) -> None:
         running = state != "stopped"
         self._running = running
         self._android = android
         self._pm, self._big_pm = pixmap, big_pixmap
-        self.lbl_name.setText(self.name + ("  (default)" if is_default else ""))
+        self.lbl_name.setText(self.name)
         self.lbl_name.setProperty("running", running)
         self.lbl_android.setText(android)
         self._set_sub(state, err)
@@ -209,7 +205,6 @@ class InstanceRow(QFrame):
                                   else "Shut this instance down" if state == "running"
                                   else "Shutting down...")
         self.btn_player.setVisible(state == "running")
-        self.btn_default.setEnabled(not is_default)
         self.btn_open.setText("Open player" if running else "Start and open")
         self.setToolTip(tooltip)
         for k, v in facts.items():

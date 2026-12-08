@@ -670,7 +670,6 @@ class ManagerWindow(QMainWindow):
         r.settings.connect(self._on(self._edit_settings))
         r.cloneReq.connect(self._on(self._clone))
         r.deleteReq.connect(self._on(self._delete))
-        r.setDefault.connect(self._on(self._set_default))
         r.set_compact(self._compact, self._tiny)
         r.retint(self._tokens["icon"])
         return r
@@ -689,7 +688,6 @@ class ManagerWindow(QMainWindow):
             r = self._rows.pop(gone)
             self._rows_lay.removeWidget(r)
             r.deleteLater()
-        default = self.store.default_name()
         self._order = {n: k for k, n in enumerate(names)}
         for inst in insts:
             state = qemu_engine.state(inst.name)        # stopped | running | stopping
@@ -713,7 +711,7 @@ class ManagerWindow(QMainWindow):
                 if not self._current:
                     self._current = inst.name
             row.update_row(
-                state=state, android=android_label(inst.image), is_default=inst.name == default,
+                state=state, android=android_label(inst.image),
                 err=err, pixmap=small, big_pixmap=big, tooltip=err or
                 f"{inst.name}: adb 127.0.0.1:{inst.adb_port}",
                 facts={"Android": android_label(inst.image) + f"  ({inst.image})",
@@ -1014,16 +1012,6 @@ class ManagerWindow(QMainWindow):
         from . import imageflow
         return imageflow.ensure_image(self, image, instance, source, path)
 
-    def _set_default(self) -> None:
-        name = self._selected_name()
-        if not name:
-            return
-        try:
-            self.store.set_default(name)
-            self.statusBar().showMessage(f"default instance is now {name}", 5000)
-        except KeyError as e:
-            QMessageBox.critical(self, "Failed", str(e))
-        self.refresh()
 
     def _edit_settings(self) -> None:
         name = self._selected_name()

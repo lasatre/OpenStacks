@@ -298,7 +298,6 @@ class TitleBar(QWidget):
     """Themed title bar of the frameless manager: icon + name, then help, menu, minimize,
     maximize/restore and close. Dragging uses the window system's own move (Aero Snap on
     Windows, X11/Wayland move), so snapping and tiling keep working."""
-    helpClicked = Signal()
     menuClicked = Signal()
     minimizeClicked = Signal()
     maximizeClicked = Signal()
@@ -323,8 +322,7 @@ class TitleBar(QWidget):
         h.addWidget(self.title)
         h.addStretch(1)
         self.btns: dict[str, QToolButton] = {}
-        for key, tip, sig in (("help", "About OpenStacks", self.helpClicked),
-                              ("menu", "Menu", self.menuClicked),
+        for key, tip, sig in (("menu", "Menu", self.menuClicked),
                               ("minimize", "Minimize", self.minimizeClicked),
                               ("maximize", "Maximize", self.maximizeClicked),
                               ("close", "Close", self.closeClicked)):

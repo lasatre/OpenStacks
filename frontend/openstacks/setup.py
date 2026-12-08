@@ -253,7 +253,9 @@ class SetupDialog(QDialog):
         return w
 
     def _set_logo(self) -> None:
-        pm = brand.logo(110, stacked=True)
+        # the mark alone: "Welcome to OpenStacks" right under it already says the name
+        dpr = self.devicePixelRatioF()
+        pm = brand.app_icon().pixmap(QSize(96, 96), dpr)
         if not pm.isNull():
             self.logo.setPixmap(pm)
 
@@ -475,7 +477,7 @@ QCheckBox#featTitle {{ font-weight: bold; }}
             return                      # setStyleSheet itself raises palette events: no loop
         self._sheet = sheet
         self.setStyleSheet(sheet)
-        self.logo.setPixmap(brand.logo(110, stacked=True)) if hasattr(self, "logo") else None
+        self._set_logo() if hasattr(self, "logo") else None
         self.steps.update()
         for lb, server, text in getattr(self, "_feat_labels", []):
             lb.setText(f"{text}  <span style='color:{t['muted']}'>Contacts: {server}</span>")

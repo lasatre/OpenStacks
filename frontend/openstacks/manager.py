@@ -345,7 +345,6 @@ class ManagerWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         self.title_bar = TitleBar("OpenStacks", root)
-        self.title_bar.helpClicked.connect(self._about)
         self.title_bar.menuClicked.connect(self._show_menu)
         self.title_bar.minimizeClicked.connect(self.showMinimized)
         self.title_bar.maximizeClicked.connect(self._toggle_maximize)

@@ -222,6 +222,7 @@ class ImportDialog(QDialog):
         self._update()
         if self.created:
             self.btn_go.setText("Import more")
+            theme.Framer.fit_buttons(self)       # the longer label must not clip
 
     def _cancel_or_close(self) -> None:
         if self._busy and self._thread:

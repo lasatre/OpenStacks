@@ -22,7 +22,7 @@ import os
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPalette
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QLabel,
                                QProgressBar, QPushButton, QToolButton, QVBoxLayout, QWidget)
 
@@ -423,7 +423,13 @@ class Framer(QObject):
         for b in d.findChildren(QPushButton):
             if b.isHidden():
                 continue
-            need = b.sizeHint().width()
+            # the stylesheet's bold (default/primary) and 16px side padding are not in
+            # sizeHint(): measure the label in the font it is drawn with
+            f = QFont(b.font())
+            if b.isDefault() or b.property("primary"):
+                f.setBold(True)
+            need = max(b.sizeHint().width(),
+                       QFontMetrics(f).horizontalAdvance(b.text().replace("&", "")) + 2 * 16 + 6)
             if b.minimumWidth() < need:
                 b.setMinimumWidth(need)
                 grew = True

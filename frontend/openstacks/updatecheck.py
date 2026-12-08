@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import __version__, paths
+from . import __version__, netpolicy, paths
 
 REPO = "lasatre/OpenStacks"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -74,7 +74,8 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _open(req: urllib.request.Request, timeout: float):
-    return urllib.request.build_opener(_SafeRedirect()).open(req, timeout=timeout)
+    return netpolicy.urlopen("update", req, timeout=timeout,
+                             opener=urllib.request.build_opener(_SafeRedirect()))
 
 
 def fetch_latest(timeout: float = 6.0) -> Optional[dict]:
@@ -100,7 +101,7 @@ def check(g, fetch: Callable[[], Optional[dict]] = fetch_latest, state_path: Pat
     """The release to announce ({tag, url, name}) or None. Contacts GitHub at most once a
     day (an hour after a failure) and never when the setting is off; in between the last
     answer is reused. A release the user dismissed is not announced again."""
-    if not getattr(g, "update_check", True):
+    if not getattr(g, "update_check", True) or not netpolicy.allowed("update"):
         return None
     now = time.time() if now is None else now
     st = _load(state_path)

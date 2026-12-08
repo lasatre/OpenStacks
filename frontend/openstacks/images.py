@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import paths
+from . import netpolicy, paths
 
 ASSETS_ROOT = paths.ASSETS_DIR
 CACHE_DIR = paths.DEPS_DIR / "images"
@@ -210,8 +210,8 @@ def _open(req: urllib.request.Request, info: "ImageInfo", cache: Path, timeout: 
     track = _TrackRedirects()
     opener = urllib.request.build_opener(track)
     try:
-        return opener.open(req, timeout=timeout)
-    except urllib.error.HTTPError:
+        return netpolicy.urlopen("images", req, timeout=timeout, opener=opener)
+    except (urllib.error.HTTPError, netpolicy.OfflineError):
         raise
     except (urllib.error.URLError, OSError) as e:
         reason = getattr(e, "reason", e)
@@ -342,11 +342,13 @@ def apply_patches(staging: Path, image: str, progress: Optional[ProgressFn] = No
             hpp.LAST_SHIPPED = None
         except Exception:       # noqa: BLE001 - a patch dir without the helper (tests)
             hpp = None
+        netpolicy.take_notes()                      # what this run skips (offline etc.), 10aq
         try:
             r = _run_patches(staging, image, scripts, progress, refresh, client_build,
                              accept_new_lib, done)
             if info is not None:
                 info["hpp_state"] = hpp.LAST_SHIPPED if hpp else None
+                info["notes"] = netpolicy.take_notes()
             return r
         finally:
             # the switches above are for the patch run only: put the caller's own back
@@ -572,9 +574,14 @@ def _place(src: Path, dst: Path, move: bool) -> None:
 
 
 def build_assets(src: Path, image: str, out_root: Path = ASSETS_ROOT, move: bool = False,
-                 source: dict | None = None, progress: Optional[ProgressFn] = None) -> Path:
+                 source: dict | None = None, progress: Optional[ProgressFn] = None,
+                 files_from: Optional[Path] = None) -> Path:
     """src = an extracted download (staging) or an installed Engine/<Image> dir.
-    move=True moves the big files out of a staging dir instead of copying."""
+    move=True moves the big files out of a staging dir instead of copying.
+    files_from: where Root.vhd, the blank Data disk and the oem files are taken from when that is
+    not `src` (src then holds only the cut boot files; used for an installed BlueStacks, whose
+    disks are copied and never touched)."""
+    big = files_from or src
     out = out_root / image
     out.mkdir(parents=True, exist_ok=True)
     if progress:
@@ -592,15 +599,15 @@ def build_assets(src: Path, image: str, out_root: Path = ASSETS_ROOT, move: bool
         (out / "initramfs.orig.bin").write_bytes(initrd)
     if progress:
         progress("assets", 1, 3)
-    _place(src / "Root.vhd", out / "Root.vhd", move)
+    _place(big / "Root.vhd", out / "Root.vhd", move)
     # blank /data: Data_orig.vhdx in an installed engine dir, Data.vhdx in a download
     for name in ("Data_orig.vhdx", "Data.vhdx"):
-        if (src / name).exists() and not (name == "Data.vhdx" and not source):
-            _place(src / name, out / "Data_template.vhdx", move)
+        if (big / name).exists() and not (name == "Data.vhdx" and not source):
+            _place(big / name, out / "Data_template.vhdx", move)
             break
     for extra in (f"oem_{image}.cfg", "Android.bstk.in"):
-        if (src / extra).exists():
-            shutil.copy2(src / extra, out / extra)
+        if (big / extra).exists():
+            shutil.copy2(big / extra, out / extra)
     if progress:
         progress("assets", 2, 3)
     man = {"image": image, "android": _android_of(image), "source": source or {"from": str(src)},
@@ -624,22 +631,188 @@ def _android_of(image: str) -> str:
 def install_image(name: str, progress: Optional[ProgressFn] = None,
                   cancel: Optional[Callable[[], bool]] = None, keep_download: bool = False,
                   out_root: Path = ASSETS_ROOT, build: str = "") -> Path:
-    """download -> extract -> patch -> assets/<Image>/. Returns the asset dir."""
+    """download -> extract -> patch -> assets/<Image>/. Returns the asset dir.
+    Raises netpolicy.OfflineError (before any request) when image downloads are off."""
     info = image_info(name, build)
+    netpolicy.check("images")
     exe = download(info, progress=progress, cancel=cancel)
+    return _install_from_exe(info, exe, progress, cancel, out_root,
+                             delete_exe=not keep_download, origin="download")
+
+
+def _install_from_exe(info: ImageInfo, exe: Path, progress, cancel, out_root: Path,
+                      delete_exe: bool, origin: str) -> Path:
+    """extract -> patch -> assets for a verified installer file (downloaded, or the user's own)."""
+    name = info.name
     staging = CACHE_DIR / f"{name}.staging"
     extract(exe, staging, progress=progress, cancel=cancel)
     cut_boot_files(staging)
     pinfo: dict = {}
     patches = apply_patches(staging, name, progress=progress, client_build=info.build, info=pinfo)
-    src = {"from": "download", "url": info.url, "client_build": info.build,
+    src = {"from": origin, "url": info.url, "client_build": info.build,
            "md5": info.md5, "patches": patches,
            "patch_fingerprint": patch_fingerprint(name, info.build, hpp_state=pinfo.get("hpp_state"))}
+    if pinfo.get("notes"):
+        src["notes"] = pinfo["notes"]
+    if origin == "file":
+        src["file"] = exe.name
     out = build_assets(staging, name, out_root=out_root, move=True, source=src,
                        progress=progress)
     shutil.rmtree(staging, ignore_errors=True)
-    if not keep_download:
+    if delete_exe:
         exe.unlink(missing_ok=True)
+    return out
+
+
+# -- images without the internet (NOTES 10aq) ----------------------------------------------------
+def identify_installer(path: Path, want: str = "",
+                       progress: Optional[ProgressFn] = None,
+                       cancel: Optional[Callable[[], bool]] = None) -> ImageInfo:
+    """Which catalog entry is this downloaded installer? Matches the size first (cheap), then the
+    md5 of the whole file. Raises ValueError with a plain reason when it is none of them (or not
+    `want`, when given)."""
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"{path} is not a file")
+    size = path.stat().st_size
+    cands = [ImageInfo(n, a, sz, md5, b)
+             for b in _builds_newest_first()
+             for n, (a, sz, md5) in CLIENT_BUILDS[b]["images"].items()
+             if sz == size and (not want or n == want)]
+    if not cands:
+        other = [n for b in CLIENT_BUILDS for n, (_a, sz, _m) in CLIENT_BUILDS[b]["images"].items()
+                 if sz == size]
+        if other and want:
+            raise ValueError(f"this file is the {other[0]} image, not {want}")
+        raise ValueError(f"{path.name} is not a BlueStacks image installer OpenStacks knows "
+                         f"(its size, {size:,} bytes, matches none of the images).")
+    h = hashlib.md5()
+    done = 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            _check(cancel)
+            h.update(chunk)
+            done += len(chunk)
+            if progress:
+                progress("verify", done, size)
+    for c in cands:
+        if c.md5 == h.hexdigest():
+            return c
+    raise ValueError(f"{path.name} has the size of {cands[0].name} but its checksum "
+                     f"({h.hexdigest()}) does not match: the download is damaged or changed.")
+
+
+def install_from_file(path: Path, want: str = "", progress: Optional[ProgressFn] = None,
+                      cancel: Optional[Callable[[], bool]] = None,
+                      out_root: Path = ASSETS_ROOT) -> Path:
+    """install_image without the download: the user's own copy of BlueStacks' image installer
+    (`images.download_hint` says where to get it). Checked against the catalog; the file is
+    left where it is. Works with every network switch off."""
+    info = identify_installer(path, want, progress, cancel)
+    return _install_from_exe(info, Path(path), progress, cancel, out_root,
+                             delete_exe=False, origin="file")
+
+
+def bluestacks_engine_dir() -> Optional[Path]:
+    """C:/ProgramData/BlueStacks_nxt/Engine (Windows), or $OST_BLUESTACKS_ENGINE; None if absent."""
+    env = os.environ.get("OST_BLUESTACKS_ENGINE")
+    if env:
+        p = Path(env)
+    elif paths.WINDOWS:
+        p = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "BlueStacks_nxt" / "Engine"
+    else:
+        return None
+    return p if p.is_dir() else None
+
+
+def bluestacks_images(engine: Optional[Path] = None) -> list[str]:
+    """Image names an installed BlueStacks has the files for (Engine/<Image>/Root.vhd + fastboot.vdi)
+    that are in our catalog."""
+    engine = engine or bluestacks_engine_dir()
+    if engine is None:
+        return []
+    known = {i.name for i in catalog()}
+    return sorted(d.name for d in engine.iterdir()
+                  if d.name in known and (d / "Root.vhd").is_file() and (d / "fastboot.vdi").is_file())
+
+
+def bluestacks_client_build() -> str:
+    """The installed BlueStacks' version when it is one of CLIENT_BUILDS ("" otherwise): decides
+    which hotfix lib the image may get."""
+    if not paths.WINDOWS:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        exe = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "BlueStacks_nxt",
+                           "HD-Player.exe")
+        ver = ctypes.windll.version
+        n = ver.GetFileVersionInfoSizeW(exe, None)
+        if not n:
+            return ""
+        buf = ctypes.create_string_buffer(n)
+        ver.GetFileVersionInfoW(exe, 0, n, buf)
+        p, ln = ctypes.c_void_p(), wintypes.UINT()
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(p), ctypes.byref(ln)):
+            return ""
+        v = (ctypes.c_uint32 * 13).from_address(p.value)
+        text = f"{v[2] >> 16}.{v[2] & 0xFFFF}.{v[3] >> 16}.{v[3] & 0xFFFF}"
+        return text if text in CLIENT_BUILDS else ""
+    except Exception:       # noqa: BLE001 - unknown is fine
+        return ""
+
+
+def install_from_bluestacks(name: str, engine: Optional[Path] = None,
+                            progress: Optional[ProgressFn] = None,
+                            cancel: Optional[Callable[[], bool]] = None,
+                            out_root: Path = ASSETS_ROOT) -> Path:
+    """Build assets/<name>/ from an installed BlueStacks' Engine/<name>/ (copy, never move; the
+    BlueStacks folder is only read), then patch it like a downloaded one. Windows only."""
+    engine = engine or bluestacks_engine_dir()
+    if engine is None or name not in bluestacks_images(engine):
+        raise RuntimeError(f"{name}: no installed BlueStacks image found"
+                           + (f" in {engine}" if engine else ""))
+    src_dir = engine / name
+    build = bluestacks_client_build()
+    staging = CACHE_DIR / f"{name}.staging"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    try:
+        _check(cancel)
+        if progress:
+            progress("unpack", 0, 1)
+        kernel, initrd = split_boot_disk(read_vdi(src_dir / "fastboot.vdi", 32 << 20))
+        (staging / "kernel.bin").write_bytes(kernel)
+        (staging / "initramfs.bin").write_bytes(initrd)
+        (staging / "initramfs.orig.bin").write_bytes(initrd)
+        pinfo: dict = {}
+        patches = apply_patches(staging, name, progress=progress, client_build=build, info=pinfo)
+        src = {"from": "bluestacks_install", "path": str(src_dir), "client_build": build,
+               "patches": patches,
+               "patch_fingerprint": patch_fingerprint(name, build, hpp_state=pinfo.get("hpp_state"))}
+        if pinfo.get("notes"):
+            src["notes"] = pinfo["notes"]
+        _check(cancel)
+        return build_assets(staging, name, out_root=out_root, move=False, source=src,
+                            progress=progress, files_from=src_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def pending_online_fixes(out_root: Path = ASSETS_ROOT) -> dict[str, list[str]]:
+    """Installed images whose patching skipped something because the network was off
+    ({image: [note, ...]}), for the "apply it now" notice once downloads are allowed again."""
+    out: dict[str, list[str]] = {}
+    if not out_root.exists():
+        return out
+    for d in sorted(out_root.iterdir()):
+        try:
+            man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        notes = (man.get("source") or {}).get("notes") or []
+        if notes:
+            out[d.name] = [str(n) for n in notes]
     return out
 
 
@@ -756,6 +929,10 @@ def repatch(image: str, out_root: Path = ASSETS_ROOT,
         man_path = out / "manifest.json"
         man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.exists() else {}
         man.setdefault("source", {})["patches"] = patches
+        if pinfo.get("notes"):
+            man["source"]["notes"] = pinfo["notes"]
+        else:
+            man["source"].pop("notes", None)
         man["source"]["patch_fingerprint"] = patch_fingerprint(image, build, out_root,
                                                               accept=FOLLOW_LIB_UPDATES or accept_new_lib,
                                                               hpp_state=pinfo.get("hpp_state"))

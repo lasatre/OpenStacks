@@ -5,6 +5,7 @@ instances started afterwards.
 """
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QVBoxLayout, QWidget)
@@ -67,23 +68,38 @@ class SettingsDialog(QDialog):
         form.addRow("Player layout", self.cb_layout)
         outer.addWidget(box)
 
-        # -- game controls
-        box = QGroupBox("Game controls", self)
-        form = QFormLayout(box)
+        # -- internet (NOTES 10aq: the same choices as the setup screen)
+        box = QGroupBox("Internet", self)
+        v = QVBoxLayout(box)
+        self.ck_offline = QCheckBox("Offline: OpenStacks never contacts the internet", box)
+        self.ck_offline.setChecked(g.offline)
+        self.ck_offline.setToolTip(
+            "Turns every online feature below off at once (nothing is deleted). Android images can "
+            "still be added from an installed BlueStacks or from an installer file you downloaded.")
+        v.addWidget(self.ck_offline)
+        self.ck_guest = QCheckBox("Block internet inside Android too", box)
+        self.ck_guest.setChecked(g.block_guest_net)
+        self.ck_guest.setToolTip(
+            "Android apps get no network at all (QEMU's restricted user network). adb, game "
+            "controls and the other host features keep working. Takes effect at the next start of "
+            "an instance. Independent of the Offline switch.")
+        v.addWidget(self.ck_guest)
+        self.online_box = QWidget(box)
+        form = QFormLayout(self.online_box)
+        form.setContentsMargins(0, 6, 0, 0)
+        self.ck_images = QCheckBox("Download Android images (BlueStacks' servers)", self.online_box)
+        self.ck_images.setChecked(g.images_download)
+        form.addRow(self.ck_images)
         self.ck_download = QCheckBox("Download BlueStacks' controls for games that have none",
-                                     box)
+                                     self.online_box)
         self.ck_download.setChecked(g.controls_download)
         self.ck_download.setToolTip(
             "When you open a game with no controls file, ask BlueStacks' server for its file "
             "(only that game's package name is sent). Downloads are kept, and each game is "
             "checked again at most once a week.")
         form.addRow(self.ck_download)
-        outer.addWidget(box)
-
-        # -- online checks
-        box = QGroupBox("Online checks", self)
-        form = QFormLayout(box)
-        self.ck_refresh = QCheckBox("Keep the app-compatibility data up to date", box)
+        self.ck_refresh = QCheckBox("Keep the app-compatibility data up to date (BlueStacks)",
+                                    self.online_box)
         self.ck_refresh.setChecked(g.online_refresh)
         self.ck_refresh.setToolTip(
             "About once a day, fetch BlueStacks' current list of games that need its app hotfix "
@@ -91,21 +107,35 @@ class SettingsDialog(QDialog):
             "id (only the BlueStacks build and image name). Off: the list shipped with "
             "OpenStacks and what was fetched before is used.")
         form.addRow(self.ck_refresh)
-        self.ck_follow = QCheckBox("Also take new hotfix library versions BlueStacks publishes", box)
+        self.ck_follow = QCheckBox("Advanced: also take new hotfix library versions BlueStacks "
+                                   "publishes", self.online_box)
         self.ck_follow.setChecked(g.follow_lib_updates)
         self.ck_follow.setToolTip(
             "Off (default): a hotfix library is only used when OpenStacks knows its checksum "
             "(a new OpenStacks release lists new versions). On: whatever BlueStacks serves is "
             "installed into your Android images, which then run it inside game processes.")
         form.addRow(self.ck_follow)
-        self.ck_update = QCheckBox("Check for a new OpenStacks release", box)
+        self.ck_update = QCheckBox("Check for a new OpenStacks release (GitHub)", self.online_box)
         self.ck_update.setChecked(g.update_check)
         self.ck_update.setToolTip(
             "About once a day, ask GitHub's public API for the latest release of OpenStacks "
             "and show a notice with a link when there is a newer one. Nothing is downloaded "
             "or installed.")
         form.addRow(self.ck_update)
+        self.ck_third = QCheckBox("Third-party downloads: Lawnchair, Magisk, adb (GitHub, Google)",
+                                  self.online_box)
+        self.ck_third.setChecked(g.third_party_downloads)
+        form.addRow(self.ck_third)
+        v.addWidget(self.online_box)
+        self.ck_offline.toggled.connect(lambda on: self.online_box.setEnabled(not on))
+        self.online_box.setEnabled(not g.offline)
+        self.btn_setup = QPushButton("Run setup again...", box)
+        self.btn_setup.setAutoDefault(False)
+        self.btn_setup.setProperty("link", True)
+        self.btn_setup.clicked.connect(self._run_setup)
+        v.addWidget(self.btn_setup, 0, Qt.AlignLeft)
         outer.addWidget(box)
+        self.run_setup_requested = False
 
         # -- emulator
         box = QGroupBox("Emulator", self)
@@ -153,10 +183,14 @@ class SettingsDialog(QDialog):
         g = self.store.global_settings
         g.theme = self.cb_theme.currentData()
         g.player_layout = self.cb_layout.currentData() or "simple"
+        g.offline = self.ck_offline.isChecked()
+        g.block_guest_net = self.ck_guest.isChecked()
+        g.images_download = self.ck_images.isChecked()
         g.controls_download = self.ck_download.isChecked()
         g.online_refresh = self.ck_refresh.isChecked()
         g.update_check = self.ck_update.isChecked()
         g.follow_lib_updates = self.ck_follow.isChecked()
+        g.third_party_downloads = self.ck_third.isChecked()
         from . import hotfix
         hotfix.configure(g)                  # takes effect now, not at the next instance start
         g.acceleration = self.cb_accel.currentData()
@@ -166,6 +200,11 @@ class SettingsDialog(QDialog):
         g.screenshots_dir = self.ed_shots.text().strip()
         self.store.save()
         super().accept()
+
+    def _run_setup(self) -> None:
+        """Close without saving; the manager opens the setup screen (it saves its own choices)."""
+        self.run_setup_requested = True
+        self.reject()
 
     def reject(self) -> None:
         if self.cb_theme.currentData() != self._theme0:

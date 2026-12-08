@@ -11,8 +11,12 @@ import gzip
 import hashlib
 import io
 import os
+import sys
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _net  # noqa: E402
 
 S_IFDIR, S_IFREG = 0o040000, 0o100000
 
@@ -99,7 +103,7 @@ def fetch(url: str, dest: Path, sha256: str) -> Path:
     if not dest.exists() or hashlib.sha256(dest.read_bytes()).hexdigest() != sha256:
         dest.parent.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request(url, headers={"User-Agent": "OpenStacks-patch/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with _net.urlopen("thirdparty", req, timeout=120) as r:
             data = r.read()
         got = hashlib.sha256(data).hexdigest()
         if got != sha256:

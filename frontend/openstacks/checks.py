@@ -10,7 +10,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import paths
+from . import netpolicy, paths
 
 PLATFORM_TOOLS_URL = ("https://dl.google.com/android/repository/platform-tools-latest-"
                       + ("windows" if paths.WINDOWS else "linux") + ".zip")
@@ -112,7 +112,7 @@ def download_platform_tools(progress=None) -> Path:
     dest = paths.DEPS_DIR
     dest.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(PLATFORM_TOOLS_URL, headers={"User-Agent": "OpenStacks"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with netpolicy.urlopen("thirdparty", req, timeout=120) as r:
         total = int(r.headers.get("Content-Length") or 0)
         buf = io.BytesIO()
         while True:

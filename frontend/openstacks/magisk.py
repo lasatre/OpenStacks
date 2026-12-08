@@ -20,7 +20,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import paths
+from . import netpolicy, paths
 from .adb import Adb, AdbError
 
 CACHE = paths.DEPS_DIR / "magisk"
@@ -69,7 +69,7 @@ def ensure_apk(log: Log = print) -> Path:
     log(f"downloading {dest.name}")
     CACHE.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(APK_URL, headers={"User-Agent": "OpenStacks"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with netpolicy.urlopen("thirdparty", req, timeout=120) as r:
         data = r.read()
     got = hashlib.sha256(data).hexdigest()
     if got != APK_SHA256:

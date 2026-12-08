@@ -39,6 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from _lib import Ramdisk  # noqa: E402
 import _hpp  # noqa: E402
+import _net  # noqa: E402
 
 BOOT_SCRIPT = r'''#!/boot/bin/sh
 # OpenStacks image patch (patches/all/30_hpp_hotfix.py) - runs every boot from stage2.sh
@@ -100,6 +101,8 @@ def apply(image_dir: Path, image: str) -> None:
         _hpp.LAST_SHIPPED = _hpp.shipped_token("")
         print("30_hpp_hotfix: no hotfix lib available (download failed and cache empty);"
               " affected games stay unsupported")
+        if not _hpp.refresh_allowed():
+            _net.note("app-fix library skipped: offline (games that need BlueStacks' patching stay unsupported until it is fetched)")
         return
     for name, data in files:
         rd.write(f"boot/ost/hpp/{Path(name).name}", data, mode=0o755)
